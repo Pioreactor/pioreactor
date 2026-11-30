@@ -10,6 +10,7 @@ import pytest
 from msgspec import convert
 from msgspec.json import decode
 from msgspec.json import encode
+from pioreactor import pubsub
 from pioreactor import structs
 from pioreactor import types as pt
 from pioreactor.background_jobs import od_reading
@@ -168,7 +169,7 @@ def test_on_session_abort_requests_od_job_cleanup(monkeypatch: pytest.MonkeyPatc
     def fake_publish(topic: str, message: bytes, qos: int) -> None:
         calls.append((topic, message, qos))
 
-    monkeypatch.setattr(od_standards, "publish", fake_publish)
+    monkeypatch.setattr(pubsub, "publish", fake_publish)
     session = _dummy_session()
     session.data["experiment"] = "_testing_original"
 
@@ -192,14 +193,24 @@ def test_on_session_abort_requests_od_job_cleanup(monkeypatch: pytest.MonkeyPatc
     ]
 
 
-def test_on_session_abort_aggregates_cleanup_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("failed_jobs", [{"od_reading"}, {"od_reading", "stirring"}])
+def test_on_session_abort_aggregates_cleanup_errors(
+    monkeypatch: pytest.MonkeyPatch, failed_jobs: set[str]
+) -> None:
+    attempted = []
+
     def failing_publish(topic: str, message: bytes, qos: int) -> None:
         job_name = topic.split("/")[-3]
-        raise RuntimeError(f"failed {job_name}")
+        attempted.append(job_name)
+        if job_name in failed_jobs:
+            raise OSError(f"{job_name} publish timed out")
 
-    monkeypatch.setattr(od_standards, "publish", failing_publish)
-    with pytest.raises(RuntimeError, match="failed od_reading"):
+    monkeypatch.setattr(pubsub, "publish", failing_publish)
+    with pytest.raises(RuntimeError) as error:
         od_standards.StandardsODProtocol.on_session_abort(_dummy_session())
+    assert set(attempted) == {"od_reading", "stirring"}
+    for job_name in attempted:
+        assert (f"{job_name} publish timed out" in str(error.value)) == (job_name in failed_jobs)
 
 
 def test_session_measurement_uses_captured_experiment(monkeypatch: pytest.MonkeyPatch) -> None:

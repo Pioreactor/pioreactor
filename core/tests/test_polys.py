@@ -52,12 +52,19 @@ def test_poly_solve_matches_numpy_roots(y: float) -> None:
     assert coef == [1.0, 0.0, -4.0]
 
 
-def test_poly_solve_real_root_tolerance_scales_with_root_magnitude(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(np, "roots", lambda _: np.array([complex(1e9, 5e-2), complex(2.0, 5e-9)]))
-
-    roots = poly_solve(structs.PolyFitCoefficients(coefficients=[1.0, 0.0, 1.0]), 0.0)
-
-    assert roots == [1e9]
+@pytest.mark.parametrize("scale", [1.0, 1e9])
+def test_poly_solve_distinguishes_close_real_roots_from_complex_pairs(scale: float) -> None:
+    gap = 1e-5 * scale
+    # (x + scale) * ((x - scale)**2 + offset). The sign of offset determines
+    # whether the two roots near scale are real or complex conjugates.
+    for offset, expected in (
+        (gap**2, [-scale]),
+        (-(gap**2), [-scale, scale - gap, scale + gap]),
+    ):
+        curve = structs.PolyFitCoefficients(
+            coefficients=[1.0, -scale, offset - scale**2, scale * (scale**2 + offset)]
+        )
+        assert poly_solve(curve, 0.0) == pytest.approx(expected, rel=1e-8)
 
 
 def test_poly_fit_rejects_bad_inputs() -> None:

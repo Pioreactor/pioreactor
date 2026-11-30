@@ -5,6 +5,7 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from time import sleep
 from time import time
+from urllib.parse import quote
 
 import click
 from msgspec.json import encode as dumps
@@ -29,6 +30,7 @@ from pioreactor.pubsub import get_from_leader
 from pioreactor.pubsub import put_into_leader
 from pioreactor.pubsub import subscribe
 from pioreactor.utils import networking
+from pioreactor.utils.locks import local_file_lock
 from pioreactor.utils.timing import catchtime
 
 WORKER_SSH_SETUP_SCRIPT = "/usr/local/bin/add_new_pioreactor_worker_from_leader.sh"
@@ -179,6 +181,14 @@ def add_worker(
     if (model_name is None) != (model_version is None):
         raise click.BadParameter("Provide both --model-name and --model-version.")
 
+    # A second CLI setup must not adopt a registration while the first may still roll it back.
+    try:
+        click.get_current_context().with_resource(
+            local_file_lock(f"worker-setup-{quote(hostname, safe='')}.lock", blocking=False)
+        )
+    except BlockingIOError as error:
+        raise click.ClickException(f"Setup is already in progress for {hostname}.") from error
+
     logger = create_logger(
         "add_pioreactor",
         unit=whoami.get_unit_name(),
@@ -225,12 +235,12 @@ def add_worker(
         try:
             _join_worker_to_cluster(logger, hostname, worker_address, model_name, model_version)
         except click.ClickException:
-            # Don't keep a unit that refused to join: config syncs would still reach it.
-            if r.status_code == 201:
+            if r.status_code == 201 and (added_at := r.json().get("added_at")):
                 try:
-                    delete_from_leader(f"/api/workers/{hostname}")
-                except HTTPException:
-                    pass
+                    rollback = delete_from_leader(f"/api/workers/{hostname}/registration/{added_at}")
+                    rollback.raise_for_status()
+                except HTTPException as error:
+                    logger.warning(f"Could not roll back the inventory registration for {hostname}: {error}")
             raise
         try:
             networking.ssh(worker_address, "sudo reboot")
@@ -271,12 +281,8 @@ def assign_worker_to_experiment(worker: pt.Unit, experiment: pt.Experiment) -> N
             json={"pioreactor_unit": worker},
         )
         r.raise_for_status()
-    except HTTPErrorStatus:
-        if r.status_code >= 500:
-            click.echo("Server error. Could not complete.")
-        else:
-            click.echo("Not valid data. Check hostname or experiment.")
-        raise click.Abort()
+    except HTTPErrorStatus as error:
+        raise click.ClickException(summarize_error_response(r)) from error
     except HTTPException:
         click.echo("Not able to connect to leader's backend.")
         raise click.Abort()

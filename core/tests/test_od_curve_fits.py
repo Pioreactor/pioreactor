@@ -1,120 +1,79 @@
 # -*- coding: utf-8 -*-
-from __future__ import annotations
-
 import csv
-import math
+from collections import defaultdict
+from collections.abc import Callable
 from datetime import datetime
 from datetime import timezone
 from pathlib import Path
-from typing import Callable
-from typing import cast
+from statistics import mean
 
 import pytest
 from pioreactor import structs
-from pioreactor.structs import CalibrationBase
-from pioreactor.utils.akimas import akima_eval
 from pioreactor.utils.akimas import akima_fit
-from pioreactor.utils.polys import poly_eval
 from pioreactor.utils.polys import poly_fit
-from pioreactor.utils.splines import spline_eval
 from pioreactor.utils.splines import spline_fit
 
-CurveData = tuple[str, str, str, list[float], list[float]]
-FitFunc = Callable[[list[float], list[float]], structs.CalibrationCurveData]
-EvalFunc = Callable[[structs.CalibrationCurveData, float], float]
+
+@pytest.fixture(scope="module")
+def angle_trials() -> dict[tuple[str, str], list[tuple[int, float, float]]]:
+    measurements = defaultdict(list)
+    dataset = Path(__file__).parent / "data" / "od_angle_dataset_original.csv"
+    with dataset.open(newline="", encoding="utf-8") as stream:
+        for row in csv.DictReader(stream):
+            measurements[row["instrument_number"], row["angle"]].append(
+                (int(row["trial_number"]), float(row["concentration_mg_ml"]), float(row["od_reading"]))
+            )
+    return measurements
 
 
-def _load_od_angle_curves(dataset_path: Path) -> list[CurveData]:
-    curves: dict[tuple[str, str, str], list[tuple[float, float]]] = {}
-    with dataset_path.open(newline="") as handle:
-        reader = csv.DictReader(handle)
-        for row in reader:
-            angle = row["angle"]
-            if angle == "180":
-                continue
-            key = (row["instrument_number"], angle, row["trial_number"])
-            curves.setdefault(key, []).append((float(row["od_reading"]), float(row["concentration_mg_ml"])))
-
-    curve_data: list[CurveData] = []
-    for (instrument_number, angle, trial_number), values in sorted(curves.items()):
-        xs = [x for x, _ in values]
-        ys = [y for _, y in values]
-        curve_data.append((instrument_number, angle, trial_number, xs, ys))
-
-    return curve_data
-
-
-DATASET_PATH = Path(__file__).resolve().parent / "data/od_angle_dataset_original.csv"
-CURVES = _load_od_angle_curves(DATASET_PATH)
-
-
-def _fit_poly(xs: list[float], ys: list[float]) -> structs.PolyFitCoefficients:
-    return poly_fit(xs, ys, degree="auto")
-
-
-def _fit_spline(xs: list[float], ys: list[float]) -> structs.SplineFitData:
-    return spline_fit(xs, ys, knots="auto")
-
-
-def _fit_akima(xs: list[float], ys: list[float]) -> structs.AkimaFitData:
-    return akima_fit(xs, ys)
-
-
-def _eval_poly(curve_data: structs.CalibrationCurveData, x: float) -> float:
-    return poly_eval(cast(structs.PolyFitCoefficients, curve_data), x)
-
-
-def _eval_spline(curve_data: structs.CalibrationCurveData, x: float) -> float:
-    return spline_eval(cast(structs.SplineFitData, curve_data), x)
-
-
-def _eval_akima(curve_data: structs.CalibrationCurveData, x: float) -> float:
-    return akima_eval(cast(structs.AkimaFitData, curve_data), x)
-
-
-FITTERS: list[tuple[str, FitFunc]] = [
-    ("poly", _fit_poly),
-    ("spline", _fit_spline),
-    ("akima", _fit_akima),
-]
-
-
-EVALUATORS: dict[str, EvalFunc] = {
-    "poly": _eval_poly,
-    "spline": _eval_spline,
-    "akima": _eval_akima,
-}
-
-
-def _curve_id(curve: CurveData) -> str:
-    instrument_number, angle, trial_number, _, _ = curve
-    return f"inst{instrument_number}-angle{angle}-trial{trial_number}"
-
-
-@pytest.mark.parametrize("curve_tag, fit_func", FITTERS, ids=[fit for fit, _ in FITTERS])
-@pytest.mark.parametrize("curve", CURVES, ids=_curve_id)
-def test_fit_and_eval_on_real_od_curves(curve_tag: str, fit_func: FitFunc, curve: CurveData) -> None:
-    instrument_number, angle, trial_number, xs, ys = curve
-    curve_data = fit_func(xs, ys)
-    assert curve_data
-
-    calibration = CalibrationBase(
-        calibration_name=f"inst{instrument_number}-angle{angle}-trial{trial_number}-{curve_tag}",
-        calibrated_on_pioreactor_unit="test-unit",
+def _fit_training_trials(
+    instrument: str,
+    measurements: list[tuple[int, float, float]],
+    fit: Callable[[list[float], list[float]], structs.CalibrationCurveData],
+) -> structs.CalibrationBase:
+    x = [concentration for trial, concentration, _ in measurements if trial in (1, 2)]
+    y = [signal for trial, _, signal in measurements if trial in (1, 2)]
+    return structs.CalibrationBase(
+        calibration_name="standards",
+        calibrated_on_pioreactor_unit=instrument,
         created_at=datetime.now(timezone.utc),
-        curve_data_=curve_data,
-        x="OD",
-        y="concentration_mg_ml",
-        recorded_data={"x": xs, "y": ys},
+        curve_data_=fit(x, y),
+        x="concentration_mg_ml",
+        y="Voltage",
+        recorded_data={"x": x, "y": y},
     )
 
-    x_sample = xs[len(xs) // 2]
-    eval_func = EVALUATORS[curve_data.type]
-    y_eval = eval_func(curve_data, x_sample)
-    y_pred = calibration.x_to_y(x_sample)
-    assert math.isfinite(y_eval)
-    assert math.isfinite(y_pred)
-    assert y_pred == pytest.approx(y_eval, abs=1e-8)
 
-    y_min, y_max = min(ys), max(ys)
-    assert y_min - 5.0 <= y_pred <= y_max + 5.0
+@pytest.mark.parametrize("instrument", ["1", "2", "3", "4", "5"])
+@pytest.mark.parametrize("angle", ["45", "90", "135"])
+@pytest.mark.parametrize("fit", [poly_fit, spline_fit, akima_fit])
+def test_curve_predicts_signal_in_held_out_trial(
+    instrument: str,
+    angle: str,
+    fit: Callable[[list[float], list[float]], structs.CalibrationCurveData],
+    angle_trials: dict[tuple[str, str], list[tuple[int, float, float]]],
+) -> None:
+    measurements = angle_trials[instrument, angle]
+    # Above saturation the same signal can correspond to two concentrations.
+    calibration = _fit_training_trials(instrument, measurements, fit)
+    held_out = [(concentration, signal) for trial, concentration, signal in measurements if trial == 3]
+    mean_signal = mean(signal for _, signal in held_out)
+    total_variation = sum((signal - mean_signal) ** 2 for _, signal in held_out)
+    squared_error = sum((calibration.x_to_y(c) - signal) ** 2 for c, signal in held_out)
+    # Require at least 80% of the third trial's signal variation to be explained.
+    assert squared_error < 0.2 * total_variation
+
+
+@pytest.mark.parametrize("instrument", ["1", "2", "3", "4", "5"])
+def test_90_degree_calibration_recovers_held_out_concentrations(
+    instrument: str,
+    angle_trials: dict[tuple[str, str], list[tuple[int, float, float]]],
+) -> None:
+    # The 90° channel rises throughout the sub-1 mg/mL standards on all five instruments.
+    measurements = [row for row in angle_trials[instrument, "90"] if row[1] < 1.0]
+    calibration = _fit_training_trials(instrument, measurements, spline_fit)
+    held_out = [(c, signal) for trial, c, signal in measurements if trial == 3]
+    assert held_out
+    for concentration, signal in held_out:
+        # Allow repeat variability of about 5% of the 0–0.7924 mg/mL calibration range.
+        assert calibration.y_to_x(signal) == pytest.approx(concentration, abs=0.04)

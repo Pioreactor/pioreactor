@@ -5,10 +5,10 @@ from math import exp
 from math import log
 from pathlib import Path
 from typing import cast
-from unittest.mock import patch
 
 import pytest
 from msgspec.yaml import decode as yaml_decode
+from msgspec.yaml import encode as yaml_encode
 from pioreactor import structs
 from pioreactor import types as pt
 from pioreactor.utils.od_fusion import compute_fused_od
@@ -105,7 +105,7 @@ def test_fusion_model_predicts_expected_concentration_range(instrument: str) -> 
     estimator = _build_estimator_from_records(records)  # type: ignore
 
     obs_by_vial, vial_concentrations = _aggregate_obs_for_instrument(instrument)
-    running_max_error = 0.0
+    assert obs_by_vial
     for vial_number in obs_by_vial:
         data = obs_by_vial[vial_number]
         concentration = vial_concentrations[vial_number]
@@ -116,10 +116,7 @@ def test_fusion_model_predicts_expected_concentration_range(instrument: str) -> 
             readings_by_angle[angle] = sum(values) / len(values)  # average for now
 
         fused = compute_fused_od(estimator, readings_by_angle)
-        assert isinstance(fused, float)
-        relative_error = abs(fused - concentration) / concentration
-        running_max_error = max(running_max_error, relative_error)
-    assert running_max_error < 0.11
+        assert fused == pytest.approx(concentration, rel=0.11), f"vial {vial_number}"
 
 
 def test_estimator_roundtrip_save_and_load(tmp_path, monkeypatch) -> None:
@@ -144,6 +141,42 @@ def test_estimator_roundtrip_save_and_load(tmp_path, monkeypatch) -> None:
 
     estimators = estimators_module.list_of_estimators_by_device(pt.OD_FUSED_DEVICE)
     assert estimator.estimator_name in estimators
+
+
+@pytest.mark.parametrize("failure", ["serialization", "disk"])
+def test_failed_estimator_overwrite_keeps_active_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from pioreactor import estimators
+
+    monkeypatch.setattr(estimators, "ESTIMATOR_PATH", tmp_path)
+    device = pt.OD_FUSED_DEVICE
+    estimator = _build_estimator_from_records(_records_for_instrument("1"))
+    estimator.set_as_active_calibration_for_device(device)
+    path = estimator.path_on_disk_for_device(device)
+    original = path.read_bytes()
+    readings = dict.fromkeys(estimator.angles, 1.0)
+    predicted = compute_fused_od(estimator, readings)
+
+    if failure == "serialization":
+        estimator.recorded_data["unsupported"] = object()
+        with pytest.raises(TypeError):
+            estimator.save_to_disk_for_device(device)
+    else:
+
+        def fail_replace(self: Path, target: Path) -> None:
+            raise OSError("disk error")
+
+        monkeypatch.setattr(Path, "replace", fail_replace)
+        estimator.ir_led_intensity += 1.0
+        with pytest.raises(OSError, match="disk error"):
+            estimator.save_to_disk_for_device(device)
+
+    assert list(path.parent.iterdir()) == [path]
+    assert path.read_bytes() == original
+    active = estimators.load_active_estimator(device)
+    assert active is not None
+    assert compute_fused_od(active, readings) == pytest.approx(predicted)
 
 
 def test_fused_od_from_production_estimator() -> None:
@@ -396,29 +429,28 @@ def test_fit_fusion_model_derives_low_conc_scales_for_noncanonical_angle_sets() 
     assert fit.low_conc_scales["45"] > fit.low_conc_scales["90"]
 
 
-@pytest.mark.parametrize("instrument", ["1", "2", "3", "4", "5"])
-def test_fusion_preparsed_curves_match_uncached_evaluations(instrument: str) -> None:
-    from pioreactor.utils import od_fusion
-    from pioreactor.utils.akimas import akima_eval
-    from pioreactor.utils.akimas import akima_eval_derivative
+def test_fusion_recovers_concentration_from_symmetric_log_signals() -> None:
+    gains: dict[pt.PdAngle, float] = {"45": 0.2, "90": 1.0, "135": 3.0}
+    estimator = _build_estimator_from_records(
+        [(angle, c, gain * c) for angle, gain in gains.items() for c in (0.01, 0.1, 1.0, 10.0)]
+    )
+    estimator.low_conc_scales = dict.fromkeys(gains, 1.0)
+    saved = yaml_encode(estimator)
 
-    estimator = _build_estimator_from_records(_records_for_instrument(instrument))
-    observations, _ = _aggregate_obs_for_instrument(instrument)
-    for observation in observations.values():
-        readings = {angle: sum(values) / len(values) for angle, values in observation.items()}
-        with patch.object(
-            od_fusion, "parse_piecewise_cubic_data", wraps=od_fusion.parse_piecewise_cubic_data
-        ) as parse:
-            cached = compute_fused_od(estimator, readings)
-        assert parse.call_count == 2 * len(estimator.angles)
-        with patch.object(
-            od_fusion, "akima_eval", side_effect=lambda curve, x, **kwargs: akima_eval(curve, x)
-        ), patch.object(
-            od_fusion,
-            "akima_eval_derivative",
-            side_effect=lambda curve, x, **kwargs: akima_eval_derivative(curve, x),
-        ):
-            assert compute_fused_od(estimator, readings) == cached
+    # Equal noise and slopes give the channels equal weight. Reciprocal offsets
+    # cancel in log space, so the true concentration is the likelihood optimum.
+    for concentration, offsets in (
+        (0.03, (0.8, 1.0, 1.25)),
+        (0.3, (1.25, 0.8, 1.0)),
+        (3.0, (1.0, 1.25, 0.8)),
+    ):
+        readings = {
+            angle: gains[angle] * concentration * scale for angle, scale in zip(FUSION_ANGLES, offsets)
+        }
+        reused = compute_fused_od(estimator, readings)
+        fresh = compute_fused_od(yaml_decode(saved, type=structs.ODFusionEstimator), readings)
+        assert reused == pytest.approx(fresh, rel=1e-6)
+        assert reused == pytest.approx(concentration, rel=1e-5)
 
 
 def test_fusion_revalidates_curves_on_next_estimate() -> None:

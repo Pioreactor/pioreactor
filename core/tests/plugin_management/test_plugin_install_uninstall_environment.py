@@ -8,6 +8,7 @@ from contextlib import closing
 from importlib.metadata import EntryPoint
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -188,15 +189,23 @@ def test_python_plugin_package_environment_exercises_full_leader_merge_contract(
     assert table_exists == (1,)
 
 
-@pytest.mark.parametrize("sql", ["CREATE TABLE added_by_plugin (id INTEGER);", "INVALID SQL;"])
-def test_apply_additional_sql_closes_connection(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sql: str
+@pytest.mark.parametrize("plugin_wraps_transaction", [False, True], ids=["plain-sql", "explicit-transaction"])
+def test_failed_plugin_sql_rolls_back_and_can_be_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plugin_wraps_transaction: bool
 ) -> None:
     install_folder = tmp_path / "plugin"
     install_folder.mkdir()
-    (install_folder / "additional_sql.sql").write_text(sql, encoding="utf-8")
+    script = install_folder / "additional_sql.sql"
     database_path = tmp_path / "database.sqlite"
     original_connect = sqlite3.connect
+    with closing(original_connect(database_path)) as db, db:
+        db.execute("CREATE TABLE audit (event TEXT)")
+        db.execute("INSERT INTO audit VALUES ('original')")
+
+    sql = "CREATE TABLE plugin_table (id INTEGER); INSERT INTO audit VALUES ('installed');"
+    if plugin_wraps_transaction:
+        sql = f"BEGIN; {sql} COMMIT;"
+    script.write_text(sql + " INSERT INTO missing_table VALUES (1);", encoding="utf-8")
 
     class TrackedConnection(sqlite3.Connection):
         closed = False
@@ -207,23 +216,29 @@ def test_apply_additional_sql_closes_connection(
 
     connections: list[TrackedConnection] = []
 
-    def tracked_connect(path: Path) -> TrackedConnection:
-        connection = original_connect(path, factory=TrackedConnection)
+    def tracked_connect(path: Path, **kwargs: Any) -> TrackedConnection:
+        connection = original_connect(path, factory=TrackedConnection, **kwargs)
         connections.append(connection)
         return connection
 
     monkeypatch.setattr(package_operations.sqlite3, "connect", tracked_connect)
 
-    if sql.startswith("INVALID"):
-        with pytest.raises(sqlite3.OperationalError):
-            package_operations.apply_additional_sql(install_folder, database_path)
-    else:
-        assert package_operations.apply_additional_sql(install_folder, database_path)
-        with closing(original_connect(database_path)) as db:
-            assert db.execute("SELECT 1 FROM sqlite_master WHERE name = 'added_by_plugin'").fetchone() == (1,)
+    with pytest.raises(sqlite3.OperationalError, match="missing_table"):
+        package_operations.apply_additional_sql(install_folder, database_path)
+    with closing(original_connect(database_path)) as db:
+        assert db.execute("SELECT event FROM audit").fetchall() == [("original",)]
+        assert db.execute("SELECT name FROM sqlite_master WHERE name = 'plugin_table'").fetchone() is None
 
-    assert len(connections) == 1
-    assert connections[0].closed
+    script.write_text(sql + " INSERT INTO plugin_table VALUES (1);", encoding="utf-8")
+    assert package_operations.apply_additional_sql(install_folder, database_path)
+    with closing(original_connect(database_path)) as db:
+        assert db.execute("SELECT event FROM audit ORDER BY rowid").fetchall() == [
+            ("original",),
+            ("installed",),
+        ]
+        assert db.execute("SELECT id FROM plugin_table").fetchall() == [(1,)]
+    assert len(connections) == 2
+    assert all(connection.closed for connection in connections)
 
 
 def test_plugin_assets_use_entry_point_module_when_distribution_name_differs(

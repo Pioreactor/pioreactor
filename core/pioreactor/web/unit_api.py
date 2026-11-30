@@ -77,7 +77,6 @@ from pioreactor.utils import usb as usb_utils
 from pioreactor.utils.clock import is_clock_synchronized
 from pioreactor.utils.networking import get_ip
 from pioreactor.utils.timing import current_utc_timestamp
-from pioreactor.utils.timing import to_datetime
 from pioreactor.version import __version__
 from pioreactor.web import tasks
 from pioreactor.web.app import HOSTNAME
@@ -98,6 +97,7 @@ from pioreactor.web.utils import is_valid_unix_filename
 from pioreactor.web.utils import load_automation_descriptors
 from pioreactor.web.utils import load_background_job_descriptors
 from pioreactor.web.utils import load_settings_collection_descriptors
+from pioreactor.web.utils import read_requested_clock_time
 from pioreactor.web.utils import wait_for_bool_task_result
 from werkzeug.exceptions import HTTPException
 
@@ -608,6 +608,12 @@ def get_task_status(task_id: str) -> ResponseReturnValue:
             200,
         )
 
+    # A normal fanout result may also have a worker named "archive_update".
+    match task:
+        case {
+            "archive_update": {"status": "succeeded" | "failed", "units": dict(), "result": bool()} as update
+        }:
+            return jsonify(response_metadata | update), 200
     return jsonify(response_metadata | {"status": "succeeded", "result": task}), 200
 
 
@@ -1200,21 +1206,7 @@ def set_clock_time() -> DelayedResponseReturnValue:
         return _locked_task_response("clock-lock")
 
     if HOSTNAME == get_leader_hostname():
-        new_time = decode_request_body(structs.SetClockTimeRequest).utc_clock_time
-
-        # validate the timestamp
-        try:
-            to_datetime(new_time)
-        except ValueError:
-            abort_with(
-                400,
-                "Invalid utc_clock_time format. Use ISO 8601.",
-                cause=f"Unable to parse '{new_time}' as ISO 8601.",
-                remediation="Use an ISO 8601 timestamp, e.g. 2025-01-31T12:34:56Z.",
-            )
-
-        # Update the system clock (requires admin privileges)
-        t = tasks.update_clock(new_time)
+        t = tasks.update_clock(read_requested_clock_time())
         return create_task_response(t)
     else:
         # sync using chrony
@@ -1887,7 +1879,7 @@ def create_calibration(device: str) -> ResponseReturnValue:
             abort_with(400, "`od` is a protocol target, not a calibration storage device.")
 
         path = calibration_data.path_on_disk_for_device(device)
-        save_result = tasks.save_file(str(path), raw_yaml)
+        save_result = tasks.save_uploaded_calibration(str(path), raw_yaml)
 
         if not wait_for_bool_task_result(save_result):
             abort_with(

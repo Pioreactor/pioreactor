@@ -17,17 +17,9 @@ from pioreactor import structs
 from pioreactor.background_jobs.monitor import button_controls_enabled_from_config
 from pioreactor.background_jobs.monitor import Monitor
 from pioreactor.pubsub import collect_all_logs_of_level
-from pioreactor.pubsub import publish
-from pioreactor.pubsub import subscribe
 from pioreactor.types import MQTTMessage
 from pioreactor.utils.timing import current_utc_datetime
-from pioreactor.whoami import get_assigned_experiment_name
 from pioreactor.whoami import get_unit_name
-from pioreactor.whoami import UNIVERSAL_EXPERIMENT
-
-
-def pause(n=1):
-    time.sleep(n * 0.5)
 
 
 @pytest.mark.parametrize(("leader", "status"), [(True, False), (False, True), (False, None)])
@@ -133,28 +125,6 @@ def test_monitor_set_versions_ignores_unknown_keys_without_mutating_input(monkey
     assert monitor.versions["hat"] == "1.0"
     assert "extra" not in monitor.versions
     assert update == {"app": "1.0.1", "timestamp": "2026-01-02T00:00:00Z", "extra": "ignored"}
-
-
-@pytest.mark.slow
-@pytest.mark.skip(
-    reason="pio-e3fo: Monitor no longer reconciles retained od_reading state with running processes; replace this legacy health-check integration test."
-)
-def test_check_job_states_in_monitor() -> None:
-    unit = get_unit_name()
-    exp = UNIVERSAL_EXPERIMENT
-
-    # suppose od_reading is READY when monitor starts, but isn't actually running, ex after a reboot on a worker.
-    publish(
-        f"pioreactor/{unit}/{get_assigned_experiment_name(unit)}/od_reading/$state",
-        "ready",
-        retain=True,
-    )
-
-    with Monitor(unit=unit, experiment=exp):
-        pause(20)
-        message = subscribe(f"pioreactor/{unit}/{get_assigned_experiment_name(unit)}/od_reading/$state")
-        assert message is not None
-        assert message.payload.decode() == "lost"
 
 
 @pytest.mark.slow

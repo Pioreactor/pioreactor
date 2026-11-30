@@ -27,6 +27,7 @@ from pioreactor.http_response import summarize_error_response
 from pioreactor.logging import create_logger
 from pioreactor.logging import CustomLogger
 from pioreactor.mureq import HTTPException
+from pioreactor.mureq import RequestNotSent
 from pioreactor.pubsub import get_from_unit
 from pioreactor.pubsub import patch_into_leader
 from pioreactor.pubsub import post_into_leader
@@ -737,7 +738,7 @@ def start_job(
                         },
                     )
                     break
-                except HTTPException as exc:
+                except RequestNotSent as exc:
                     if attempt == START_JOB_SUBMIT_MAX_ATTEMPTS:
                         raise HTTPException(
                             f"Unable to submit start command for `{job_name}` to `{unit}` at {address} after {attempt} attempts. Is it online?"
@@ -750,6 +751,11 @@ def start_job(
                             f"Not retrying start command for `{job_name}` on `{unit}` because the profile is stopping."
                         )
                         return
+                except HTTPException as exc:
+                    raise HTTPException(
+                        f"Lost confirmation for the start command for `{job_name}` on `{unit}` at {address}. "
+                        "The job may have started. The profile will not resubmit it."
+                    ) from exc
 
             if not response.ok:
                 raise HTTPException(summarize_error_response(response))

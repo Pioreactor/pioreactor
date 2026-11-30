@@ -6,6 +6,7 @@ from datetime import timezone
 from unittest.mock import MagicMock
 
 import pytest
+from pioreactor import pubsub
 from pioreactor.calibrations.protocols import stirring_dc_based
 from pioreactor.calibrations.session_flow import SessionContext
 from pioreactor.calibrations.session_flow import SessionInputs
@@ -82,7 +83,7 @@ def test_on_session_abort_requests_stirring_job_cleanup(monkeypatch: pytest.Monk
     def fake_publish(topic: str, message: bytes, qos: int) -> None:
         calls.append((topic, message, qos))
 
-    monkeypatch.setattr(stirring_dc_based, "publish", fake_publish)
+    monkeypatch.setattr(pubsub, "publish", fake_publish)
     stirring_dc_based.DCBasedStirringProtocol.on_session_abort(_dummy_session())
 
     assert calls == [
@@ -102,13 +103,19 @@ def test_on_session_abort_requests_stirring_job_cleanup(monkeypatch: pytest.Monk
 def test_on_session_abort_aggregates_stirring_cleanup_errors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    attempted = []
+
     def failing_publish(topic: str, message: bytes, qos: int) -> None:
         job_name = topic.split("/")[-3]
-        raise RuntimeError(f"failed {job_name}")
+        attempted.append(job_name)
+        raise OSError(f"{job_name} publish timed out")
 
-    monkeypatch.setattr(stirring_dc_based, "publish", failing_publish)
-    with pytest.raises(RuntimeError, match="failed stirring_calibration"):
+    monkeypatch.setattr(pubsub, "publish", failing_publish)
+    with pytest.raises(RuntimeError) as error:
         stirring_dc_based.DCBasedStirringProtocol.on_session_abort(_dummy_session())
+    assert set(attempted) == {"stirring_calibration", "stirring"}
+    for job_name in attempted:
+        assert f"{job_name} publish timed out" in str(error.value)
 
 
 @pytest.fixture

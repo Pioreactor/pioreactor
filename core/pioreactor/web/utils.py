@@ -27,10 +27,25 @@ from pioreactor.experiment_profiles.diagnostics import Diagnostic
 from pioreactor.http_response import UnitApiErrorPayload
 from pioreactor.utils import local_intermittent_storage
 from pioreactor.utils.files import is_valid_unix_filename  # noqa: F401 - re-export
+from pioreactor.utils.timing import to_datetime
 from pioreactor.whoami import get_unit_name
 
 
 RequestBody = t.TypeVar("RequestBody", bound=Struct)
+
+
+def read_requested_clock_time() -> str:
+    timestamp = decode_request_body(structs.SetClockTimeRequest).utc_clock_time
+    try:
+        to_datetime(timestamp)
+    except ValueError:
+        abort_with(
+            400,
+            "Invalid utc_clock_time format. Use ISO 8601.",
+            cause=f"Unable to parse '{timestamp}' as ISO 8601.",
+            remediation="Use an ISO 8601 timestamp, e.g. 2025-01-31T12:34:56Z.",
+        )
+    return timestamp
 
 
 def abort_with(

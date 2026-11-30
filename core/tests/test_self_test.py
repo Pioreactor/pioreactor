@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 from contextlib import contextmanager
+from contextlib import nullcontext
 from pathlib import Path
 from threading import Event
 from time import sleep
@@ -204,78 +205,45 @@ def test_get_all_tests_includes_registered_plugin_tests_once(monkeypatch: pytest
     assert calls == 1
 
 
-def test_click_self_test_filters_registered_tests_with_k(monkeypatch: pytest.MonkeyPatch) -> None:
-    runner = CliRunner()
-    managed_state = SimpleNamespace(exit_event=Event(), publish_setting=MagicMock())
-    logger = MagicMock()
-    selected_tests: list[str] = []
+@pytest.mark.parametrize(
+    ("args", "prior_results", "expected_checks", "exit_code", "summary"),
+    [
+        (["-k", "display"], {}, ["display"], 0, 1),
+        ([], {}, ["display", "connection"], 1, 0),
+        (["-k", "unknown"], {}, [], 2, 1),
+        (["--retry-failed"], {"display": 0, "connection": 1}, ["display"], 0, 1),
+        (["--retry-failed"], {"display": 1, "connection": 1}, [], 0, 1),
+    ],
+)
+def test_self_test_cli_reports_results_for_selected_checks(
+    monkeypatch: pytest.MonkeyPatch,
+    args: list[str],
+    prior_results: dict[str, int],
+    expected_checks: list[str],
+    exit_code: int,
+    summary: int | None,
+) -> None:
+    checks: list[str] = []
+    retained: dict[str, int | None] = {"all_tests_passed": 1}
+    managed_state = SimpleNamespace(exit_event=Event(), publish_setting=retained.__setitem__)
 
-    class FakeLifecycle:
-        def __enter__(self):
-            return managed_state
+    def display(*_args: object) -> None:
+        checks.append("display")
 
-        def __exit__(self, _exc_type, _exc_value, _traceback) -> None:
-            return None
+    def connection(*_args: object) -> None:
+        checks.append("connection")
+        raise RuntimeError("Device is offline")
 
-    def test_temperature_probe(managed_state, logger, unit: str, experiment: str) -> None:
-        pass
+    monkeypatch.setattr(self_test_mod, "get_all_tests", lambda: [display, connection])
+    monkeypatch.setattr(self_test_mod, "local_persistent_storage", lambda _name: nullcontext(prior_results))
+    monkeypatch.setattr(self_test_mod, "managed_lifecycle", lambda *_args: nullcontext(managed_state))
+    monkeypatch.setattr(self_test_mod, "create_logger", lambda *args, **kwargs: MagicMock())
+    monkeypatch.setattr(self_test_mod, "is_pio_job_running", lambda _jobs: [False])
 
-    def test_air_bubble_is_running(managed_state, logger, unit: str, experiment: str) -> None:
-        pass
+    result = CliRunner().invoke(click_self_test, args)
 
-    def fake_run_tests(tests_to_run, managed_state, logger, unit: str, testing_experiment: str) -> dict:
-        selected_tests.extend(test.__name__ for test in tests_to_run)
-        return {"count_tested": len(tests_to_run), "count_passed": len(tests_to_run), "failed_tests": []}
-
-    monkeypatch.setattr(
-        self_test_mod, "get_all_tests", lambda: [test_temperature_probe, test_air_bubble_is_running]
-    )
-    monkeypatch.setattr(self_test_mod, "managed_lifecycle", lambda *args, **kwargs: FakeLifecycle())
-    monkeypatch.setattr(self_test_mod, "create_logger", lambda *args, **kwargs: logger)
-    monkeypatch.setattr(self_test_mod, "get_unit_name", lambda: "unit")
-    monkeypatch.setattr(self_test_mod, "is_pio_job_running", lambda jobs: [False for _ in jobs])
-    monkeypatch.setattr(self_test_mod, "run_tests", fake_run_tests)
-
-    result = runner.invoke(click_self_test, ["-k", "air_bubble"])
-
-    assert result.exit_code == 0
-    assert selected_tests == ["test_air_bubble_is_running"]
-
-
-def test_click_self_test_retry_failed_filters_to_failed_names(monkeypatch: pytest.MonkeyPatch) -> None:
-    runner = CliRunner()
-    managed_state = SimpleNamespace(exit_event=Event(), publish_setting=MagicMock())
-    logger = MagicMock()
-    selected_tests: list[str] = []
-
-    class FakeLifecycle:
-        def __enter__(self):
-            return managed_state
-
-        def __exit__(self, _exc_type, _exc_value, _traceback) -> None:
-            return None
-
-    def test_temperature_probe(managed_state, logger, unit: str, experiment: str) -> None:
-        pass
-
-    def test_air_bubble_is_running(managed_state, logger, unit: str, experiment: str) -> None:
-        pass
-
-    def fake_run_tests(tests_to_run, managed_state, logger, unit: str, testing_experiment: str) -> dict:
-        selected_tests.extend(test.__name__ for test in tests_to_run)
-        return {"count_tested": len(tests_to_run), "count_passed": len(tests_to_run), "failed_tests": []}
-
-    monkeypatch.setattr(
-        self_test_mod, "get_all_tests", lambda: [test_temperature_probe, test_air_bubble_is_running]
-    )
-    monkeypatch.setattr(self_test_mod, "get_failed_test_names", lambda: iter(["test_air_bubble_is_running"]))
-    monkeypatch.setattr(self_test_mod, "managed_lifecycle", lambda *args, **kwargs: FakeLifecycle())
-    monkeypatch.setattr(self_test_mod, "create_logger", lambda *args, **kwargs: logger)
-    monkeypatch.setattr(self_test_mod, "get_unit_name", lambda: "unit")
-    monkeypatch.setattr(self_test_mod, "is_pio_job_running", lambda jobs: [False for _ in jobs])
-    monkeypatch.setattr(self_test_mod, "run_tests", fake_run_tests)
-
-    result = runner.invoke(click_self_test, ["--retry-failed"])
-
-    assert result.exit_code == 0
-    assert selected_tests == ["test_air_bubble_is_running"]
+    assert checks == expected_checks
+    assert result.exit_code == exit_code
+    assert retained["all_tests_passed"] == summary
+    if exit_code == 2:
+        assert "No selected self-tests match 'unknown'" in result.output

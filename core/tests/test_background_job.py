@@ -11,7 +11,6 @@ from paho.mqtt.enums import MQTTErrorCode
 from pioreactor.background_jobs.base import BackgroundJob
 from pioreactor.background_jobs.base import BackgroundJobContrib
 from pioreactor.background_jobs.base import BackgroundJobWithDodging
-from pioreactor.background_jobs.od_reading import ODReader
 from pioreactor.background_jobs.od_reading import start_od_reading
 from pioreactor.config import config
 from pioreactor.config import temporary_config_changes
@@ -27,6 +26,7 @@ from pioreactor.states import JobState
 from pioreactor.types import MQTTMessage
 from pioreactor.utils import is_pio_job_running
 from pioreactor.utils.job_manager import JobManager
+from pioreactor.utils.timing import RepeatedTimer
 from pioreactor.whoami import get_unit_name
 
 from .utils import wait_for
@@ -1018,62 +1018,67 @@ def test_dodging_post_init_timer_setup_failure_cleans_up_running_job(monkeypatch
                 handler.close()
 
 
-@pytest.mark.flakey(
-    reason="pio-e3fo: OD timer callbacks and MQTT log delivery race against fixed 26-second observation window; drive timer callbacks explicitly."
-)
-def test_dodging_order() -> None:
-    with temporary_config_section(config, "just_pause.config"):
-        with temporary_config_changes(
+def test_dodging_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    first_read_at, interval = 100.0, 6.0
+    pre_delay, post_delay = 0.25, 0.75
+    now = first_read_at
+    events: list[tuple[str, float]] = []
+
+    def advance(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    class JustPause(BackgroundJobWithDodging):
+        job_name = "just_pause"
+
+        def action_to_do_before_od_reading(self) -> None:
+            events.append(("pause", now))
+
+        def action_to_do_after_od_reading(self) -> None:
+            events.append(("resume", now))
+
+    # Advance both jobs on one clock and run their scheduled callbacks on the test thread.
+    monkeypatch.setattr(RepeatedTimer, "start", lambda timer: timer)
+    monkeypatch.setattr("pioreactor.background_jobs.od_reading.time", lambda: now)
+    monkeypatch.setattr("pioreactor.background_jobs.base.time", lambda: now)
+    unit, experiment = get_unit_name(), "test_dodging_order"
+    with (
+        temporary_config_section(config, "just_pause.config"),
+        temporary_config_changes(
             config,
             [
-                ("just_pause.config", "post_delay_duration", "0.75"),
-                ("just_pause.config", "pre_delay_duration", "0.25"),
-                ("just_pause.config", "enable_dodging_od", "1"),
+                ("just_pause.config", "post_delay_duration", str(post_delay)),
+                ("just_pause.config", "pre_delay_duration", str(pre_delay)),
             ],
-        ):
+        ),
+        start_od_reading(
+            {"1": "90"},
+            interval=interval,
+            unit=unit,
+            experiment=experiment,
+            fake_data=True,
+            calibration=False,
+            estimator=False,
+        ) as od,
+    ):
+        assert od.record_from_adc() is not None
+        with JustPause(unit, experiment, enable_dodging_od=True) as job:
+            timer = job.sneak_in_timer
+            assert timer is not None
+            monkeypatch.setattr(job._event_is_dodging_od, "wait", advance)
 
-            def post_cb(od_job, batched_readings, *args):
-                od_job.logger.notice(f"Done OD Reading at {time.time()}")
+            now = first_read_at + timer.run_after
+            timer.function()
+            now = first_read_at + 2 * interval
+            assert od.record_from_adc() is not None
+            events.append(("read", now))
+            now = first_read_at + timer.run_after + timer.interval
+            timer.function()
 
-            def pre_cb(od_job, *args):
-                od_job.logger.notice(f"Start OD Reading at {time.time()}")
-
-            ODReader.add_pre_read_callback(pre_cb)
-            ODReader.add_post_read_callback(post_cb)
-
-            class JustPause(BackgroundJobWithDodging):
-                job_name = "just_pause"
-
-                def __init__(self, enable_dodging_od) -> None:
-                    super().__init__(
-                        unit=get_unit_name(), experiment="test_dodging", enable_dodging_od=enable_dodging_od
-                    )
-
-                def action_to_do_before_od_reading(self) -> None:
-                    self.logger.notice(f"   Pausing at {time.time()} 🛑")
-
-                def action_to_do_after_od_reading(self) -> None:
-                    self.logger.notice(f"   Unpausing at {time.time()} 🟢")
-
-            with collect_all_logs_of_level(
-                "NOTICE", unit=get_unit_name(), experiment="test_dodging"
-            ) as bucket:
-                with start_od_reading(
-                    {"1": "90"},
-                    interval=6,
-                    unit=get_unit_name(),
-                    experiment="test_dodging",
-                    fake_data=True,
-                ):
-                    time.sleep(5)
-                    with JustPause(
-                        enable_dodging_od=config.getboolean("just_pause.config", "enable_dodging_od")
-                    ):
-                        time.sleep(26)
-                        assert wait_for(lambda: len(bucket) > 4, timeout=6.0), bucket
-
-            ODReader._pre_read = []
-            ODReader._post_read = []
+    assert [event for event, _ in events] == ["resume", "pause", "read", "resume", "pause"]
+    resumed, paused, read, resumed_again, _ = [instant for _, instant in events]
+    assert read - interval + job.OD_READING_DURATION + post_delay <= resumed < paused <= read - pre_delay
+    assert resumed_again >= read + job.OD_READING_DURATION + post_delay
 
 
 @pytest.mark.slow

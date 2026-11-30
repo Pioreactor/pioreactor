@@ -20,9 +20,11 @@ from pioreactor import structs
 from pioreactor.calibrations.registry import get_protocol
 from pioreactor.calibrations.registry import get_protocol_for_session
 from pioreactor.calibrations.session_flow import get_session_step
+from pioreactor.calibrations.structured_session import abort_calibration_session
+from pioreactor.calibrations.structured_session import ABORT_MESSAGE
+from pioreactor.calibrations.structured_session import finish_calibration_cleanup
 from pioreactor.calibrations.structured_session import load_calibration_session
 from pioreactor.calibrations.structured_session import save_calibration_session
-from pioreactor.calibrations.structured_session import utc_iso_timestamp
 from pioreactor.logging import create_logger
 from pioreactor.web import tasks
 from pioreactor.web.utils import abort_with
@@ -110,26 +112,18 @@ def abort_calibration_session_route(session_id: str) -> ResponseReturnValue:
 
     No request body is required.
     """
-    session = load_calibration_session(session_id)
+    session = abort_calibration_session(session_id)
     if session is None:
         abort_with(404, "Calibration session not found.")
 
-    session.status = "aborted"
-    session.error = "Calibration aborted by user."
-    session.updated_at = utc_iso_timestamp()
-    # Publish cancellation before cleanup, which can overlap a running step.
-    save_calibration_session(session)
-    cleanup_failed = False
     try:
-        protocol = get_protocol_for_session(session)
-        protocol.on_session_abort(session, executor=tasks.execute_calibration_action)
+        get_protocol_for_session(session).on_session_abort(session, executor=tasks.execute_calibration_action)
     except Exception as exc:
-        cleanup_failed = True
         logger.exception("Calibration abort cleanup failed for session %s", session_id)
-        session.error = f"Calibration aborted by user. Cleanup failed: {exc}"
-    session.updated_at = utc_iso_timestamp()
-    save_calibration_session(session)
-    if cleanup_failed:
+        session = finish_calibration_cleanup(session, error=str(exc))
+    else:
+        session = finish_calibration_cleanup(session)
+    if session.error is not None and session.error != ABORT_MESSAGE:
         abort_with(500, description=session.error)
     step = _get_calibration_step(session)
     step_payload = to_builtins(step) if step is not None else None

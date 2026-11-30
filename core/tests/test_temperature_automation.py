@@ -48,15 +48,6 @@ def test_heating_is_reduced_when_set_temp_is_exceeded() -> None:
         assert 0 < t.heater_duty_cycle < 50
 
 
-def test_static_values_can_be_edited() -> None:
-    experiment = "test_heating_is_reduced_when_set_temp_is_exceeded"
-
-    OnlyRecordTemperature.MAX_TEMP_TO_REDUCE_HEATING = 50  # type: ignore
-
-    with OnlyRecordTemperature(unit=unit, experiment=experiment) as t:
-        t.MAX_TEMP_TO_REDUCE_HEATING == 50
-
-
 def test_thermostat_doesnt_fail_when_initial_target_is_less_than_initial_temperature() -> None:
     experiment = "test_thermostat_doesnt_fail_when_initial_target_is_less_than_initial_temperature"
     with Thermostat(unit=unit, experiment=experiment, target_temperature=20) as t:
@@ -99,28 +90,39 @@ def test_child_cant_update_heater_when_locked() -> None:
         assert t.update_heater(50)
 
 
-def test_update_heater_ignores_pwm_cleanup_race() -> None:
-    class PwmCleanedDuringChange:
-        is_cleaned_up = False
+@pytest.mark.parametrize("disconnect_job", [False, True], ids=["pwm-cleanup", "job-disconnected"])
+def test_update_heater_ignores_pwm_cleanup_race(
+    monkeypatch: pytest.MonkeyPatch, disconnect_job: bool
+) -> None:
+    with OnlyRecordTemperature(unit=unit, experiment="test_update_heater_ignores_pwm_cleanup_race") as job:
+        assert job.update_heater(20.0)
+        pwm = job.pwm
+        change_duty_cycle = pwm.change_duty_cycle
 
-        def change_duty_cycle(self, duty_cycle: float) -> None:
-            self.is_cleaned_up = True
-            raise ValueError("must call .start() first!")
+        def close_before_write(duty_cycle: float) -> None:
+            monkeypatch.setattr(pwm, "change_duty_cycle", change_duty_cycle)
+            if disconnect_job:
+                job.clean_up()
+            else:
+                pwm.clean_up()
+            change_duty_cycle(duty_cycle)
 
-    class Logger:
-        messages: list[str] = []
+        monkeypatch.setattr(pwm, "change_duty_cycle", close_before_write)
+        assert job.update_heater(30.0) is False
+        assert job.heater_duty_cycle == pwm.duty_cycle == 0.0
 
-        def debug(self, message: str) -> None:
-            self.messages.append(message)
 
-    temperature_job = TemperatureAutomationJob.__new__(TemperatureAutomationJob)
-    object.__setattr__(temperature_job, "pwm", PwmCleanedDuringChange())
-    object.__setattr__(temperature_job, "logger", Logger())
-    object.__setattr__(temperature_job, "heater_duty_cycle", 0.0)
-    object.__setattr__(temperature_job, "published_settings", {})
+def test_heater_reports_applied_power_when_pwm_telemetry_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_telemetry() -> None:
+        raise RuntimeError("PWM telemetry unavailable")
 
-    assert TemperatureAutomationJob._set_heater_pwm(temperature_job, 30.0) is False
-    assert temperature_job.heater_duty_cycle == 30.0
+    with OnlyRecordTemperature(unit=unit, experiment="test_heater_reports_applied_power") as job:
+        with monkeypatch.context() as patch:
+            patch.setattr(job.pwm, "_serialize", fail_telemetry)
+            with pytest.raises(RuntimeError, match="PWM telemetry unavailable"):
+                job.update_heater(30.0)
+
+        assert job.heater_duty_cycle == job.pwm.duty_cycle == 30.0
 
 
 def test_temperature_timer_execution_waits_until_subclass_init_finishes(monkeypatch) -> None:
@@ -329,26 +331,20 @@ def test_heater_update_while_paused_is_applied_on_resume() -> None:
 
 def test_duty_cycle_is_published_and_not_settable() -> None:
     experiment = "test_duty_cycle_is_published_and_not_settable"
-    dc_msgs = []
+    topic = f"pioreactor/{unit}/{experiment}/temperature_automation/heater_duty_cycle"
+    published: list[float] = []
+    with OnlyRecordTemperature(unit=unit, experiment=experiment) as job:
+        with pubsub.subscribe_and_callback(
+            lambda msg: published.append(float(msg.payload)), topic, allow_retained=False
+        ):
+            assert job.update_heater(37.0)
+            assert wait_for(lambda: 37.0 in published)
 
-    def collect(msg) -> None:
-        dc_msgs.append(msg.payload)
+        with pubsub.collect_all_logs_of_level("WARNING", unit, experiment) as warnings:
+            pubsub.publish(f"{topic}/set", 10)
+            assert wait_for(lambda: any("heater_duty_cycle" in warning["message"] for warning in warnings))
 
-    pubsub.subscribe_and_callback(
-        collect,
-        f"pioreactor/{unit}/{experiment}/temperature_automation/heater_duty_cycle",
-    )
-
-    with Thermostat(unit=unit, experiment=experiment, target_temperature=40):
-        # should produce an "Unable to set heater_duty_cycle"
-        pubsub.publish(
-            f"pioreactor/{unit}/{experiment}/temperature_automation/heater_duty_cycle/set",
-            10,
-        )
-
-        assert wait_for(lambda: len(dc_msgs) > 0, timeout=1.0)
-
-    assert len(dc_msgs) > 0
+        assert job.heater_duty_cycle == job.pwm.duty_cycle == 37.0
 
 
 def test_coprime() -> None:

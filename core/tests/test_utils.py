@@ -3,7 +3,10 @@
 import gc
 import signal
 import weakref
+from contextlib import ExitStack
+from typing import Callable
 from unittest.mock import MagicMock
+from unittest.mock import PropertyMock
 
 import pytest
 from pioreactor import whoami
@@ -66,16 +69,113 @@ def test_get_running_pio_job_id_single() -> None:
     assert get_running_pio_job_id("stirring") is None
 
 
-def test_mqtt_disconnect_exit() -> None:
-    unit = "test_unit"
-    experiment = "test_mqtt_disconnect_exit"
-    name = "test_name"
-
+@pytest.mark.parametrize("borrowed", [False, True])
+def test_mqtt_disconnect_exit(monkeypatch: pytest.MonkeyPatch, borrowed: bool) -> None:
     client = FakeMQTTClient()
-    with managed_lifecycle(unit, experiment, name, mqtt_client=client, exit_on_mqtt_disconnect=True) as state:
-        state._on_disconnect()  # Simulate broker disconnect
-        state.block_until_disconnected()  # exits immediately
-        assert state.exit_event.is_set()
+
+    def create_client(*, on_disconnect: Callable[..., None], **_kwargs: object) -> FakeMQTTClient:
+        client.on_disconnect = on_disconnect
+        return client
+
+    monkeypatch.setattr("pioreactor.utils.create_client", create_client)
+    with managed_lifecycle(
+        "test_unit",
+        "test_mqtt_disconnect_exit",
+        "job",
+        mqtt_client=client if borrowed else None,
+        exit_on_mqtt_disconnect=True,
+    ) as state:
+        assert not state.exit_event.is_set()
+        assert client.on_disconnect is not None
+        client.on_disconnect(client, None, None, 1, None)
+        assert state.exit_event.wait(timeout=0.1)
+
+    assert client.shutdown_called is (not borrowed)
+    if borrowed:
+        assert client.on_disconnect is None
+
+
+@pytest.mark.parametrize("close_first_before_disconnect", [False, True])
+def test_shared_mqtt_disconnect_reaches_active_borrowers_and_original_callback(
+    close_first_before_disconnect: bool,
+) -> None:
+    client = FakeMQTTClient()
+    original = MagicMock()
+    client.on_disconnect = original
+    with ExitStack() as first_context, ExitStack() as second_context:
+        first = first_context.enter_context(
+            managed_lifecycle(
+                "test_unit", "shared", "first", mqtt_client=client, exit_on_mqtt_disconnect=True
+            )
+        )
+        second = second_context.enter_context(
+            managed_lifecycle(
+                "test_unit", "shared", "second", mqtt_client=client, exit_on_mqtt_disconnect=True
+            )
+        )
+        if close_first_before_disconnect:
+            first_context.close()
+        assert not second.exit_event.is_set()
+        assert client.on_disconnect is not None
+        client.on_disconnect(client, "userdata", None, 1, None)
+        assert second.exit_event.wait(timeout=0.1)
+        assert first.exit_event.is_set()
+        original.assert_called_once_with(client, "userdata", None, 1, None)
+    assert client.on_disconnect is original
+    assert not client.shutdown_called
+
+
+@pytest.mark.parametrize("failed_state", ["init", "ready"])
+def test_borrowed_disconnect_callback_restored_if_lifecycle_start_fails(
+    failed_state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_publish(_topic: str, payload: str, **_kwargs: object) -> None:
+        if payload == failed_state:
+            raise RuntimeError("connection lost")
+
+    def fail_unsubscribe(_topic: str) -> None:
+        raise RuntimeError("unsubscribe failed")
+
+    client = FakeMQTTClient(on_publish=fail_publish)
+    original = MagicMock()
+    client.on_disconnect = original
+    if failed_state == "ready":
+        monkeypatch.setattr(client, "unsubscribe", fail_unsubscribe)
+    with pytest.raises(RuntimeError, match="connection lost") as failure:
+        with managed_lifecycle(
+            "test_unit", "startup", "failed_job", mqtt_client=client, exit_on_mqtt_disconnect=True
+        ):
+            pytest.fail("Lifecycle entered despite the publish error")
+    assert client.on_disconnect is original
+    assert client.callbacks == {}
+    assert not client.shutdown_called
+    assert not is_pio_job_running("failed_job")
+    if failed_state == "ready":
+        assert any("unsubscribe failed" in note for note in failure.value.__notes__)
+
+
+@pytest.mark.parametrize("borrowed", [False, True])
+def test_client_setup_failure_releases_lifecycle_resources(
+    borrowed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = FakeMQTTClient()
+    initial_handlers = [signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)]
+    error = RuntimeError("client setup failed")
+    if borrowed:
+        monkeypatch.setattr(FakeMQTTClient, "on_disconnect", PropertyMock(side_effect=error), raising=False)
+    else:
+        monkeypatch.setattr("pioreactor.utils.create_client", MagicMock(side_effect=error))
+    with pytest.raises(RuntimeError, match="client setup failed"):
+        managed_lifecycle(
+            "test_unit",
+            "startup",
+            "failed_job",
+            mqtt_client=client if borrowed else None,
+            exit_on_mqtt_disconnect=True,
+        )
+    assert not client.shutdown_called
+    assert not is_pio_job_running("failed_job")
+    assert [signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)] == initial_handlers
 
 
 def test_managed_lifecycle_requires_active_unit(monkeypatch) -> None:

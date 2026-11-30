@@ -14,6 +14,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 import pytest
+from flask.testing import FlaskClient
 from huey.exceptions import RateLimitExceeded
 from huey.storage import SqliteStorage
 from pioreactor import hardware
@@ -948,8 +949,10 @@ def test_update_clock_sets_date_then_persists_fake_hwclock(monkeypatch: pytest.M
     ]
 
 
-def test_update_clock_does_not_persist_when_date_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    """If `date -s` fails, return False and do not persist a bad clock."""
+def test_update_clock_reports_date_failure_without_persisting(
+    client: FlaskClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tasks.huey, "_immediate", True)
     monkeypatch.setattr(tasks.whoami, "is_testing_env", lambda: False)
     calls: list[list[str]] = []
 
@@ -959,7 +962,11 @@ def test_update_clock_does_not_persist_when_date_fails(monkeypatch: pytest.Monke
 
     monkeypatch.setattr(tasks, "run", fake_run)
 
-    assert tasks.update_clock.call_local("2025-01-31T12:34:56Z") is False
+    queued = client.post("/unit_api/system/utc_clock", json={"utc_clock_time": "2025-01-31T12:34:56Z"})
+    assert queued.status_code == 202
+    result = client.get(queued.get_json()["result_url_path"]).get_json()
+    assert result["status"] == "failed"
+    assert "system clock" in result["error"]
     assert calls == [["sudo", "date", "-s", "2025-01-31T12:34:56Z"]]
 
 
@@ -973,6 +980,66 @@ def test_update_clock_persist_failure_is_non_fatal(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(tasks, "run", fake_run)
 
     assert tasks.update_clock.call_local("2025-01-31T12:34:56Z") is True
+
+
+def test_worker_clock_sync_reports_chronyd_error_and_restarts_service(
+    client: FlaskClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tasks.huey, "_immediate", True)
+    monkeypatch.setattr(tasks.whoami, "is_testing_env", lambda: False)
+    monkeypatch.setattr("pioreactor.web.unit_api.HOSTNAME", "worker")
+    monkeypatch.setattr("pioreactor.web.unit_api.get_leader_hostname", lambda: "leader")
+    calls: list[list[str]] = []
+
+    def check_call(cmd: list[str]) -> None:
+        calls.append(cmd)
+        if "chronyd" in cmd:
+            raise subprocess.CalledProcessError(1, cmd)
+
+    monkeypatch.setattr(tasks, "check_call", check_call)
+    queued = client.post("/unit_api/system/utc_clock")
+    assert queued.status_code == 202
+    result = client.get(queued.get_json()["result_url_path"]).get_json()
+    assert result["status"] == "failed"
+    assert "chronyd" in result["error"]
+    assert calls[-1] == ["sudo", "systemctl", "start", "chrony"]
+
+
+@pytest.mark.parametrize("date_exit_code, expected_http", [(1, 502), (0, 202)])
+def test_cluster_clock_syncs_workers_only_after_leader_clock_is_set(
+    client: FlaskClient, monkeypatch: pytest.MonkeyPatch, date_exit_code: int, expected_http: int
+) -> None:
+    monkeypatch.setattr(tasks.huey, "_immediate", True)
+    monkeypatch.setattr(tasks.whoami, "is_testing_env", lambda: False)
+    monkeypatch.setattr("pioreactor.web.api.get_leader_hostname", lambda: "leader")
+    monkeypatch.setattr("pioreactor.web.api.get_all_workers", lambda: ["leader", "worker"])
+    monkeypatch.setattr(tasks, "resolve_to_address", lambda unit: unit)
+    events: list[str] = []
+
+    def run(cmd: list[str]) -> _RC:
+        events.append(cmd[1])
+        return _RC(date_exit_code if cmd[1] == "date" else 0)
+
+    def request_clock(address: str, endpoint: str, **kwargs: Any) -> Response:
+        events.append(address)
+        return _response(202, {"result_url_path": "/unit_api/task_results/clock"})
+
+    monkeypatch.setattr(tasks, "run", run)
+    monkeypatch.setattr(pubsub, "post_into", request_clock)
+    monkeypatch.setattr(
+        pubsub,
+        "get_from",
+        lambda *args, **kwargs: _response(200, {"task_id": "clock", "status": "succeeded", "result": True}),
+    )
+    response = client.post("/api/system/utc_clock", json={"utc_clock_time": "2025-01-31T12:34:56Z"})
+    assert response.status_code == expected_http
+    if date_exit_code:
+        assert events == ["date"]
+        assert "leader clock" in response.get_json()["error"]
+    else:
+        payload = client.get(response.get_json()["result_url_path"]).get_json()
+        assert payload["result"]["worker"]["ok"]
+        assert events == ["date", "systemctl", "worker"]
 
 
 def test_check_model_hardware_runs_for_v1_hat_regardless_of_model_version(
@@ -1625,6 +1692,7 @@ def test_update_app_across_cluster_excludes_leader_from_worker_phase(
 def test_update_app_from_release_archive_across_cluster_skips_worker_phase_without_non_leader_workers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(tasks.huey, "_immediate", True)
     check_calls: list[list[str]] = []
     run_calls: list[list[str]] = []
 
@@ -1638,9 +1706,8 @@ def test_update_app_from_release_archive_across_cluster_skips_worker_phase_witho
     monkeypatch.setattr(tasks, "run", lambda cmd: run_calls.append(cmd) or FakeCompletedProcess())
     monkeypatch.setattr(tasks, "sleep", lambda _: None)
 
-    assert tasks.update_app_from_release_archive_across_cluster.call_local(
-        "/tmp/release_26.4.2.zip", "$broadcast"
-    )
+    result = tasks.queue_archive_update("/tmp/release_26.4.2.zip", "$broadcast")
+    assert result.get()["archive_update"]["units"] == {"leader": "installed"}
     assert check_calls == [
         [
             tasks.PIO_EXECUTABLE,
@@ -1658,6 +1725,7 @@ def test_update_app_from_release_archive_across_cluster_skips_worker_phase_witho
 def test_update_app_from_release_archive_across_cluster_updates_only_non_leader_workers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(tasks.huey, "_immediate", True)
     check_calls: list[list[str]] = []
     run_calls: list[list[str]] = []
 
@@ -1671,9 +1739,12 @@ def test_update_app_from_release_archive_across_cluster_updates_only_non_leader_
     monkeypatch.setattr(tasks, "run", lambda cmd: run_calls.append(cmd) or FakeCompletedProcess())
     monkeypatch.setattr(tasks, "sleep", lambda _: None)
 
-    assert tasks.update_app_from_release_archive_across_cluster.call_local(
-        "/tmp/release_26.4.2.zip", "$broadcast"
-    )
+    result = tasks.queue_archive_update("/tmp/release_26.4.2.zip", "$broadcast")
+    assert result.get()["archive_update"]["units"] == {
+        "leader": "installed",
+        "worker1": "submitted",
+        "worker2": "submitted",
+    }
     assert check_calls == [
         [
             tasks.PIO_EXECUTABLE,
@@ -1711,37 +1782,103 @@ def test_update_app_from_release_archive_across_cluster_updates_only_non_leader_
     assert len(run_calls) == 4
 
 
-def test_update_app_from_release_archive_across_cluster_skips_update_when_copy_fails(
+@pytest.mark.parametrize(
+    "target, failed_commands, expected, terminal_status",
+    [
+        (
+            "$broadcast",
+            {("worker1", "cp"), ("worker2", "update")},
+            {
+                "leader": "installed",
+                "worker1": "copy_failed",
+                "worker2": "submission_failed",
+                "worker3": "submitted",
+            },
+            "failed",
+        ),
+        ("worker1", {("worker1", "cp")}, {"worker1": "copy_failed"}, "failed"),
+        ("worker2", set(), {"worker2": "submitted"}, "succeeded"),
+    ],
+)
+def test_archive_update_reports_each_target_outcome(
+    client: FlaskClient,
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    target: str,
+    failed_commands: set[tuple[str, str]],
+    expected: dict[str, str],
+    terminal_status: str,
 ) -> None:
-    run_calls: list[list[str]] = []
+    from pioreactor.release_archive import ReleaseArchiveManifest
 
-    monkeypatch.setattr(tasks, "get_workers_in_inventory", lambda: ("leader", "worker1", "worker2"))
+    monkeypatch.setattr(tasks.huey, "_immediate", True)
+    archive = tmp_path / "release_26.4.2.zip"
+    archive.write_bytes(b"release")
+    manifest = ReleaseArchiveManifest(format=1, product="pioreactor", version="26.4.2", files={})
+    monkeypatch.setattr("pioreactor.web.api.verify_release_archive", lambda _: manifest)
+    monkeypatch.setattr("pioreactor.web.api.tempfile.gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(
+        tasks, "get_workers_in_inventory", lambda: ("leader", "worker1", "worker2", "worker3")
+    )
     monkeypatch.setattr(tasks, "get_leader_hostname", lambda: "leader")
     monkeypatch.setattr(tasks, "check_call", lambda cmd: None)
     monkeypatch.setattr(tasks, "sleep", lambda _: None)
+    attempted: list[tuple[str, str]] = []
 
-    class FakeCompletedProcess:
-        def __init__(self, returncode: int) -> None:
-            self.returncode = returncode
+    def run(cmd: list[str]) -> subprocess.CompletedProcess:
+        attempt = (cmd[-1], cmd[1])
+        attempted.append(attempt)
+        return subprocess.CompletedProcess(cmd, 1 if attempt in failed_commands else 0)
 
-    def fake_run(cmd: list[str]) -> FakeCompletedProcess:
-        run_calls.append(cmd)
-        copy_failed = cmd[1] == "cp" and cmd[-1] == "worker1"
-        return FakeCompletedProcess(1 if copy_failed else 0)
-
-    monkeypatch.setattr(tasks, "run", fake_run)
-
-    assert tasks.update_app_from_release_archive_across_cluster.call_local(
-        "/tmp/release_26.4.2.zip", "$broadcast"
+    monkeypatch.setattr(tasks, "run", run)
+    queued = client.post(
+        "/api/system/update_from_archive", json={"release_archive_location": str(archive), "units": target}
     )
-    updated = [cmd[-1] for cmd in run_calls if cmd[1] == "update"]
-    assert updated == ["worker2"]
+    assert queued.status_code == 202
+    result = client.get(queued.get_json()["result_url_path"]).get_json()
+    assert result["status"] == terminal_status
+    assert result["result"] is (terminal_status == "succeeded")
+    assert result["units"] == expected
+    for unit, outcome in expected.items():
+        if outcome == "installed":
+            continue
+        assert [command for worker, command in attempted if worker == unit] == (
+            ["cp"] if outcome == "copy_failed" else ["cp", "update"]
+        )
+    for unit, _ in failed_commands:
+        assert unit in result["error"]
+
+
+def test_archive_update_result_is_persisted_before_restarting_huey(
+    client: FlaskClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(tasks.huey, "_immediate", False)
+    monkeypatch.setattr(tasks.huey, "storage", SqliteStorage(tasks.huey.name, filename=tmp_path / "huey.db"))
+    monkeypatch.setattr(tasks, "get_leader_hostname", lambda: "leader")
+    monkeypatch.setattr(tasks, "get_workers_in_inventory", lambda: ("leader", "worker"))
+    monkeypatch.setattr(tasks, "run", lambda cmd: subprocess.CompletedProcess(cmd, 1))
+    monkeypatch.setattr(tasks, "sleep", lambda _: None)
+    statuses_before_restart: list[dict] = []
+
+    def check_call(cmd: list[str]) -> None:
+        if cmd[1:] == ["systemctl", "restart", "pioreactor-web.target"]:
+            statuses_before_restart.append(client.get(f"/unit_api/task_results/{result.id}").get_json())
+
+    monkeypatch.setattr(tasks, "check_call", check_call)
+    result = tasks.queue_archive_update("/tmp/release.zip", "$broadcast")
+    tasks.huey.execute(tasks.huey.dequeue())
+    assert statuses_before_restart == []
+    tasks.huey.execute(tasks.huey.dequeue())
+    (terminal,) = statuses_before_restart
+    assert terminal["status"] == "failed"
+    assert terminal["units"] == {"leader": "installed", "worker": "copy_failed"}
+    assert client.get(f"/unit_api/task_results/{result.id}").get_json() == terminal
 
 
 def test_update_app_from_usb_release_archive_stages_archive_on_workers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(tasks.huey, "_immediate", True)
     check_calls: list[list[str]] = []
     run_calls: list[list[str]] = []
 
@@ -1755,9 +1892,8 @@ def test_update_app_from_usb_release_archive_stages_archive_on_workers(
     monkeypatch.setattr(tasks, "run", lambda cmd: run_calls.append(cmd) or FakeCompletedProcess())
     monkeypatch.setattr(tasks, "sleep", lambda _: None)
 
-    assert tasks.update_app_from_release_archive_across_cluster.call_local(
-        "/run/pioreactor/usb/usb-1/release_26.4.2.zip", "$broadcast"
-    )
+    result = tasks.queue_archive_update("/run/pioreactor/usb/usb-1/release_26.4.2.zip", "$broadcast")
+    assert result.get()["archive_update"]["units"] == {"leader": "installed", "worker1": "submitted"}
     assert check_calls == [
         [
             tasks.PIO_EXECUTABLE,
@@ -1815,6 +1951,7 @@ def test_update_app_from_release_archive_removes_staged_archive_even_on_failure(
 def test_update_app_from_release_archive_updates_leader_when_selected(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(tasks.huey, "_immediate", True)
     check_calls: list[list[str]] = []
     run_calls: list[list[str]] = []
 
@@ -1827,9 +1964,8 @@ def test_update_app_from_release_archive_updates_leader_when_selected(
     monkeypatch.setattr(tasks, "run", lambda cmd: run_calls.append(cmd) or FakeCompletedProcess())
     monkeypatch.setattr(tasks, "sleep", lambda _: None)
 
-    assert tasks.update_app_from_release_archive_across_cluster.call_local(
-        "/run/pioreactor/usb/usb-1/release_26.4.2.zip", "leader"
-    )
+    result = tasks.queue_archive_update("/run/pioreactor/usb/usb-1/release_26.4.2.zip", "leader")
+    assert result.get()["archive_update"]["units"] == {"leader": "installed"}
     assert check_calls == [
         [
             tasks.PIO_EXECUTABLE,

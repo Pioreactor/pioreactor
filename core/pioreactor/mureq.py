@@ -31,6 +31,7 @@ __all__ = [
     "DEFAULT_UA",
     "HTTPErrorStatus",
     "HTTPException",
+    "RequestNotSent",
     "Response",
     "TooManyRedirects",
     "basic_auth",
@@ -49,6 +50,10 @@ _NON_ESCAPE_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
 
 DEFAULT_TIMEOUT = 10.0
 DEFAULT_UA = "Python/Pioreactor"
+
+
+class RequestNotSent(HTTPException):
+    """The initial connection failed before any HTTP request was sent."""
 
 
 def basic_auth(username: str, password: str) -> str:
@@ -204,6 +209,11 @@ def yield_response(
         enc_params = ""  # don't reappend enc_params if we get redirected
         visited_urls.append(url)
         try:
+            if len(visited_urls) == 1:
+                try:
+                    conn.connect()
+                except OSError as exc:
+                    raise RequestNotSent(str(exc)) from exc
             try:
                 conn.request(method, path, headers=dict(headers), body=prepared_body)
                 response = conn.getresponse()

@@ -15,13 +15,12 @@ from pioreactor.calibrations.structured_session import CalibrationSession
 from pioreactor.calibrations.structured_session import utc_iso_timestamp
 from pioreactor.config import config
 from pioreactor.config import temporary_config_change
+from pioreactor.utils.akimas import akima_eval
+from pioreactor.utils.akimas import akima_fit
 
 
 def _example_akima() -> structs.AkimaFitData:
-    return structs.AkimaFitData(
-        knots=[0.0, 1.0],
-        coefficients=[[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]],
-    )
+    return akima_fit([0.0, 1.0, 2.0, 3.0], [1.0, 3.0, 2.0, 5.0])
 
 
 def _example_estimator() -> structs.ODFusionEstimator:
@@ -41,16 +40,12 @@ def _example_estimator() -> structs.ODFusionEstimator:
     )
 
 
-def test_affine_transform_cubic_fit_data_scales_knots_and_coeffs() -> None:
+def test_affine_transform_preserves_signal_at_transformed_concentrations() -> None:
     akima = _example_akima()
-
     transformed = od_fusion_offset._affine_transform_cubic_fit_data(akima, scale_logc=2.0, offset_logc=1.0)
 
-    assert transformed.knots == [1.0, 3.0]
-    assert transformed.coefficients == [
-        [1.0, 1.0, 0.75, 0.5],
-        [5.0, 3.0, 1.75, 1.0],
-    ]
+    for logc in [0.0, 0.25, 0.75, 1.25, 1.75, 2.25, 2.75, 3.0]:
+        assert akima_eval(transformed, 2.0 * logc + 1.0) == pytest.approx(akima_eval(akima, logc))
 
 
 def test_affine_transform_cubic_fit_data_rejects_non_positive_scale() -> None:
@@ -82,8 +77,8 @@ def test_apply_logc_affine_to_estimator_applies_transform() -> None:
         assert updated.min_logc == pytest.approx(1.2)
         assert updated.max_logc == pytest.approx(3.4)
         assert updated.angles == ["45"]
-        assert updated.mu_splines["45"].knots == [1.0, 3.0]
-        assert updated.sigma_splines_log["45"].knots == [1.0, 3.0]
+        assert updated.mu_splines["45"].knots == [1.0, 3.0, 5.0, 7.0]
+        assert updated.sigma_splines_log["45"].knots == [1.0, 3.0, 5.0, 7.0]
 
         recorded_data = updated.recorded_data
         assert recorded_data["base_recorded_data"] == {"base": "data"}

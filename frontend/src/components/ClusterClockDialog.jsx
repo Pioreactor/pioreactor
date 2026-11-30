@@ -109,15 +109,20 @@ function ClusterClockDialog({open, onClose, leaderHostname}) {
         body: JSON.stringify({ utc_clock_time: dayjs(timestampLocal, "YYYY-MM-DD HH:mm:ss").utc().format() }),
       });
       if (!response.ok) {
-        throw new Error(`Request failed with status: ${response.status}`);
+        const payload = await response.json().catch(() => null);
+        throw new Error(payload?.error || `Could not set the leader clock (HTTP ${response.status}).`);
       }
       const broadcastData = await response.json();
-      await checkTaskCallback(broadcastData.result_url_path);
+      const {result} = await checkTaskCallback(broadcastData.result_url_path);
+      const failedUnits = Object.entries(result).filter(([, outcome]) => !outcome.ok || outcome.value !== true);
+      if (failedUnits.length) {
+        throw new Error(`Clock sync failed on ${failedUnits.map(([unit]) => unit).join(", ")}. Check the units and retry.`);
+      }
       await new Promise((resolve) => setTimeout(resolve, 1000));
 
       fetchBroadcastData();
     } catch (err) {
-      setError("Unable to update cluster clocks. Check your connection and retry.");
+      setError(err.message || "Unable to update cluster clocks. Check your connection and retry.");
       console.error("Error posting timestamp:", err);
     } finally {
       setUpdatingClock(false);

@@ -10,6 +10,7 @@ import typing as t
 import uuid
 import zipfile
 from contextlib import ExitStack
+from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
 from io import BytesIO
@@ -61,6 +62,7 @@ from pioreactor.release_archive import ReleaseArchiveVerificationError
 from pioreactor.release_archive import verify_release_archive
 from pioreactor.structs import CalibrationBase
 from pioreactor.structs import Dataset
+from pioreactor.utils.locks import local_file_lock
 from pioreactor.utils.networking import is_using_local_access_point
 from pioreactor.utils.networking import resolve_to_address
 from pioreactor.utils.timing import current_utc_datetime
@@ -92,6 +94,7 @@ from pioreactor.web.utils import is_valid_unix_filename
 from pioreactor.web.utils import load_automation_descriptors
 from pioreactor.web.utils import load_background_job_descriptors
 from pioreactor.web.utils import load_settings_collection_descriptors
+from pioreactor.web.utils import read_requested_clock_time
 from pioreactor.web.utils import validate_sqlite_identifier
 from pioreactor.web.utils import wait_for_bool_task_result
 from pioreactor.whoami import is_testing_env
@@ -1411,19 +1414,20 @@ def set_system_utc_clock() -> DelayedResponseReturnValue:
       "utc_clock_time": "2025-01-31T12:34:56Z"
     }
     """
-    body = decode_request_body(structs.SetClockTimeRequest)
-    # first update the leader:
-    task1 = tasks.multicast(
-        "POST",
-        "/unit_api/system/utc_clock",
-        [get_leader_hostname()],
-        json={"utc_clock_time": body.utc_clock_time},
-    )
-    task1.get(blocking=True, timeout=20)
-
-    # then tell the workers to update to leader's value (via chrony)
-    task2 = fanout.broadcast_across_workers("POST", "/unit_api/system/utc_clock")
-    return create_task_response(task2)
+    timestamp = read_requested_clock_time()
+    try:
+        result = tasks.update_clock(timestamp).get(blocking=True, timeout=20)
+    except (HueyException, TaskException) as error:
+        abort_with(502, "Could not confirm the leader clock update.", cause=str(error))
+    if result is not True:
+        abort_with(
+            502,
+            "Could not set the leader clock.",
+            remediation="Check the leader and retry before syncing worker clocks.",
+        )
+    leader = get_leader_hostname()
+    workers = [worker for worker in get_all_workers() if worker != leader]
+    return create_task_response(tasks.multicast("POST", "/unit_api/system/utc_clock", workers))
 
 
 # util
@@ -3277,6 +3281,9 @@ def update_app_from_release_archive() -> DelayedResponseReturnValue:
     """
     Update the Pioreactor app across the cluster from a staged release archive.
 
+    The terminal task response includes a `units` map. The leader completes its installation
+    locally. Each remote worker reports whether its update was submitted or which stage failed.
+
     JSON body:
     {
       "release_archive_location": "/tmp/pioreactor_release.zip",
@@ -3322,7 +3329,7 @@ def update_app_from_release_archive() -> DelayedResponseReturnValue:
     )
     shutil.copy2(body.release_archive_location, staged_release_archive_location)
 
-    task = tasks.update_app_from_release_archive_across_cluster(
+    task = tasks.queue_archive_update(
         staged_release_archive_location,
         units=body.units,
     )
@@ -4531,18 +4538,34 @@ def add_worker() -> ResponseReturnValue:
             remediation="Use the Pioreactor hostname, without a .local suffix. Don't use the IP address, or any non-alphanumeric characters.",
         )
 
+    added_at = datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
     nrows = modify_app_db(
         """
         INSERT INTO workers (pioreactor_unit, added_at, is_active, model_name, model_version)
-        VALUES (?, STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'NOW'), 1, ?, ?)
+        VALUES (?, ?, 1, ?, ?)
         ON CONFLICT(pioreactor_unit) DO NOTHING
         """,
-        (pioreactor_unit, model_name, model_version),
+        (pioreactor_unit, added_at, model_name, model_version),
     )
     if nrows > 0:
-        return {"status": "success"}, 201
+        return {"status": "success", "added_at": added_at}, 201
 
     return {"status": "success"}, 200
+
+
+@api_bp.route("/workers/<pioreactor_unit>/registration/<added_at>", methods=["DELETE"])
+def rollback_worker_registration(pioreactor_unit: str, added_at: str) -> ResponseReturnValue:
+    """Undo the inventory row created by a failed setup, without contacting the worker."""
+    modify_app_db(
+        """
+        DELETE FROM workers WHERE pioreactor_unit = ? AND added_at = ?
+        AND NOT EXISTS (
+            SELECT 1 FROM experiment_worker_assignments WHERE pioreactor_unit = workers.pioreactor_unit
+        )
+        """,
+        (pioreactor_unit, added_at),
+    )
+    return "", 204
 
 
 @api_bp.route("/workers/<pioreactor_unit>", methods=["DELETE"])
@@ -4798,7 +4821,7 @@ def publish_worker_experiment_assignment(
     pioreactor_unit: str,
     experiment: str | None,
     assigned_at: str | None,
-) -> None:
+) -> bool:
     topic = f"pioreactor/{pioreactor_unit}/$experiment/assignment"
     payload = {
         "pioreactor_unit": pioreactor_unit,
@@ -4808,12 +4831,14 @@ def publish_worker_experiment_assignment(
     }
 
     try:
-        publish(topic, encode(payload), retain=True)
+        publish(topic, encode(payload), retain=True, qos=QOS.AT_LEAST_ONCE)
     except Exception as error:
         logger.error(
             f"Unable to publish retained experiment assignment for `{pioreactor_unit}`: {error}",
             exc_info=True,
         )
+        return False
+    return True
 
 
 @api_bp.route("/workers/assignments", methods=["GET"])
@@ -4862,6 +4887,7 @@ def get_active_experiments() -> ResponseReturnValue:
 
 
 @api_bp.route("/workers/assignments", methods=["DELETE"])
+@local_file_lock("experiment-assignments.lock")
 def remove_all_workers_from_all_experiments() -> DelayedResponseReturnValue:
     workers = query_app_db("SELECT pioreactor_unit FROM experiment_worker_assignments")
 
@@ -4965,62 +4991,49 @@ def get_list_of_historical_workers_for_experiment(experiment: str) -> ResponseRe
 
 
 @api_bp.route("/experiments/<experiment>/workers", methods=["PUT"])
+@local_file_lock("experiment-assignments.lock", shared=True)
 def add_worker_to_experiment(experiment: str) -> ResponseReturnValue:
-    """Assign a worker, treating a retry of the current assignment as a no-op.
+    """Assign a worker and publish the current assignment, including on a retry.
 
     Assigning the worker to a different experiment remains a reassignment: it
     closes the previous history entry and stops jobs from that experiment.
+    Serialize assignment changes through their retained publication so an older
+    request cannot overwrite the broker with a superseded assignment.
     """
     data = decode_request_body(structs.AddWorkerToExperimentRequest)
     pioreactor_unit = data.pioreactor_unit
 
     registered_worker_or_abort(pioreactor_unit)
+    with local_file_lock(f"experiment-assignment-{quote(pioreactor_unit, safe='')}.lock"):
+        return _assign_worker(pioreactor_unit, experiment)
 
+
+def _assign_worker(pioreactor_unit: str, experiment: str) -> ResponseReturnValue:
     # Reassignment is modeled as replacing the worker's current assignment row.
     # With recursive triggers enabled on the app DB connection, the implicit delete
     # from INSERT OR REPLACE updates experiment_worker_assignments_history correctly.
-    existing_assignment = query_app_db(
-        "SELECT experiment FROM experiment_worker_assignments WHERE pioreactor_unit = ?",
+    previous = query_app_db(
+        "SELECT experiment, assigned_at FROM experiment_worker_assignments WHERE pioreactor_unit = ?",
         (pioreactor_unit,),
         one=True,
     )
-    previous_experiment = None
-    if isinstance(existing_assignment, dict):
-        previous_experiment = existing_assignment.get("experiment")
-
-    if previous_experiment == experiment:
-        return {"status": "success"}, 200
-
-    row_counts = modify_app_db(
-        """
-        INSERT OR REPLACE INTO experiment_worker_assignments (pioreactor_unit, experiment, assigned_at)
-        SELECT ?, ?, STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'NOW')
-        WHERE NOT EXISTS (
-            SELECT 1
-            FROM experiment_worker_assignments
-            WHERE pioreactor_unit = ? AND experiment = ?
+    if isinstance(previous, dict) and previous["experiment"] == experiment:
+        assigned_at = previous["assigned_at"]
+    else:
+        assigned_at = current_utc_timestamp()
+        row_count = modify_app_db(
+            "INSERT OR REPLACE INTO experiment_worker_assignments (pioreactor_unit, experiment, assigned_at) "
+            "VALUES (?, ?, ?)",
+            (pioreactor_unit, experiment, assigned_at),
         )
-        """,
-        (pioreactor_unit, experiment, pioreactor_unit, experiment),
-    )
-    if row_counts > 0:
-        assignment = query_app_db(
-            "SELECT assigned_at FROM experiment_worker_assignments WHERE pioreactor_unit = ?",
-            (pioreactor_unit,),
-            one=True,
-        )
-        assigned_at = assignment["assigned_at"] if isinstance(assignment, dict) else None
-        publish_worker_experiment_assignment(pioreactor_unit, experiment, assigned_at)
-
-        # The SQLite replace updates assignment history, but it does not stop any
-        # still-running jobs from the previous experiment. That cleanup is an
-        # application-level side effect, so we do it explicitly here on reassignment.
-        if previous_experiment and previous_experiment != experiment:
+        if row_count == 0:
+            abort_with(500, "Failed to assign the worker.", remediation="Check database logs and retry.")
+        if isinstance(previous, dict):
             multicast_to_worker(
                 "POST",
                 pioreactor_unit,
                 "/unit_api/jobs/stop",
-                json={"experiment": previous_experiment},
+                json={"experiment": previous["experiment"]},
             )
 
         publish_to_experiment_log(
@@ -5030,31 +5043,24 @@ def add_worker_to_experiment(experiment: str) -> ResponseReturnValue:
             level="INFO",
         )
 
-        return {"status": "success"}, 200
-
-    current_assignment = query_app_db(
-        "SELECT experiment FROM experiment_worker_assignments WHERE pioreactor_unit = ?",
-        (pioreactor_unit,),
-        one=True,
-    )
-    if isinstance(current_assignment, dict) and current_assignment.get("experiment") == experiment:
-        # A concurrent identical request completed between the initial read
-        # and the conditional write.
-        return {"status": "success"}, 200
-
-    abort_with(
-        500,
-        "Failed to add to database.",
-        cause="Failed to insert assignment into database.",
-        remediation="Check database logs and retry.",
-    )
+    if not publish_worker_experiment_assignment(pioreactor_unit, experiment, assigned_at):
+        abort_with(
+            503,
+            "Assignment saved, but publishing it to the MQTT broker failed.",
+            remediation="Retry the same assignment once the MQTT broker is available.",
+        )
+    return {"status": "success"}, 200
 
 
 @api_bp.route("/experiments/<experiment>/workers/<pioreactor_unit>", methods=["DELETE"])
+@local_file_lock("experiment-assignments.lock", shared=True)
 def remove_worker_from_experiment(experiment: str, pioreactor_unit: str) -> ResponseReturnValue:
     registered_worker_or_abort(pioreactor_unit)
+    with local_file_lock(f"experiment-assignment-{quote(pioreactor_unit, safe='')}.lock"):
+        return _unassign_worker(pioreactor_unit, experiment)
 
-    # unassign
+
+def _unassign_worker(pioreactor_unit: str, experiment: str) -> ResponseReturnValue:
     row_count = modify_app_db(
         "DELETE FROM experiment_worker_assignments WHERE pioreactor_unit = ? AND experiment = ?",
         (pioreactor_unit, experiment),
@@ -5079,6 +5085,7 @@ def remove_worker_from_experiment(experiment: str, pioreactor_unit: str) -> Resp
 
 
 @api_bp.route("/experiments/<experiment>/workers", methods=["DELETE"])
+@local_file_lock("experiment-assignments.lock")
 def remove_workers_from_experiment(experiment: str) -> DelayedResponseReturnValue:
     workers = query_app_db(
         "SELECT pioreactor_unit FROM experiment_worker_assignments WHERE experiment = ?",

@@ -42,6 +42,7 @@ class FakeMQTTClient:
         message_info_factory: Callable[[], FakeMQTTMessageInfo] | None = None,
     ) -> None:
         self.on_publish = on_publish
+        self.on_disconnect: Callable[..., None] | None = None
         self.message_info_factory = message_info_factory or FakeMQTTMessageInfo
         self.published: list[tuple[str, Any, bool]] = []
         self.publish_calls: list[dict[str, Any]] = []

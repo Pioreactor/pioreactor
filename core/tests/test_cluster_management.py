@@ -31,21 +31,23 @@ def test_get_active_workers_in_inventory(active_workers_in_cluster) -> None:
     assert set(units) == set(active_workers_in_cluster)
 
 
-@pytest.mark.parametrize("experiment", ["testexp", "another"])
-def test_get_workers_in_experiment(active_workers_in_cluster, experiment) -> None:
-    """get_workers_in_experiment should return workers for a given experiment"""
-    units = get_workers_in_experiment(experiment)
-    assert isinstance(units, tuple)
-    # mock returns only active workers for experiment
-    assert set(units) == set(active_workers_in_cluster)
+def test_workers_in_experiment_respect_assignment_and_activity(monkeypatch: pytest.MonkeyPatch) -> None:
+    assignments = {
+        "/api/experiments/first/workers": (
+            b'[{"pioreactor_unit":"unit1","is_active":1},{"pioreactor_unit":"unit2","is_active":0}]'
+        ),
+        "/api/experiments/second/workers": b'[{"pioreactor_unit":"unit3","is_active":1}]',
+    }
 
+    def get_assignments(endpoint: str) -> Response:
+        return Response(endpoint, 200, {}, assignments[endpoint])
 
-@pytest.mark.parametrize("experiment", ["testexp", "another"])
-def test_get_active_workers_in_experiment(active_workers_in_cluster, experiment) -> None:
-    """get_active_workers_in_experiment should return only active workers for a given experiment"""
-    units = get_active_workers_in_experiment(experiment)
-    assert isinstance(units, tuple)
-    assert set(units) == set(active_workers_in_cluster)
+    monkeypatch.setattr(cluster_management, "get_from_leader", get_assignments)
+
+    assert set(get_workers_in_experiment("first")) == {"unit1", "unit2"}
+    assert get_active_workers_in_experiment("first") == ("unit1",)
+    assert get_workers_in_experiment("second") == ("unit3",)
+    assert get_active_workers_in_experiment("second") == ("unit3",)
 
 
 def test_cluster_status_surfaces_structured_api_error(monkeypatch) -> None:
@@ -74,10 +76,9 @@ def test_cluster_status_surfaces_structured_api_error(monkeypatch) -> None:
 class _AddWorkerEvents:
     """Stubs everything `pio workers add` touches outside the process, and records the calls."""
 
-    def __init__(self, monkeypatch, join_error: str | None = None, register_status: int = 201) -> None:
+    def __init__(self, monkeypatch, register_status: int = 201) -> None:
         from types import SimpleNamespace
         from unittest.mock import Mock
-        from pioreactor.exc import SSHError
 
         self.events: list[tuple] = []
 
@@ -91,8 +92,6 @@ class _AddWorkerEvents:
                 self.events.append(("reboot", address, detach))
                 return
             self.events.append(("join", address, command, detach))
-            if join_error is not None:
-                raise SSHError(join_error)
 
         def register(endpoint: str, json: dict) -> Response:
             self.events.append(("register", json))
@@ -102,11 +101,6 @@ class _AddWorkerEvents:
         monkeypatch.setattr(cluster_management.whoami, "is_testing_env", lambda: False)
         monkeypatch.setattr(cluster_management, "create_logger", lambda *_args, **_kwargs: Mock())
         monkeypatch.setattr(cluster_management, "put_into_leader", register)
-        monkeypatch.setattr(
-            cluster_management,
-            "delete_from_leader",
-            lambda endpoint: self.events.append(("unregister", endpoint)),
-        )
         monkeypatch.setattr(
             cluster_management,
             "set_config_value_in_file",
@@ -207,25 +201,6 @@ def test_add_worker_registers_before_configuring_then_reboots(
     assert ("--model-name pioreactor_40ml --model-version 1.5" in join_command) is selected
 
 
-@pytest.mark.parametrize("register_status, unregistered", [(201, True), (200, False)])
-def test_add_worker_failed_join_does_not_reboot_and_drops_only_a_new_registration(
-    monkeypatch: pytest.MonkeyPatch, register_status: int, unregistered: bool
-) -> None:
-    events = _AddWorkerEvents(
-        monkeypatch,
-        join_error="Error: Stop activities before changing the model.",
-        register_status=register_status,
-    )
-    monkeypatch.setattr(cluster_management, "_find_reachable_worker_add_address", lambda *a: "10.0.0.5")
-
-    result = CliRunner().invoke(add_worker, ["unit1"])
-
-    assert result.exit_code == 1
-    assert result.output == "Error: Unable to configure unit1: Stop activities before changing the model.\n"
-    expected = ["ssh_setup", "register", "stage", "join"] + (["unregister"] if unregistered else [])
-    assert events.names() == expected
-
-
 @pytest.mark.parametrize(
     "address, pinned", [("10.0.0.5", True), ("unit1.local", False), ("2001:db8::5", False)]
 )
@@ -276,3 +251,21 @@ def test_update_active_sends_the_new_active_value_for_the_worker(monkeypatch) ->
     assert result.exit_code == 0, result.output
     assert calls == [("/api/workers/worker1/is_active", {"is_active": 0})]
     assert result.output == "Updated worker1's active to False\n"
+
+
+def test_assign_worker_reports_saved_assignment_and_mqtt_retry_advice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unavailable(endpoint: str, **kwargs: object) -> Response:
+        return Response(
+            endpoint,
+            503,
+            {},
+            b'{"error":"Assignment saved, but publishing failed.","status":503,"remediation":"Retry the same assignment."}',
+        )
+
+    monkeypatch.setattr(cluster_management, "put_into_leader", unavailable)
+    result = CliRunner().invoke(cluster_management.assign_worker_to_experiment, ["worker1", "exp1"])
+    assert result.exit_code != 0
+    assert "Assignment saved" in result.output
+    assert "Retry the same assignment." in result.output

@@ -424,12 +424,13 @@ def test_app_commands_from_release_metadata_uses_release_archive_flow(monkeypatc
             [
                 "sudo",
                 "sqlite3",
+                "-bail",
                 "-cmd",
                 ".timeout 15000",
                 config_module.config.get("storage", "database"),
                 f".read {tmp_rls_dir}/update.sql",
             ],
-            10,
+            2.5,
         ),
         (
             [
@@ -444,8 +445,6 @@ def test_app_commands_from_release_metadata_uses_release_archive_flow(monkeypatc
         ),
         (["sudo", "rm", "-f", archive_location], 97),
     ]
-    sqlite_update_command = next(command for command in cmds if command[0][:2] == ["sudo", "sqlite3"])
-    assert sqlite_update_command[2] is True
 
 
 def test_app_commands_from_release_metadata_requires_release_archive(monkeypatch) -> None:

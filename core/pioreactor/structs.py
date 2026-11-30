@@ -6,7 +6,6 @@ These define structs for internal data structures including MQTT messages, and a
 import typing as t
 from datetime import datetime
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 from msgspec import field
 from msgspec import Meta
@@ -19,6 +18,7 @@ from pioreactor import exc
 from pioreactor import types as pt
 from pioreactor.logging import create_logger
 from pioreactor.utils.files import is_valid_unix_filename
+from pioreactor.utils.files import write_file_atomically
 from pioreactor.utils.timing import current_utc_datetime
 
 
@@ -280,21 +280,10 @@ class CalibrationBase(Struct, tag_field="calibration_type", kw_only=True):
         logger = create_logger("calibrations", experiment="$experiment")
 
         out_file = self.path_on_disk_for_device(device)
-        device_dir = out_file.parent
-        device_dir.mkdir(parents=True, exist_ok=True)
+        out_file.parent.mkdir(parents=True, exist_ok=True)
 
         self.__post_init__()
-        # Replace the complete artifact so a failed write never truncates a valid calibration.
-        payload = yaml_encode(self)
-        with NamedTemporaryFile(dir=device_dir, prefix=".calibration-", delete=False) as f:
-            temporary_path = Path(f.name)
-            try:
-                f.write(payload)
-                f.flush()
-                temporary_path.chmod(out_file.stat().st_mode & 0o777 if out_file.exists() else 0o644)
-                temporary_path.replace(out_file)
-            finally:
-                temporary_path.unlink(missing_ok=True)
+        write_file_atomically(out_file, yaml_encode(self))
 
         logger.info(f"Saved {device} calibration `{self.calibration_name}` to {out_file}")
         return str(out_file)
@@ -454,12 +443,8 @@ class EstimatorBase(Struct, tag_field="estimator_type", kw_only=True):
         logger = create_logger("estimators", experiment="$experiment")
 
         out_file = self.path_on_disk_for_device(device)
-        device_dir = out_file.parent
-        device_dir.mkdir(parents=True, exist_ok=True)
-
-        # Serialize to YAML
-        with out_file.open("wb") as f:
-            f.write(yaml_encode(self))
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        write_file_atomically(out_file, yaml_encode(self))
 
         logger.info(f"Saved estimator `{self.estimator_name}` to {out_file}")
         return str(out_file)

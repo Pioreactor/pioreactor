@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -220,6 +221,36 @@ def test_abort_calibration_session_reports_cleanup_error(client, monkeypatch) ->
     assert stored["session"]["status"] == "aborted"
 
 
+@pytest.mark.parametrize("outer_fails", [False, True])
+def test_overlapping_aborts_preserve_cleanup_errors(
+    client: FlaskClient, monkeypatch: pytest.MonkeyPatch, outer_fails: bool
+) -> None:
+    _patch_protocols(monkeypatch)
+    session = DummyProtocol.start_session("device")
+    save_calibration_session(session)
+    endpoint = f"/unit_api/calibrations/sessions/{session.session_id}"
+    nested = False
+
+    def cleanup(session: CalibrationSession, executor: object = None) -> None:
+        nonlocal nested
+        if nested:
+            raise RuntimeError("second cleanup failed")
+        nested = True
+        assert client.post(f"{endpoint}/abort").status_code == 500
+        if outer_fails:
+            raise RuntimeError("first cleanup failed")
+
+    monkeypatch.setattr(DummyProtocol, "on_session_abort", cleanup)
+    response = client.post(f"{endpoint}/abort")
+    assert response.status_code == 500
+    stored = client.get(endpoint).get_json()["session"]
+    assert stored["status"] == "aborted"
+    assert stored["error"] == response.get_json()["error"]
+    assert "second cleanup failed" in stored["error"]
+    if outer_fails:
+        assert "first cleanup failed" in stored["error"]
+
+
 @pytest.mark.parametrize(
     "body",
     [
@@ -270,33 +301,46 @@ def test_advance_calibration_session_invalid_float_list_fails_the_task(client, m
     assert "Invalid 'values', expected list of numbers." in task["error"]
 
 
-class AbortedDuringStep(SessionStep):
-    step_id = "intro"
+def test_abort_while_a_step_runs_is_kept(client: FlaskClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pioreactor.calibrations import structured_session
 
-    def render(self, ctx: SessionContext):
-        return steps.action("Slow", "Someone aborts while this runs.")
+    active_resources = {"existing"}
 
-    def advance(self, ctx: SessionContext):
-        aborted = DummyProtocol.start_session("device")
-        aborted.status = "aborted"
-        save_calibration_session(aborted)
-        return NextStep()
+    class StartResource(IntroStep):
+        def advance(self, ctx: SessionContext) -> SessionStep:
+            active_resources.add("new")
+            ctx.data["resources"].append("new")
+            return NextStep()
 
+    class Protocol(DummyProtocol):
+        step_registry = {"intro": StartResource, "next": NextStep}
 
-class AbortedDuringStepProtocol(DummyProtocol):
-    step_registry = {AbortedDuringStep.step_id: AbortedDuringStep, NextStep.step_id: NextStep}
+        @classmethod
+        def on_session_abort(cls, session: CalibrationSession, executor: object = None) -> None:
+            active_resources.difference_update(session.data["resources"])
 
-
-def test_abort_while_a_step_runs_is_kept(client, monkeypatch) -> None:
-    _use_protocol(monkeypatch, AbortedDuringStepProtocol)
-
-    session = AbortedDuringStepProtocol.start_session("device")
+    _use_protocol(monkeypatch, Protocol)
+    session = Protocol.start_session("device")
+    session.data["resources"] = ["existing"]
     save_calibration_session(session)
+    endpoint = f"/unit_api/calibrations/sessions/{session.session_id}"
+    encode = structured_session.json_encode
 
+    def abort_before_step_write(proposed: CalibrationSession) -> bytes:
+        payload = encode(proposed)
+        if proposed.step_id == "next" and proposed.status == "in_progress":
+            # The step has returned and its write is pending. Finish a real abort on another connection.
+            response = client.post(f"{endpoint}/abort")
+            assert response.status_code == 200
+            assert response.get_json()["session"]["status"] == "aborted"
+        return payload
+
+    monkeypatch.setattr(structured_session, "json_encode", abort_before_step_write)
     task = _advance(client, session.session_id, {})
-
     assert task["status"] == "succeeded"
     assert task["result"]["session"]["status"] == "aborted"
+    assert client.get(endpoint).get_json()["session"]["status"] == "aborted"
+    assert active_resources == set()
 
 
 def test_abort_is_persisted_before_cleanup(client: FlaskClient, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -346,9 +390,67 @@ def test_abort_during_advance_cleans_up_newly_started_resources(
     session = Protocol.start_session("device")
     session.step_id = "start"
     save_calibration_session(session)
-    _advance(client, session.session_id, {})
+    task = _advance(client, session.session_id, {})
+    assert task["status"] == "succeeded"
     assert cleaned == ["started-during-abort"]
     assert load_calibration_session(session.session_id).status == "aborted"
+
+
+def test_abort_after_failed_camera_capture_retries_cleanup_of_the_session_preview(
+    client: FlaskClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from pioreactor.calibrations.protocols import camera_manual_focus
+    from pioreactor.calibrations.structured_session import load_calibration_session
+    from pioreactor.camera import camera_focus_preview_path
+    from pioreactor.camera import delete_camera_focus_preview
+
+    monkeypatch.setattr(camera_manual_focus, "is_pio_job_running", lambda jobs: [False] * len(jobs))
+    session = camera_manual_focus.start_manual_focus_session("camera")
+    preview = camera_focus_preview_path(session.session_id, tmp_path)
+    fail_cleanup = True
+    errors_during_retry: list[str | None] = []
+
+    def execute(action: str, payload: dict[str, str]) -> dict[str, bool]:
+        assert payload["unit"] == session.data["unit"]
+        session_id = payload["session_id"]
+        if action == "camera_focus_capture":
+            output = camera_focus_preview_path(session_id, tmp_path)
+            output.parent.mkdir(parents=True)
+            output.write_bytes(b"preview")
+            raise RuntimeError("capture result lost")
+        assert action == "camera_focus_cleanup"
+        if fail_cleanup:
+            raise OSError("preview still busy")
+        persisted = load_calibration_session(session_id)
+        assert persisted is not None
+        errors_during_retry.append(persisted.error)
+        return {"deleted": delete_camera_focus_preview(session_id, tmp_path)}
+
+    monkeypatch.setattr(api.tasks, "execute_calibration_action", execute)
+    save_calibration_session(session)
+    endpoint = f"/unit_api/calibrations/sessions/{session.session_id}"
+
+    assert _advance(client, session.session_id, {})["status"] == "failed"
+    stored = client.get(endpoint).get_json()["session"]
+    assert stored["status"] == "in_progress"
+    assert stored["step_id"] == "take_snapshot"
+    assert stored["data"]["focus_scores"] == []
+    assert preview.is_file()
+
+    response = client.post(f"{endpoint}/abort")
+    assert response.status_code == 500
+    error = response.get_json()["error"]
+    assert "preview still busy" in error
+    assert preview.is_file()
+
+    fail_cleanup = False
+    response = client.post(f"{endpoint}/abort")
+    assert response.status_code == 200
+    assert errors_during_retry == [error]
+    assert not preview.exists()
+    stored = client.get(endpoint).get_json()["session"]
+    assert stored["status"] == "aborted"
+    assert stored["error"] == "Calibration aborted by user."
 
 
 def test_stale_wait_poll_returns_current_step_without_advancing(

@@ -9,7 +9,7 @@ CORE_REQUIREMENTS = [
     "click==8.5.1",
     "paho-mqtt==2.2.0",
     "colorlog==6.10.1",
-    "msgspec==0.22.0",
+    "msgspec==0.23.0",
     "crudini==0.9.6",
     "iniparse==0.5",
     "blinker==1.9.0",

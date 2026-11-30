@@ -479,13 +479,16 @@ def get_update_app_commands(
                         [
                             "sudo",
                             "sqlite3",
+                            # Stop before any later COMMIT can persist a failed migration.
+                            "-bail",
                             "-cmd",
                             ".timeout 15000",
                             database_path,
                             f".read {tmp_rls_dir}/update.sql",
                         ],
-                        10,
-                        allow_failure=True,
+                        # Before the pip install: a failed migration leaves the old app in place,
+                        # so rerunning the same update retries it.
+                        2.5,
                     ),
                     update_command(
                         [
@@ -939,11 +942,18 @@ def kill(
     if not (job_name or experiment or job_source or all_jobs or job_id):
         raise click.Abort("Provide an option to kill. See --help")
 
-    with JobManager() as jm:
-        count = jm.kill_jobs(
-            all_jobs=all_jobs, job_name=job_name, experiment=experiment, job_source=job_source, job_id=job_id
-        )
-    click.echo(f"Killed {count} job{'s' if count != 1 else ''}.")
+    try:
+        with JobManager() as jm:
+            count = jm.kill_jobs(
+                all_jobs=all_jobs,
+                job_name=job_name,
+                experiment=experiment,
+                job_source=job_source,
+                job_id=job_id,
+            )
+    except OSError as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"Requested stop for {count} job{'s' if count != 1 else ''}.")
 
 
 @pio.group(name="jobs", short_help="job-related commands")

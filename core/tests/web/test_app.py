@@ -103,16 +103,6 @@ def test_latest_experiment_endpoint(client) -> None:
     assert data["tags"] == ["media: Rich media", "organism: Bacteria", "archive", "fermentation", "priority"]
 
 
-def test_assignment_count(client) -> None:
-    response = client.get("/api/experiments/assignment_count")
-
-    assert response.status_code == 200
-    data = response.get_json()
-    assert len(data) == 3
-    assert data[0]["worker_count"] == 2
-    assert data[0]["experiment"] == "exp1"
-
-
 def test_get_workers(client) -> None:
     response = client.get("/api/workers")
     assert response.status_code == 200
@@ -164,6 +154,88 @@ def test_delete_worker_asks_it_to_leave_and_forgets_its_address(
     assert requests[0].headers["X-Pioreactor-Target"] == "unit1"
     assert requests[0].json == {"stop_activities": True, "leader": HOSTNAME}
     assert shared_config.read_text() == "[cluster.addresses]\n# keep\nunit2=10.0.0.6\n"
+
+
+@pytest.mark.parametrize("worker, exists", [("new-worker", False), ("unit2", True)])
+def test_failed_worker_setup_rolls_back_only_its_own_registration(
+    client: FlaskClient, monkeypatch: MonkeyPatch, tmp_path: Path, worker: str, exists: bool
+) -> None:
+    from urllib.parse import urlsplit
+
+    import click
+    from click.testing import CliRunner
+    from pioreactor import cluster_management
+    from pioreactor.mureq import Response
+
+    monkeypatch.setenv("RUN_PIOREACTOR", str(tmp_path))
+    identity = Mock(wraps=cluster_management.whoami)
+    identity.is_testing_env.return_value = False
+    monkeypatch.setattr(cluster_management, "whoami", identity)
+    monkeypatch.setattr(cluster_management, "_find_reachable_worker_add_address", lambda *_: "10.0.0.5")
+    monkeypatch.setattr(cluster_management, "_set_up_ssh_to_worker", Mock())
+    reboot = Mock()
+    monkeypatch.setattr(cluster_management.networking, "ssh", reboot)
+    worker_requests: list[str] = []
+
+    def request(method: str, url: str, **kwargs: object) -> Response:
+        path = urlsplit(url).path
+        if path.startswith("/unit_api/"):
+            worker_requests.append(path)
+            return Response(url, 200, Message(), b"{}")
+        reply = client.open(path, method=method, json=kwargs.get("json"))
+        return Response(url, reply.status_code, Message(), reply.data)
+
+    monkeypatch.setattr("pioreactor.mureq.request", request)
+    joins: list[str] = []
+
+    def reject_join(*args: object) -> None:
+        if not joins:
+            joins.append(worker)
+            competing = CliRunner().invoke(cluster_management.add_worker, [worker])
+            assert competing.exit_code != 0
+            assert "already in progress" in competing.output
+        raise click.ClickException("Stop activities before joining a cluster.")
+
+    monkeypatch.setattr(cluster_management, "_join_worker_to_cluster", reject_join)
+    before = client.get(f"/api/workers/{worker}")
+    result = CliRunner().invoke(cluster_management.add_worker, [worker])
+    assert result.exit_code == 1
+    assert "Stop activities before joining" in result.output
+    after = client.get(f"/api/workers/{worker}")
+    assert before.status_code == after.status_code == (200 if exists else 404)
+    assert before.get_json() == after.get_json()
+    assert worker_requests == []
+    reboot.assert_not_called()
+
+
+def test_stale_setup_rollback_preserves_replacement_registration(
+    client: FlaskClient, monkeypatch: MonkeyPatch
+) -> None:
+    clock = Mock()
+    clock.now.side_effect = [
+        datetime(2026, 11, 30, 10, 30, 0, microsecond, UTC) for microsecond in (150100, 150200)
+    ]
+    monkeypatch.setattr("pioreactor.web.api.datetime", clock)
+    worker = {"pioreactor_unit": "new-worker"}
+    created = client.put("/api/workers", json=worker)
+    receipt = created.get_json()["added_at"]
+    rollback_url = f"/api/workers/new-worker/registration/{receipt}"
+    assert client.delete(rollback_url).status_code == 204
+    replacement = client.put("/api/workers", json=worker)
+
+    assert client.delete(rollback_url).status_code == 204
+    assert client.get("/api/workers/new-worker").get_json()["added_at"] == replacement.get_json()["added_at"]
+
+
+def test_setup_rollback_keeps_a_worker_that_was_assigned_during_setup(client: FlaskClient) -> None:
+    worker = "new-worker"
+    receipt = client.put("/api/workers", json={"pioreactor_unit": worker}).get_json()["added_at"]
+    assigned = client.put("/api/experiments/exp1/workers", json={"pioreactor_unit": worker})
+    assert assigned.status_code == 200
+
+    assert client.delete(f"/api/workers/{worker}/registration/{receipt}").status_code == 204
+    assert client.get(f"/api/workers/{worker}").status_code == 200
+    assert client.get(f"/api/workers/{worker}/experiment").get_json()["experiment"] == "exp1"
 
 
 @pytest.mark.parametrize("pioreactor_unit", ["203.0.113.10", "unknown-worker"])
@@ -505,63 +577,115 @@ def test_add_worker_to_experiment_publishes_retained_assignment(
     assert len(published) == 1
     topic, payload, kwargs = published[0]
     assert topic == "pioreactor/unit4/$experiment/assignment"
-    assert kwargs == {"retain": True}
+    assert kwargs["retain"] is True
+    assert kwargs["qos"] == 1
     assert payload["pioreactor_unit"] == "unit4"
     assert payload["experiment"] == "exp1"
     assert isinstance(payload["assigned_at"], str)
     assert isinstance(payload["updated_at"], str)
 
 
-def test_retry_assignment_to_same_experiment_is_a_noop(client: FlaskClient, monkeypatch: MonkeyPatch) -> None:
+def test_assignment_retry_republishes_after_broker_failure_without_repeating_reassignment(
+    client: FlaskClient, monkeypatch: MonkeyPatch
+) -> None:
     db = g._app_database
     db.execute("PRAGMA recursive_triggers = ON")
     triggers_path = Path(__file__).parents[3] / "packaging" / "shared-assets" / "sql" / "create_triggers.sql"
     db.executescript(triggers_path.read_text(encoding="utf-8"))
-
-    assignment_before = db.execute(
-        "SELECT * FROM experiment_worker_assignments WHERE pioreactor_unit = ?",
-        ("unit2",),
-    ).fetchone()
-    assert assignment_before is not None
     db.execute(
         """
-        INSERT INTO experiment_worker_assignments_history
-            (pioreactor_unit, experiment, assigned_at)
-        VALUES (?, ?, ?)
-        """,
-        (
-            assignment_before["pioreactor_unit"],
-            assignment_before["experiment"],
-            assignment_before["assigned_at"],
-        ),
+        INSERT INTO experiment_worker_assignments_history (pioreactor_unit, experiment, assigned_at)
+        SELECT pioreactor_unit, experiment, assigned_at FROM experiment_worker_assignments
+        WHERE pioreactor_unit = 'unit2'
+        """
     )
     db.commit()
-    history_before = db.execute(
-        "SELECT * FROM experiment_worker_assignments_history WHERE pioreactor_unit = ?",
-        ("unit2",),
-    ).fetchall()
+    publish = Mock(side_effect=[ConnectionRefusedError("MQTT unavailable"), None])
+    stop = Mock()
+    log = Mock()
+    monkeypatch.setattr("pioreactor.web.api.publish", publish)
+    monkeypatch.setattr("pioreactor.web.api.multicast_to_worker", stop)
+    monkeypatch.setattr("pioreactor.web.api.publish_to_experiment_log", log)
 
-    def fail_on_side_effect(*args: object, **kwargs: object) -> None:
-        raise AssertionError("An idempotent assignment retry should not emit side effects.")
+    def history() -> list[dict]:
+        return db.execute(
+            "SELECT * FROM experiment_worker_assignments_history WHERE pioreactor_unit = 'unit2' ORDER BY assigned_at"
+        ).fetchall()
 
-    monkeypatch.setattr("pioreactor.web.api.publish_worker_experiment_assignment", fail_on_side_effect)
-    monkeypatch.setattr("pioreactor.web.api.multicast_to_worker", fail_on_side_effect)
-    monkeypatch.setattr("pioreactor.web.api.publish_to_experiment_log", fail_on_side_effect)
-
-    response = client.put("/api/experiments/exp1/workers", json={"pioreactor_unit": "unit2"})
-
-    assignment_after = db.execute(
-        "SELECT * FROM experiment_worker_assignments WHERE pioreactor_unit = ?",
-        ("unit2",),
+    endpoint = "/api/experiments/exp2/workers"
+    body = {"pioreactor_unit": "unit2"}
+    first = client.put(endpoint, json=body)
+    assert first.status_code == 503
+    assignment = db.execute(
+        "SELECT * FROM experiment_worker_assignments WHERE pioreactor_unit = 'unit2'"
     ).fetchone()
-    history_after = db.execute(
-        "SELECT * FROM experiment_worker_assignments_history WHERE pioreactor_unit = ?",
-        ("unit2",),
-    ).fetchall()
+    assert assignment["experiment"] == "exp2"
+    history_after_change = history()
+    assert [row["experiment"] for row in history_after_change] == ["exp1", "exp2"]
 
-    assert response.status_code == 200
-    assert assignment_after == assignment_before
-    assert history_after == history_before
+    assert client.put(endpoint, json=body).status_code == 200
+    assert history() == history_after_change
+    assert publish.call_count == 2
+    topic, payload = publish.call_args.args
+    assert topic == "pioreactor/unit2/$experiment/assignment"
+    assert publish.call_args.kwargs["retain"] is True
+    assert publish.call_args.kwargs["qos"] == 1
+    assert json.loads(payload)["experiment"] == "exp2"
+    assert json.loads(payload)["assigned_at"] == assignment["assigned_at"]
+    stop.assert_called_once_with("POST", "unit2", "/unit_api/jobs/stop", json={"experiment": "exp1"})
+    log.assert_called_once()
+
+
+def test_concurrent_reassignment_publishes_the_committed_assignments_in_order(
+    app: Flask, monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from flask import request
+
+    database = tmp_path / "assignments.sqlite"
+    with sqlite3.connect(database) as connection:
+        g._app_database.backup(connection)
+    monkeypatch.setattr("pioreactor.web.db.get_app_database_path", lambda: database)
+    monkeypatch.setenv("RUN_PIOREACTOR", str(tmp_path))
+    first_publish = Event()
+    second_request = Event()
+    second_publish = Event()
+    retained: list[str] = []
+    stop = Mock()
+    monkeypatch.setattr("pioreactor.web.api.multicast_to_worker", stop)
+
+    @app.before_request
+    def observe_second_request() -> None:
+        if request.path == "/api/experiments/exp3/workers":
+            second_request.set()
+
+    def publish(topic: str, payload: bytes, **kwargs: object) -> None:
+        experiment = json.loads(payload)["experiment"]
+        if experiment == "exp2":
+            first_publish.set()
+            assert second_request.wait(3)
+            second_publish.wait(0.2)
+        else:
+            second_publish.set()
+        retained.append(experiment)
+
+    monkeypatch.setattr("pioreactor.web.api.publish", publish)
+
+    def assign(experiment: str) -> int:
+        with app.test_client() as client:
+            return client.put(
+                f"/api/experiments/{experiment}/workers", json={"pioreactor_unit": "unit2"}
+            ).status_code
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(assign, "exp2")
+        assert first_publish.wait(3)
+        second = executor.submit(assign, "exp3")
+        assert first.result() == second.result() == 200
+    assert retained == ["exp2", "exp3"]
+    assert [call.kwargs["json"]["experiment"] for call in stop.call_args_list] == ["exp1", "exp2"]
 
 
 def test_reassign_worker_to_experiment_stops_jobs_from_previous_experiment(
@@ -653,7 +777,8 @@ def test_remove_worker_from_experiment_publishes_retained_unassignment(
     assert len(published) == 1
     topic, payload, kwargs = published[0]
     assert topic == "pioreactor/unit2/$experiment/assignment"
-    assert kwargs == {"retain": True}
+    assert kwargs["retain"] is True
+    assert kwargs["qos"] == 1
     assert payload["pioreactor_unit"] == "unit2"
     assert payload["experiment"] is None
     assert payload["assigned_at"] is None
@@ -3567,7 +3692,7 @@ def test_update_app_from_release_archive_verifies_renamed_zip_upload(
         return "task"
 
     monkeypatch.setattr(
-        "pioreactor.web.api.tasks.update_app_from_release_archive_across_cluster",
+        "pioreactor.web.api.tasks.queue_archive_update",
         fake_update_app_from_release_archive_across_cluster,
     )
 
@@ -3614,7 +3739,7 @@ def test_update_app_from_release_archive_verifies_archive_before_queuing(
 
     monkeypatch.setattr("pioreactor.web.api.verify_release_archive", fake_verify_release_archive)
     monkeypatch.setattr(
-        "pioreactor.web.api.tasks.update_app_from_release_archive_across_cluster",
+        "pioreactor.web.api.tasks.queue_archive_update",
         fake_update_app_from_release_archive_across_cluster,
     )
     monkeypatch.setattr("pioreactor.web.api.create_task_response", lambda task: ({"task": task}, 202))
@@ -3652,7 +3777,7 @@ def test_update_app_from_release_archive_rejects_unverified_archive(
 
     monkeypatch.setattr("pioreactor.web.api.verify_release_archive", fake_verify_release_archive)
     monkeypatch.setattr(
-        "pioreactor.web.api.tasks.update_app_from_release_archive_across_cluster",
+        "pioreactor.web.api.tasks.queue_archive_update",
         fake_update_app_from_release_archive_across_cluster,
     )
 

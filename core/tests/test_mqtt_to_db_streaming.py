@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 import sqlite3
+from collections.abc import Iterator
+from contextlib import closing
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
@@ -13,6 +15,7 @@ from pioreactor import structs
 from pioreactor.automations import temperature  # noqa: F401
 from pioreactor.background_jobs.base import BackgroundJob
 from pioreactor.config import config
+from pioreactor.config import temporary_config_change
 from pioreactor.pubsub import collect_all_logs_of_level
 from pioreactor.pubsub import publish
 from pioreactor.utils import local_intermittent_storage
@@ -49,11 +52,23 @@ def test_pwm_channels_parse_without_leader_hardware_or_model(
     }
 
 
-def seed_experiment(cursor: sqlite3.Cursor, experiment: str) -> None:
-    cursor.execute(
-        "INSERT OR IGNORE INTO experiments (experiment, created_at, started_at) VALUES (?1, ?2, ?2)",
-        (experiment, current_utc_datetime().isoformat()),
-    )
+@pytest.fixture
+def streaming_database(
+    tmp_path: Path, request: pytest.FixtureRequest
+) -> Iterator[tuple[sqlite3.Cursor, str]]:
+    database = tmp_path / "pioreactor.sqlite"
+    experiment = request.node.name
+    with (
+        temporary_config_change(config, "storage", "database", str(database)),
+        closing(sqlite3.connect(database, autocommit=True)) as connection,
+    ):
+        connection.executescript((SHARED_SQL_DIR / "create_tables.sql").read_text())
+        connection.executescript((SHARED_SQL_DIR / "create_triggers.sql").read_text())
+        connection.execute(
+            "INSERT INTO experiments (experiment, created_at, started_at) VALUES (?1, ?2, ?2)",
+            (experiment, current_utc_datetime().isoformat()),
+        )
+        yield connection.cursor(), experiment
 
 
 def test_start_passive_listeners_resubscribes_to_database_topics() -> None:
@@ -110,21 +125,11 @@ def test_testing_data_is_filtered() -> None:
         assert len(bucket) == 0
 
 
-def test_dosing_events_land_in_db() -> None:
+def test_dosing_events_land_in_db(streaming_database: tuple[sqlite3.Cursor, str]) -> None:
     from pioreactor.actions.pump import add_media
 
     unit = get_unit_name()
-    exp = "test_dosing_events_land_in_db"
-    connection = sqlite3.connect(config["storage"]["database"])
-    cursor = connection.cursor()
-
-    cursor.executescript("DROP TABLE IF EXISTS dosing_events;")
-    cursor.executescript("DROP TRIGGER IF EXISTS update_pioreactor_unit_activity_data_from_dosing_events;")
-    cursor.executescript((SHARED_SQL_DIR / "create_tables.sql").read_text())
-    cursor.executescript((SHARED_SQL_DIR / "create_triggers.sql").read_text())
-    seed_experiment(cursor, exp)
-
-    connection.commit()
+    cursor, exp = streaming_database
 
     parsers = [
         m2db.TopicToParserToTable("pioreactor/+/+/dosing_events", m2db.parse_dosing_events, "dosing_events"),
@@ -192,18 +197,9 @@ def test_parse_dosing_events_normalizes_timestamp_for_text_comparison() -> None:
     assert row["timestamp"] == "2026-01-01T17:00:00.123Z"
 
 
-def test_bioreactor_topics_land_in_db() -> None:
+def test_bioreactor_topics_land_in_db(streaming_database: tuple[sqlite3.Cursor, str]) -> None:
     unit = get_unit_name()
-    exp = "test_bioreactor_topics_land_in_db"
-    connection = sqlite3.connect(config["storage"]["database"])
-    cursor = connection.cursor()
-
-    cursor.executescript("DROP TABLE IF EXISTS liquid_volumes;")
-    cursor.executescript("DROP TABLE IF EXISTS alt_media_fractions;")
-    cursor.executescript((SHARED_SQL_DIR / "create_tables.sql").read_text())
-    seed_experiment(cursor, exp)
-
-    connection.commit()
+    cursor, exp = streaming_database
 
     parsers = [
         m2db.TopicToParserToTable(

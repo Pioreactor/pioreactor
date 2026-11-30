@@ -97,7 +97,7 @@ def test_failed_atomic_replace_preserves_file(tmp_path: Path, monkeypatch: pytes
     with pytest.raises(OSError, match="disk error"):
         candidate.save_to_disk_for_device("media_pump")
     assert path.read_bytes() == previous
-    assert list(path.parent.glob(".calibration-*")) == []
+    assert list(path.parent.iterdir()) == [path]
 
 
 def test_decode_rejects_misaligned_mask() -> None:

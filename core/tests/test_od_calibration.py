@@ -1,18 +1,29 @@
 # -*- coding: utf-8 -*-
 # test_od_calibration
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
 from click.testing import CliRunner
+from pioreactor import calibrations
 from pioreactor import structs
 from pioreactor.calibrations import load_active_calibration
 from pioreactor.calibrations import load_calibration
+from pioreactor.calibrations.protocols import od_standards
+from pioreactor.cli import calibrations as cli_calibrations
 from pioreactor.cli.calibrations import analyze_calibration
 from pioreactor.cli.calibrations import run_calibration
 from pioreactor.config import config
-from pioreactor.config import temporary_config_change
 from pioreactor.utils.timing import current_utc_datetime
 from pioreactor.whoami import get_unit_name
+
+
+@pytest.fixture(autouse=True)
+def isolated_calibration_storage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(calibrations, "CALIBRATION_PATH", tmp_path / "calibrations")
+    monkeypatch.setattr(cli_calibrations, "CALIBRATION_PATH", tmp_path / "calibrations")
+    monkeypatch.setitem(config["storage"], "persistent_cache", str(tmp_path / "persistent.sqlite"))
+    monkeypatch.setitem(config["storage"], "temporary_cache", str(tmp_path / "temporary.sqlite"))
 
 
 def test_analyze() -> None:
@@ -91,37 +102,24 @@ def test_analyze_produces_reproducible_unanchored_calibration(fit: str) -> None:
         cal.path_on_disk_for_device("od90").unlink()
 
 
-@pytest.mark.slow
-@pytest.mark.parametrize("rpm", [0, 500])
-def test_run_od_standards(rpm: float) -> None:
-    calibration_name = f"od-cal-{uuid4().hex}"
-    input_ = "\n".join(
-        [
-            "",
-            calibration_name,
-            "4",
-            str(rpm),
-            "",
-            "0.0",
-            "",
-            "1",
-            "",
-            "0.5",
-            "",
-            "0.1",
-            "y",
-        ]
+def test_run_od_standards(monkeypatch: pytest.MonkeyPatch) -> None:
+    voltages = iter([0.1, 0.5])
+    monkeypatch.setattr(
+        od_standards,
+        "_read_voltages_from_adc",
+        lambda channels, _experiment: dict.fromkeys(channels, next(voltages)),
     )
-    with temporary_config_change(config, "od_reading.config", "ir_led_intensity", "70"):
-        runner = CliRunner()
-        result = runner.invoke(run_calibration, ["--device", "od90"], input=input_)
-        assert not result.exception
-        cal = load_calibration("od90", calibration_name)
-        assert cal.curve_data_.type == "spline"
-        assert cal.x == "OD600"
-        assert cal.y == "Voltage"
-        assert cal.recorded_data["x"] == [0.0, 1.0, 0.5, 0.1]
+    monkeypatch.setitem(config["od_reading.config"], "ir_led_intensity", "70")
+    calibration_name = "cli-standards"
+    # Start, name, sample count, RPM, then place and measure each standard and activate.
+    answers = ["", calibration_name, "2", "0", "", "0", "", "1", "y"]
+    result = CliRunner().invoke(
+        run_calibration, ["--device", "od90", "--protocol-name", "standards"], input="\n".join(answers)
+    )
+    assert result.exit_code == 0, result.output
 
     active_cal = load_active_calibration("od90")
-    assert active_cal is not None
+    assert isinstance(active_cal, structs.OD600Calibration)
     assert active_cal.calibration_name == calibration_name
+    assert active_cal.recorded_data == {"x": [0.0, 1.0], "y": [0.1, 0.5]}
+    assert active_cal.x_to_y(0.5) == pytest.approx(0.3)

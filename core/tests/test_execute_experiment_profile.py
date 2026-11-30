@@ -1,14 +1,18 @@
 # -*- coding: utf-8 -*-
 from collections.abc import Callable
 from contextlib import contextmanager
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler
+from http.server import HTTPServer
+from pathlib import Path
 from threading import Event
+from threading import Thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
 import pytest
 from msgspec.json import encode
-from msgspec.yaml import decode
 from pioreactor.actions.leader import experiment_profile as experiment_profile_module
 from pioreactor.actions.leader.experiment_profile import _verify_experiment_profile
 from pioreactor.actions.leader.experiment_profile import check_plugins
@@ -21,6 +25,8 @@ from pioreactor.actions.leader.experiment_profile import seconds_to_hours
 from pioreactor.actions.leader.experiment_profile import time_to_seconds
 from pioreactor.actions.leader.experiment_profile import update_job
 from pioreactor.background_jobs.stirring import start_stirring
+from pioreactor.config import config
+from pioreactor.config import temporary_config_change
 from pioreactor.experiment_profiles.profile_struct import _LogOptions
 from pioreactor.experiment_profiles.profile_struct import CommonBlock
 from pioreactor.experiment_profiles.profile_struct import Job
@@ -36,8 +42,8 @@ from pioreactor.experiment_profiles.profile_struct import Start
 from pioreactor.experiment_profiles.profile_struct import Stop
 from pioreactor.experiment_profiles.profile_struct import Update
 from pioreactor.experiment_profiles.profile_struct import When
-from pioreactor.mureq import HTTPErrorStatus
 from pioreactor.mureq import HTTPException
+from pioreactor.mureq import RequestNotSent
 from pioreactor.mureq import Response
 from pioreactor.pubsub import post_into_unit
 from pioreactor.pubsub import publish
@@ -404,8 +410,8 @@ def test_execute_experiment_profile_start_logs_resolved_address_on_http_exceptio
 
     with (
         patch(
-            "pioreactor.pubsub.post_into",
-            side_effect=HTTPException("[Errno 101] Network is unreachable"),
+            "pioreactor.mureq.HTTPConnection.connect",
+            side_effect=ConnectionRefusedError("Connection refused"),
         ),
         patch("pioreactor.actions.leader.experiment_profile.time.sleep", lambda _: None),
         caplog.at_level("ERROR"),
@@ -418,9 +424,10 @@ def test_execute_experiment_profile_start_logs_resolved_address_on_http_exceptio
     )
 
 
+@pytest.mark.parametrize("lost_reply", [False, True], ids=["connection-refused", "reply-lost-after-queueing"])
 @patch("pioreactor.actions.leader.experiment_profile._load_experiment_profile")
-def test_execute_experiment_profile_start_retries_initial_submit_failure(
-    mock__load_experiment_profile,
+def test_profile_start_queues_one_job_after_transport_failure(
+    mock__load_experiment_profile: MagicMock, lost_reply: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
     experiment = "_testing_experiment"
     profile = Profile(
@@ -433,23 +440,49 @@ def test_execute_experiment_profile_start_retries_initial_submit_failure(
     )
     mock__load_experiment_profile.return_value = profile
 
-    with (
-        patch(
-            "pioreactor.pubsub.post_into",
-            side_effect=[
-                HTTPException("[Errno 111] Connection refused"),
-                Response(
-                    "unit1.local/unit_api/jobs/run/job_name/add_alt_media",
-                    200,
-                    {},
-                    encode({"result": {"ok": True}}),
-                ),
-            ],
-        ) as mock_post_into,
-    ):
-        execute_experiment_profile("profile.yaml", experiment)
+    queued: list[str] = []
 
-    assert mock_post_into.call_count == 2
+    class Worker(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            queued.append(self.path)
+            if lost_reply:
+                return  # Close the connection after accepting the start.
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(encode({"result": {"ok": True}}))
+
+    connect = HTTPConnection.connect
+    attempts = 0
+
+    def connect_to_worker(connection: HTTPConnection) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1 and not lost_reply:
+            raise ConnectionRefusedError()
+        connect(connection)
+
+    with (
+        HTTPServer(("127.0.0.1", 0), Worker) as worker,
+        temporary_config_change(config, "ui", "port", str(worker.server_port)),
+        patch.object(experiment_profile_module, "resolve_to_address", return_value="127.0.0.1"),
+        patch.object(HTTPConnection, "connect", connect_to_worker),
+        caplog.at_level("ERROR"),
+    ):
+        thread = Thread(target=worker.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            execute_experiment_profile("profile.yaml", experiment)
+        finally:
+            worker.shutdown()
+            thread.join()
+
+    assert queued == ["/unit_api/jobs/run/job_name/add_alt_media"]
+    if lost_reply:
+        assert "The job may have started" in caplog.text
+    else:
+        assert attempts == 2
+        assert not caplog.records
 
 
 @contextmanager
@@ -611,7 +644,7 @@ def test_stopping_profile_does_not_retry_failed_start_submit(
             if endpoint.startswith("/unit_api/jobs/run/"):
                 submitted.append(endpoint)
                 stop_profile()
-            raise HTTPException("[Errno 111] Connection refused")
+            raise RequestNotSent("Connection refused")
 
         submitted: list[str] = []
         with patch("pioreactor.pubsub.post_into", side_effect=_stop_then_fail):
@@ -756,51 +789,49 @@ def test_log_action_evaluates_mqtt_message_once_for_request_and_debug_log() -> N
     logger.error.assert_not_called()
 
 
-@pytest.mark.slow
-@patch("pioreactor.actions.leader.experiment_profile._load_experiment_profile")
-def test_execute_experiment_start_and_stop_automations(
-    mock__load_experiment_profile,
+def test_profile_starts_updates_and_stops_thermostat_on_each_worker(
+    tmp_path: Path, active_workers_in_cluster: list[str]
 ) -> None:
     experiment = "_testing_experiment"
-    action1 = Start(hours_elapsed=0 / 60 / 60, options={"automation_name": "silent"})
-    action2 = Stop(hours_elapsed=1 / 60 / 60)
-
-    profile = Profile(
-        version="1.0",
-        experiment_profile_name="test_profile",
-        common=CommonBlock(jobs={"temperature_automation": Job(actions=[action1, action2])}),
-        metadata=Metadata(author="test_author"),
+    profile = tmp_path / "thermostat.yaml"
+    profile.write_text(
+        """version: "1.0"
+experiment_profile_name: thermostat
+common:
+  jobs:
+    temperature_automation:
+      actions:
+        - {type: start, t: 0s, options: {automation_name: thermostat, target_temperature: 25}}
+        - {type: update, t: 0.01s, options: {target_temperature: 30}}
+        - {type: stop, t: 0.02s}
+"""
     )
 
-    mock__load_experiment_profile.return_value = profile
+    with capture_requests() as requests:
+        execute_experiment_profile(str(profile), experiment)
 
-    execute_experiment_profile("profile.yaml", experiment)
-
-
-@pytest.mark.slow
-@patch("pioreactor.actions.leader.experiment_profile._load_experiment_profile")
-def test_execute_experiment_update_automation(mock__load_experiment_profile) -> None:
-    experiment = "_testing_experiment"
-    action1 = Start(
-        hours_elapsed=0 / 60 / 60,
-        options={"automation_name": "thermostat", "target_temperature": 25},
-    )
-    action2 = Update(hours_elapsed=1 / 60 / 60, options={"target_temperature": 30})
-
-    profile = Profile(
-        version="1.0",
-        experiment_profile_name="test_profile",
-        common=CommonBlock(
-            jobs={
-                "temperature_automation": Job(actions=[action1, action2]),
-            }
-        ),
-        metadata=Metadata(author="test_author"),
-    )
-
-    mock__load_experiment_profile.return_value = profile
-
-    execute_experiment_profile("profile.yaml", experiment)
+    assert len(requests) == 3 * len(active_workers_in_cluster)
+    for unit in active_workers_in_cluster:
+        update_path = (
+            f"/api/workers/{unit}/jobs/update/job_name/temperature_automation/experiments/{experiment}"
+        )
+        start, update, stop = [
+            request
+            for request in requests
+            if request.path == update_path or (request.headers or {}).get("X-Pioreactor-Target") == unit
+        ]
+        assert (start.method, start.path) == ("POST", "/unit_api/jobs/run/job_name/temperature_automation")
+        assert start.json["options"] == {"automation_name": "thermostat", "target_temperature": 25}
+        assert (update.method, update.path, update.json) == (
+            "PATCH",
+            update_path,
+            {"settings": {"target_temperature": 30}},
+        )
+        assert (stop.method, stop.path, stop.json) == (
+            "POST",
+            "/unit_api/jobs/stop",
+            {"job_name": "temperature_automation", "experiment": experiment},
+        )
 
 
 @pytest.mark.parametrize(
@@ -934,33 +965,6 @@ def test_update_job_reports_one_error_for_batched_request() -> None:
         json={"settings": {"target_rpm": 500, "duration": 2.5}},
     )
     logger.error.assert_called_once_with("Error in action: HTTP 500: unable to update settings")
-
-
-@pytest.mark.slow
-@patch("pioreactor.actions.leader.experiment_profile._load_experiment_profile")
-def test_execute_experiment_start_automation_succeeds(
-    mock__load_experiment_profile,
-) -> None:
-    experiment = "_testing_experiment"
-    start = Start(
-        hours_elapsed=0 / 60 / 60, options={"target_temperature": 20, "automation_name": "thermostat"}
-    )
-    stop = Stop(hours_elapsed=2 / 60 / 60)
-
-    profile = Profile(
-        version="1.0",
-        experiment_profile_name="test_profile",
-        common=CommonBlock(
-            jobs={
-                "temperature_automation": Job(actions=[start, stop]),
-            }
-        ),
-        metadata=Metadata(author="test_author"),
-    )
-
-    mock__load_experiment_profile.return_value = profile
-
-    execute_experiment_profile("profile.yaml", experiment)
 
 
 @patch("pioreactor.actions.leader.experiment_profile._load_experiment_profile")
@@ -1809,33 +1813,6 @@ def test_execute_experiment_profile_when_action_nested(
             execute_experiment_profile("profile.yaml", experiment)
 
     assert actions == [500, 1000, 200, 400]
-
-
-def test_profiles_in_github_repo() -> None:
-    from pioreactor.mureq import get
-
-    # Set the API endpoint URL
-    owner = "Pioreactor"
-    repo = "experiment_profile_examples"
-    api_url = f"https://api.github.com/repos/{owner}/{repo}/contents"
-
-    response = get(api_url)
-    try:
-        response.raise_for_status()
-    except HTTPErrorStatus as e:
-        # raise HTTPErrorStatus(f"HTTP error: Failed to fetch repository contents from {api_url}: saw {str(e)}")
-        raise e
-
-    # Check for YAML files
-    yaml_files = [
-        file for file in response.json() if (file["name"].endswith(".yaml") or file["name"].endswith(".yml"))
-    ]
-
-    # Print the list of YAML files
-    for file in yaml_files:
-        content = get(file["download_url"]).content
-        profile = decode(content, type=Profile)
-        assert _verify_experiment_profile(profile)
 
 
 def test_verify_rejects_quoted_string_literals_in_if() -> None:

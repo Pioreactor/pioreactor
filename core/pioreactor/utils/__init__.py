@@ -4,10 +4,13 @@ from __future__ import annotations
 import os
 import signal
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextlib import ExitStack
 from threading import Event
+from threading import Lock
 from typing import Any
 from typing import Callable
-from typing import cast
 from typing import overload
 from typing import Self
 from typing import Sequence
@@ -32,6 +35,42 @@ from pioreactor.utils.timing import current_utc_timestamp as current_utc_timesta
 
 if TYPE_CHECKING:
     from pioreactor.pubsub import Client
+
+
+class _DisconnectEvents:
+    """Share Paho's single disconnect callback across the lifecycles borrowing a client."""
+
+    lock = Lock()
+
+    def __init__(self, original: Callable[..., None] | None) -> None:
+        self.original = original
+        self.events: set[Event] = set()
+
+    def __call__(self, *args: Any) -> None:
+        with self.lock:
+            for event in self.events:
+                event.set()
+        if self.original is not None:
+            self.original(*args)
+
+    @classmethod
+    def listen(cls, client: Client, event: Event) -> Callable[[], None]:
+        with cls.lock:
+            current = client.on_disconnect
+            if isinstance(current, cls):
+                listener = current
+            else:
+                listener = cls(current)
+                client.on_disconnect = listener
+            listener.events.add(event)
+
+        def remove() -> None:
+            with cls.lock:
+                listener.events.discard(event)
+                if not listener.events and client.on_disconnect is listener:
+                    client.on_disconnect = listener.original
+
+        return remove
 
 
 class managed_lifecycle:
@@ -89,66 +128,60 @@ class managed_lifecycle:
         self._job_source = job_source or os.environ.get("JOB_SOURCE", "user")
         self._registered_signal_handlers = False
         self._mqtt_cleanup_callables: list[Callable[[], None]] = []
-
-        try:
-            # this only works on the main thread.
-            append_signal_handlers(signal.SIGTERM, [self._exit])
-            append_signal_handlers(
-                signal.SIGINT, [self._exit]
-            )  # ignore future sigints so we clean up properly.
-            self._registered_signal_handlers = True
-        except ValueError:
-            pass
+        self._resources = ExitStack()
 
         from pioreactor.utils.job_manager import JobManager
 
-        with JobManager() as jm:
-            self.job_id = jm.register_and_set_running(
-                self.unit,
-                self.experiment,
-                self.name,
-                self._job_source,
-                os.getpid(),
-                get_leader_hostname(),
-                self.is_long_running_job,
-            )
+        with self._release_on_error():
+            with JobManager() as jm:
+                self.job_id = jm.register_and_set_running(
+                    self.unit,
+                    self.experiment,
+                    self.name,
+                    self._job_source,
+                    os.getpid(),
+                    get_leader_hostname(),
+                    self.is_long_running_job,
+                )
 
-        last_will = {
-            "topic": f"pioreactor/{self.unit}/{self.experiment}/{self.job_key}/$state",
-            "payload": st.LOST.to_bytes(),
-            "qos": 2,
-            "retain": True,
-        }
+            def mark_stopped() -> None:
+                with JobManager() as manager:
+                    manager.set_not_running(self.job_id)
 
-        default_mqtt_client_kwargs = {
-            "keepalive": 5 * 60,
-            "client_id": f"{self.job_key}-{self.unit}-{self.experiment}",
-        }
+            self._resources.callback(mark_stopped)
+            self._resources.callback(self._remove_signal_handlers)
+            try:
+                # Signal handlers can be installed only on the main thread.
+                append_signal_handlers(signal.SIGTERM, [self._exit])
+                self._registered_signal_handlers = True
+                append_signal_handlers(signal.SIGINT, [self._exit])
+            except ValueError:
+                pass
 
-        if mqtt_client is not None:
-            self.mqtt_client = mqtt_client
-            self._externally_provided_client = True
-        else:
-            self._externally_provided_client = False
-            combined_mqtt_client_kwargs = cast(
-                dict[str, Any],
-                default_mqtt_client_kwargs | (mqtt_client_kwargs or {}),
-            )
-            self.mqtt_client = create_client(
-                last_will=last_will,
-                on_disconnect=self._on_disconnect if exit_on_mqtt_disconnect else None,
-                **combined_mqtt_client_kwargs,
-            )
-        assert self.mqtt_client is not None
+            if mqtt_client is not None:
+                self.mqtt_client = mqtt_client
+                if exit_on_mqtt_disconnect:
+                    self._resources.callback(_DisconnectEvents.listen(mqtt_client, self.exit_event))
+                self._resources.callback(self._remove_passive_listeners)
+            else:
+                default_kwargs: dict[str, Any] = {
+                    "keepalive": 5 * 60,
+                    "client_id": f"{self.job_key}-{self.unit}-{self.experiment}",
+                }
+                self.mqtt_client = create_client(
+                    last_will={
+                        "topic": f"pioreactor/{self.unit}/{self.experiment}/{self.job_key}/$state",
+                        "payload": st.LOST.to_bytes(),
+                        "qos": 2,
+                        "retain": True,
+                    },
+                    on_disconnect=self._on_disconnect if exit_on_mqtt_disconnect else None,
+                    **(default_kwargs | (mqtt_client_kwargs or {})),
+                )
+                self._resources.callback(self.mqtt_client.shutdown)
 
-        self.state = st.INIT
-        self.publish_setting("$state", self.state)
-
-        # Teardown for signal handlers and passive MQTT listeners is centralized in __exit__.
-        # If construction fails after we register one of those resources but before the context
-        # manager is entered, cleanup won't run automatically. We accept that initialization-time
-        # leak risk for now, but it is a known failure mode of this lifecycle design.
-        self.start_passive_listeners()
+            self.publish_setting("$state", self.state)
+            self.start_passive_listeners()
 
     @property
     def job_key(self) -> str:
@@ -163,30 +196,27 @@ class managed_lifecycle:
 
     def __enter__(self) -> Self:
         self.state = st.READY
-        self.publish_setting("$state", self.state)
-
+        with self._release_on_error():
+            self.publish_setting("$state", self.state)
         return self
 
     def __exit__(self, *args: object) -> None:
         self.state = st.DISCONNECTED
         self._exit()
-        try:
+        with self._release_on_error():
             self.publish_setting("$state", self.state)
-        finally:
-            self._remove_signal_handlers()
+        self._resources.close()
 
-            if self._externally_provided_client:
-                self._remove_passive_listeners()
-            else:
-                assert self.mqtt_client is not None
-                self.mqtt_client.shutdown()
-
-            from pioreactor.utils.job_manager import JobManager
-
-            with JobManager() as jm:
-                jm.set_not_running(self.job_id)
-
-        return
+    @contextmanager
+    def _release_on_error(self) -> Iterator[None]:
+        try:
+            yield
+        except BaseException as error:
+            try:
+                self._resources.close()
+            except Exception as cleanup_error:
+                error.add_note(f"Job cleanup also failed: {cleanup_error}")
+            raise
 
     def exit_from_mqtt(self, message: pt.MQTTMessage) -> None:
         if message.payload == st.DISCONNECTED.to_bytes():
@@ -207,9 +237,10 @@ class managed_lifecycle:
         return
 
     def _remove_passive_listeners(self) -> None:
-        while self._mqtt_cleanup_callables:
-            _cleanup = self._mqtt_cleanup_callables.pop()
-            _cleanup()
+        with ExitStack() as listeners:
+            for cleanup in self._mqtt_cleanup_callables:
+                listeners.callback(cleanup)
+            self._mqtt_cleanup_callables.clear()
 
     def _remove_signal_handlers(self) -> None:
         if not self._registered_signal_handlers:

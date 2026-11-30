@@ -47,6 +47,17 @@ from pioreactor.whoami import UNIVERSAL_IDENTIFIER
 GIT_SHA_PATTERN = re.compile(r"^[0-9a-fA-F]{4,40}$")
 
 
+def _report_unit_results(results: t.Iterable[tuple[bool, dict]], json_output: bool) -> None:
+    all_succeeded = True
+    for success, result in results:
+        if json_output:
+            click.echo(dumps(result | {"status": "success" if success else "error"}))
+        if not success:
+            all_succeeded = False
+    if not all_succeeded:
+        raise click.Abort()
+
+
 def validate_git_sha_option(_ctx: click.Context, _param: click.Parameter, value: str | None) -> str | None:
     if value is None:
         return None
@@ -672,13 +683,7 @@ if am_I_leader() or is_testing_env():
         with ThreadPoolExecutor(max_workers=len(units)) as executor:
             results = executor.map(_thread_function, units)
 
-        if json:
-            for success, api_result in results:
-                api_result["status"] = "success" if success else "error"
-                click.echo(dumps(api_result))
-
-        if not all(success for (success, _) in results):
-            raise click.Abort()
+        _report_unit_results(results, json)
 
     @pios.group()
     def plugins() -> None:
@@ -764,13 +769,7 @@ if am_I_leader() or is_testing_env():
         with ThreadPoolExecutor(max_workers=len(units)) as executor:
             results = executor.map(_thread_function, units)
 
-        if json:
-            for success, api_result in results:
-                api_result["status"] = "success" if success else "error"
-                click.echo(dumps(api_result))
-
-        if not all(success for (success, _) in results):
-            raise click.Abort()
+        _report_unit_results(results, json)
 
     @plugins.command("uninstall", short_help="uninstall a plugin on workers")
     @click.argument("plugin")
@@ -823,13 +822,7 @@ if am_I_leader() or is_testing_env():
         with ThreadPoolExecutor(max_workers=len(units)) as executor:
             results = executor.map(_thread_function, units)
 
-        if json:
-            for success, api_result in results:
-                api_result["status"] = "success" if success else "error"
-                click.echo(dumps(api_result))
-
-        if not all(success for (success, _) in results):
-            raise click.Abort()
+        _report_unit_results(results, json)
 
     @pios.command(name="sync-configs", short_help="sync config")
     @click.option(
@@ -1002,13 +995,7 @@ if am_I_leader() or is_testing_env():
                 units, all_jobs=all_jobs, experiment=experiment, job_source=job_source, job_name=job_name
             )
 
-        if json:
-            for success, api_result in results:
-                api_result["status"] = "success" if success else "error"
-                click.echo(dumps(api_result))
-
-        if not all(success for (success, _) in results):
-            raise click.Abort()
+        _report_unit_results(results, json)
 
     @pios.command(
         name="run",
@@ -1082,19 +1069,15 @@ if am_I_leader() or is_testing_env():
                     raise HTTPException(summarize_error_response(r))
                 return True, r.json()
             except HTTPException as e:
-                click.echo(f"Unable to execute run command on {unit} at {address} due to server error: {e}")
+                click.echo(
+                    f"Unable to execute run command on {unit} at {address} due to server error: {e}", err=json
+                )
                 return False, {"unit": unit}
 
         with ThreadPoolExecutor(max_workers=len(units)) as executor:
             results = executor.map(_thread_function, units)
 
-        if json:
-            for success, api_result in results:
-                api_result["status"] = "success" if success else "error"
-                click.echo(dumps(api_result))
-
-        if not all(success for (success, _) in results):
-            raise click.Abort()
+        _report_unit_results(results, json)
 
     @pios.command(
         name="shutdown",

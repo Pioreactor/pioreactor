@@ -49,6 +49,8 @@ from msgspec.json import encode as json_encode
 from pioreactor import exc
 from pioreactor import types as pt
 from pioreactor import whoami
+from pioreactor.calibrations.structured_session import CalibrationSession
+from pioreactor.calibrations.structured_session import finish_calibration_cleanup
 from pioreactor.camera import camera_auto_capture_is_enabled
 from pioreactor.camera import CameraCaptureError
 from pioreactor.camera import CameraStillMetadata
@@ -86,6 +88,7 @@ from pioreactor.structs import CalibrationBase
 from pioreactor.structs import EstimatorBase
 from pioreactor.structs import subclass_union
 from pioreactor.utils import usb as usb_utils
+from pioreactor.utils.files import write_file_atomically
 from pioreactor.utils.networking import cp_file_across_cluster
 from pioreactor.utils.networking import MAX_PARALLEL_COPIES
 from pioreactor.utils.networking import resolve_to_address
@@ -786,83 +789,99 @@ def update_app_across_cluster(units: str = "$broadcast") -> bool:
     return True
 
 
+def queue_archive_update(archive_location: str, units: str) -> "huey_api.Result[Any]":
+    update = update_app_from_release_archive_across_cluster.s(archive_location, units)
+    if units in ("$broadcast", get_leader_hostname()):
+        # Restarting the web target also stops Huey. Its pipeline stores the update result
+        # before dispatching the restart, so polling survives the service restart.
+        update.then(_restart_web_after_archive_update)
+    huey.enqueue(update)
+    return huey_api.Result(huey, update)
+
+
 @huey.task()
-def update_app_from_release_archive_across_cluster(archive_location: str, units: str) -> bool:
+def _restart_web_after_archive_update(archive_update: dict[str, Any]) -> None:
+    logger.info(
+        "Restarting the web service after the release update. Unit outcomes: %s", archive_update["units"]
+    )
+    sleep(2)
+    check_call(["sudo", "systemctl", "restart", "pioreactor-web.target"])
+
+
+@huey.task()
+def update_app_from_release_archive_across_cluster(archive_location: str, units: str) -> dict[str, Any]:
     try:
         return _update_app_from_release_archive_across_cluster(archive_location, units)
     finally:
-        # This task owns the staged archive: the leader's own update keeps it so it can be copied to workers.
+        # This task owns the staged archive: the leader keeps it available while workers copy it.
         if is_staged_release_archive(archive_location):
             Path(archive_location).unlink(missing_ok=True)
 
 
-def _update_app_from_release_archive_across_cluster(archive_location: str, units: str) -> bool:
-    worker_archive_location = f"/tmp/{Path(archive_location).name}"
+def _update_app_from_release_archive_across_cluster(archive_location: str, units: str) -> dict[str, Any]:
     leader = get_leader_hostname()
+    update_leader = units in ("$broadcast", leader)
+    outcomes: dict[str, str] = {}
+    if update_leader:
+        logger.debug(f"Updating app on leader from {archive_location}")
+        check_call([PIO_EXECUTABLE, "update", "app", "--source", archive_location, "--defer-web-restart"])
+        outcomes[leader] = "installed"
 
     if units == "$broadcast":
-        logger.debug(f"Updating app on leader from {archive_location}")
-        leader_update_command = [
-            PIO_EXECUTABLE,
-            "update",
-            "app",
-            "--source",
-            archive_location,
-            "--defer-web-restart",
-        ]
-        check_call(leader_update_command)
-
         workers = [unit for unit in get_workers_in_inventory() if unit != leader]
-        if workers:
-            logger.debug(
-                f"Copying release archive to non-leader workers {workers} from {archive_location}, updating each as its copy finishes"
+    else:
+        workers = [] if units == leader else [units]
+
+    if workers:
+        worker_archive_location = f"/tmp/{Path(archive_location).name}"
+        with ThreadPoolExecutor(max_workers=min(len(workers), MAX_PARALLEL_COPIES)) as executor:
+            submissions = executor.map(
+                lambda unit: _copy_release_archive_and_update(
+                    unit, archive_location, worker_archive_location
+                ),
+                workers,
             )
-            with ThreadPoolExecutor(max_workers=MAX_PARALLEL_COPIES) as executor:
-                list(
-                    executor.map(
-                        lambda unit: _copy_release_archive_and_update(
-                            unit, archive_location, worker_archive_location
-                        ),
-                        workers,
-                    )
-                )
-        else:
-            logger.debug("No non-leader workers to update from release archive")
-        sleep(2)
+            outcomes.update(zip(workers, submissions, strict=True))
 
-        logger.debug("Restarting pioreactor-web.target after cluster update")
-        check_call(["sudo", "systemctl", "restart", "pioreactor-web.target"])
-
-        return True
-
-    if units == leader:
-        logger.debug(f"Updating leader from {archive_location}")
-        leader_update_command = [
-            PIO_EXECUTABLE,
-            "update",
-            "app",
-            "--source",
-            archive_location,
-            "--defer-web-restart",
-        ]
-        check_call(leader_update_command)
-        sleep(2)
-        check_call(["sudo", "systemctl", "restart", "pioreactor-web.target"])
-        return True
-
-    logger.debug(f"Updating app on unit {units} from {archive_location}")
-    _copy_release_archive_and_update(units, archive_location, worker_archive_location)
-    return True
+    failures = [
+        f"{unit}: {outcome.replace('_', ' ')}"
+        for unit, outcome in outcomes.items()
+        if outcome not in {"installed", "submitted"}
+    ]
+    # Keep the stored result portable across software versions during the leader restart.
+    if failures:
+        return {
+            "archive_update": {
+                "status": "failed",
+                "result": False,
+                "units": outcomes,
+                "error": "Release update failed on " + ", ".join(failures) + ".",
+                "remediation": "Check the affected units' logs and versions before retrying.",
+            }
+        }
+    return {"archive_update": {"status": "succeeded", "result": True, "units": outcomes}}
 
 
-def _copy_release_archive_and_update(unit: str, archive_location: str, worker_archive_location: str) -> None:
-    # A worker's update runs on the worker (the unit API returns once it is queued), so start it as soon
-    # as that worker has the archive instead of waiting for the copies to every other worker.
-    copy = run([PIOS_EXECUTABLE, "cp", archive_location, worker_archive_location, "-y", "--units", unit])
-    if copy.returncode != 0:
-        # `pios cp` already logged the failure, and the update would only fail without the archive.
-        return
-    run([PIOS_EXECUTABLE, "update", "app", "--source", worker_archive_location, "-y", "--units", unit])
+def _copy_release_archive_and_update(unit: str, archive_location: str, worker_archive_location: str) -> str:
+    # The worker update is accepted asynchronously, so a successful submission does not confirm installation.
+    commands = (
+        (
+            "copy_failed",
+            [PIOS_EXECUTABLE, "cp", archive_location, worker_archive_location, "-y", "--units", unit],
+        ),
+        (
+            "submission_failed",
+            [PIOS_EXECUTABLE, "update", "app", "--source", worker_archive_location, "-y", "--units", unit],
+        ),
+    )
+    for failure, command in commands:
+        try:
+            if run(command).returncode != 0:
+                return failure
+        except OSError as error:
+            logger.error(f"Could not start {command[0]} {command[1]} for {unit}: {error}")
+            return failure
+    return "submitted"
 
 
 @huey.task()
@@ -1021,6 +1040,12 @@ def update_worker_calibration_measurements(
     # Invalidate after worker completion, including uncertain outcomes after network errors.
     invalidate_calibrations_cache(unit)
     return {unit: result}
+
+
+@huey.task()
+def save_uploaded_calibration(path: str, raw_yaml: str) -> bool:
+    write_file_atomically(Path(path), raw_yaml.encode("utf-8"))
+    return True
 
 
 @huey.task()
@@ -1221,7 +1246,7 @@ def advance_calibration_session_task(
     from pioreactor.calibrations.session_flow import advance_session
     from pioreactor.calibrations.session_flow import get_session_step
     from pioreactor.calibrations.structured_session import load_calibration_session
-    from pioreactor.calibrations.structured_session import save_calibration_session
+    from pioreactor.calibrations.structured_session import save_calibration_step
 
     session = load_calibration_session(session_id)
     if session is None:
@@ -1232,24 +1257,24 @@ def advance_calibration_session_task(
         raise ValueError("Protocol does not define a step registry.")
 
     # A retried wait check must not submit inputs to the form that follows it.
-    if expected_step_id is not None and session.step_id != expected_step_id:
+    if session.status != "in_progress" or (
+        expected_step_id is not None and session.step_id != expected_step_id
+    ):
         step = get_session_step(step_registry, session)
         return {"session": to_builtins(session), "step": to_builtins(step)}
 
-    session = advance_session(step_registry, session, inputs, executor=execute_calibration_action)
-
-    current = load_calibration_session(session_id)
-    if current is not None and current.status == "aborted":
-        # A step may have launched resources after abort's cleanup snapshot.
-        # Clean those up too, using the data returned by the in-flight step.
+    def clean_aborted_step(advanced: CalibrationSession, aborted: CalibrationSession) -> CalibrationSession:
         try:
-            protocol.on_session_abort(session, executor=execute_calibration_action)
+            protocol.on_session_abort(advanced, executor=execute_calibration_action)
         except Exception as exc:
-            current.error = f"Calibration aborted by user. Cleanup failed: {exc}"
-            save_calibration_session(current)
-        session = current
-    else:
-        save_calibration_session(session)
+            logger.exception("Calibration abort cleanup failed for session %s", session_id)
+            return finish_calibration_cleanup(aborted, error=str(exc))
+        return load_calibration_session(session_id) or aborted
+
+    advanced = advance_session(step_registry, session, inputs, executor=execute_calibration_action)
+    session = save_calibration_step(advanced)
+    if session.status == "aborted":
+        session = clean_aborted_step(advanced, session)
 
     step = get_session_step(step_registry, session)
     return {"session": to_builtins(session), "step": to_builtins(step) if step is not None else None}
@@ -1468,20 +1493,17 @@ def kill_jobs_task(
 
     from pioreactor.utils.job_manager import JobManager
 
-    try:
-        with JobManager() as jm:
-            count = jm.kill_jobs(
-                all_jobs=all_jobs,
-                job_name=job_name,
-                experiment=experiment,
-                job_source=job_source,
-                job_id=job_id,
-            )
-        logger.debug(f"Killed {count} job{'s' if count != 1 else ''}.")
-        return True
-    except Exception as exc:
-        logger.debug(str(exc))
-        return False
+    # A stop failure raises, so the task result names the job that could not be stopped.
+    with JobManager() as jm:
+        count = jm.kill_jobs(
+            all_jobs=all_jobs,
+            job_name=job_name,
+            experiment=experiment,
+            job_source=job_source,
+            job_id=job_id,
+        )
+    logger.debug(f"Requested stop for {count} job{'s' if count != 1 else ''}.")
+    return True
 
 
 @huey.task()
@@ -1645,7 +1667,7 @@ def update_clock(new_time: str) -> bool:
         return True
     r = run(["sudo", "date", "-s", new_time])
     if r.returncode != 0:
-        return False
+        raise RuntimeError(f"Could not set the system clock (date exited with code {r.returncode}).")
     # Persist the corrected time immediately instead of waiting for the periodic
     # fake-hwclock save timer (up to ~15 min). Without an RTC, fake-hwclock is the
     # only thing that carries the clock across a power cycle; if the unit reboots
@@ -1660,10 +1682,12 @@ def update_clock(new_time: str) -> bool:
 def sync_clock() -> bool:
     if whoami.is_testing_env():
         return True
-    run(["sudo", "systemctl", "stop", "chrony"])
-    run(["sudo", "chronyd", "-q"])
-    r = run(["sudo", "systemctl", "start", "chrony"])
-    return r.returncode == 0
+    check_call(["sudo", "systemctl", "stop", "chrony"])
+    try:
+        check_call(["sudo", "chronyd", "-q"])
+    finally:
+        check_call(["sudo", "systemctl", "start", "chrony"])
+    return True
 
 
 @huey.task()

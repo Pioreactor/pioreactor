@@ -27,13 +27,11 @@ from pioreactor.calibrations.structured_session import CalibrationSession
 from pioreactor.calibrations.structured_session import CalibrationStep
 from pioreactor.calibrations.structured_session import utc_iso_timestamp
 from pioreactor.calibrations.utils import linspace
+from pioreactor.calibrations.utils import stop_calibration_jobs
 from pioreactor.config import config
 from pioreactor.exc import JobPresentError
 from pioreactor.hardware import voltage_in_aux
 from pioreactor.logging import create_logger
-from pioreactor.pubsub import publish
-from pioreactor.pubsub import QOS
-from pioreactor.states import JobState
 from pioreactor.structs import SimpleStirringCalibration
 from pioreactor.utils import is_pio_job_running
 from pioreactor.utils import managed_lifecycle
@@ -322,18 +320,7 @@ class DCBasedStirringProtocol(CalibrationProtocol[Literal["stirring"]]):
         _session: CalibrationSession,
         executor: SessionCleanupExecutor | None = None,
     ) -> None:
-        experiment = get_testing_experiment_name()
-        unit = get_unit_name()
-        publish(
-            f"pioreactor/{unit}/{experiment}/stirring_calibration/$state/set",
-            JobState.DISCONNECTED.to_bytes(),
-            qos=QOS.AT_LEAST_ONCE,
-        )
-        publish(
-            f"pioreactor/{unit}/{experiment}/stirring/$state/set",
-            JobState.DISCONNECTED.to_bytes(),
-            qos=QOS.AT_LEAST_ONCE,
-        )
+        stop_calibration_jobs(get_testing_experiment_name(), "stirring_calibration", "stirring")
 
     def run(
         self, target_device: Literal["stirring"], min_dc: str | None = None, max_dc: str | None = None

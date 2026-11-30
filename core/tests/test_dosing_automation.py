@@ -2490,47 +2490,25 @@ def test_bioreactor_mqtt_updates_dosing_job() -> None:
     assert job.alt_media_fraction == pytest.approx(0.35)
 
 
-@pytest.mark.slow
+@pytest.mark.usefixtures("fast_dosing_timers")
 def test_execute_io_action_supports_custom_pump_methods() -> None:
-    experiment = "test_adding_pumps_and_calling_them_from_execute_io_action"
-    unit = get_unit_name()
-
     class ExternalAutomation(DosingAutomationJob):
         automation_name = "_test_external_automation"
 
-        def __init__(self, **kwargs) -> None:
-            duration = kwargs.pop("duration")
-            super().__init__(**kwargs)
-            self.run_every(duration, run_after_seconds=0.0)
-
-        def add_salty_media_to_bioreactor(
-            self, unit, experiment, ml, source_of_event, mqtt_client, logger, *, cancel_event: Event
-        ) -> float:
-            logger.info(f"dosing {ml / 2}mL from salty")
-            pause()
+        def add_salty_media_to_bioreactor(self, *, ml: float, cancel_event: Event, **kwargs: Any) -> float:
             return ml / 2
 
-        def add_acid_media_to_bioreactor(
-            self, unit, experiment, ml, source_of_event, mqtt_client, logger, *, cancel_event: Event
-        ) -> float:
-            logger.info(f"dosing {ml}mL from acid")
-            pause()
+        def add_acid_media_to_bioreactor(self, *, ml: float, cancel_event: Event, **kwargs: Any) -> float:
             return ml
 
-        def execute(self):
-            result = self.execute_io_action(waste_ml=1.0, salty_media_ml=0.75, acid_media_ml=0.25)
-            assert result["waste_ml"] == 1.0
-            assert result["salty_media_ml"] == 0.75 / 2
-            assert result["acid_media_ml"] == 0.25
-            return
-
     with start_dosing_automation(
-        "_test_external_automation",
+        ExternalAutomation.automation_name,
         unit=unit,
-        experiment=experiment,
-        duration=5,
-    ):
-        pause(40)
+        experiment="test_execute_io_action_supports_custom_pump_methods",
+    ) as job:
+        result = job.execute_io_action(waste_ml=1.0, salty_media_ml=0.75, acid_media_ml=0.25)
+
+    assert result == pytest.approx({"waste_ml": 1.0, "salty_media_ml": 0.375, "acid_media_ml": 0.25})
 
 
 def test_execute_io_action_rejects_invalid_pump_arguments() -> None:

@@ -336,44 +336,11 @@ def test_publish_measured_rpm_in_measure_rpm_only_mode() -> None:
 
 def test_stirring_with_calibration() -> None:
     exp = "test_stirring_with_calibration"
-
-    class FakeRpmCalculator:
-        def setup(self):
-            return
-
-        def __call__(self, *args):
-            return 475
-
-        def clean_up(self):
-            pass
-
-    from pioreactor.utils.splines import spline_fit
-
-    linear_term, constant_term = 10, -5
-    dcs = [0.0, 100.0]
-    rpms = [linear_term * dc + constant_term for dc in dcs]
-    cal = SimpleStirringCalibration(
-        calibration_name="test_stirring_with_calibration",
-        calibrated_on_pioreactor_unit=unit,
-        created_at=current_utc_datetime(),
-        curve_data_=spline_fit(dcs, rpms, knots=2),
-        pwm_hz=200,
-        voltage=5.0,
-        recorded_data={"x": dcs, "y": rpms},
-    )
-
-    target_rpm = 500
-    rpm_calculator = FakeRpmCalculator()
-    rpm_calculator.setup()
-    with Stirrer(target_rpm, unit, exp, rpm_calculator=rpm_calculator, calibration=cal) as st:  # type: ignore
-        initial_dc = st.duty_cycle
-        target_rpm = 600
-        st.set_target_rpm(target_rpm)
-
-        assert st.duty_cycle > initial_dc
-
-        assert st.duty_cycle_estimate_for(600) == pytest.approx(63.760213125)
-        assert st.duty_cycle_estimate_for(700) == pytest.approx(73.210213125)
+    with start_stirring(500, unit, exp, calibration=linear_stirring_calibration(exp)) as st:
+        # This calibration predicts 20 RPM per percentage point of drive.
+        assert st.duty_cycle == pytest.approx(25.0, abs=5.0)
+        st.set_target_rpm(1000)
+        assert st.duty_cycle == pytest.approx(50.0, abs=5.0)
 
 
 @pytest.mark.slow

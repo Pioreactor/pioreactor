@@ -268,13 +268,17 @@ class TemperatureAutomationJob(AutomationJob):
         if self.pwm.is_cleaned_up:
             return False
 
-        self.heater_duty_cycle = duty_cycle
         try:
-            self.pwm.change_duty_cycle(self.heater_duty_cycle)
-        except ValueError:
+            self.pwm.change_duty_cycle(duty_cycle)
+        except (exc.PWMError, ValueError):
             if self.pwm.is_cleaned_up:
                 return False
             raise
+        finally:
+            # PWM records an applied change before publishing its own telemetry.
+            # A signal handler can finish disconnecting the job during that write.
+            if self.state != self.DISCONNECTED:
+                self.heater_duty_cycle = self.pwm.duty_cycle
 
         if self.heater_duty_cycle == 0.0:
             with local_intermittent_storage("temperature_and_heating") as cache:

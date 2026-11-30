@@ -33,10 +33,8 @@ from pioreactor.calibrations.session_flow import steps
 from pioreactor.calibrations.structured_session import CalibrationSession
 from pioreactor.calibrations.structured_session import CalibrationStep
 from pioreactor.calibrations.structured_session import utc_iso_timestamp
+from pioreactor.calibrations.utils import stop_calibration_jobs
 from pioreactor.config import config
-from pioreactor.pubsub import publish
-from pioreactor.pubsub import QOS
-from pioreactor.states import JobState
 from pioreactor.utils import is_pio_job_running
 from pioreactor.utils.timing import current_utc_datestamp
 from pioreactor.utils.timing import current_utc_datetime
@@ -668,18 +666,7 @@ class StandardsODProtocol(CalibrationProtocol[pt.ODCalibrationDevices]):
         session: CalibrationSession,
         executor: SessionCleanupExecutor | None = None,
     ) -> None:
-        experiment = session.data["experiment"]
-        unit = get_unit_name()
-        publish(
-            f"pioreactor/{unit}/{experiment}/od_reading/$state/set",
-            JobState.DISCONNECTED.to_bytes(),
-            qos=QOS.AT_LEAST_ONCE,
-        )
-        publish(
-            f"pioreactor/{unit}/{experiment}/stirring/$state/set",
-            JobState.DISCONNECTED.to_bytes(),
-            qos=QOS.AT_LEAST_ONCE,
-        )
+        stop_calibration_jobs(session.data["experiment"], "od_reading", "stirring")
 
     def run(  # type: ignore
         self, target_device: pt.ODCalibrationDevices, *args, **kwargs
