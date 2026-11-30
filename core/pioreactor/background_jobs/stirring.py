@@ -40,6 +40,11 @@ MAX_TARGET_RPM = 2_000.0
 START_KICK_SECONDS = 0.5
 # longer, to recover a stalled (decoupled) stir bar.
 STALL_KICK_SECONDS = 0.75
+# while dodging, wait this long after restarting for the stir bar to get back to speed before polling the RPM.
+# Polling sooner reads low, and the PID then raises the duty cycle until the RPM settles well above target.
+SECONDS_TO_REACH_TARGET_RPM = 3.0
+# room left between OD readings for a stall kick and timer jitter.
+DODGING_SPARE_SECONDS = 2.0
 
 if is_testing_env():
     from pioreactor.utils.mock import MockRpmCalculator
@@ -255,6 +260,8 @@ class Stirrer(BackgroundJobWithDodging):
     # True from action_to_do_before_od_reading until the fan is restored after the reading.
     # Guarded by duty_cycle_lock.
     _paused_for_od_reading: bool = False
+    # how long the fan runs between OD readings while dodging. Set in initialize_dodging_operation.
+    _seconds_stirring_between_od_readings: float = 0.0
 
     def __init__(
         self,
@@ -334,7 +341,7 @@ class Stirrer(BackgroundJobWithDodging):
             self.target_rpm_during_od_reading = target_rpm_during_od_reading
         else:
             self.target_rpm_during_od_reading = config.getfloat(
-                "stirring.config", "target_rpm_during_od_reading", fallback=0.0
+                "stirring.config", "target_rpm_during_od_reading", fallback=400.0
             )
 
         # set up PID
@@ -365,10 +372,33 @@ class Stirrer(BackgroundJobWithDodging):
     def action_to_do_after_od_reading(self) -> None:
         with self.duty_cycle_lock:
             self._paused_for_od_reading = False
-            self.apply_duty_cycle(self._estimate_duty_cycle)
-            sleep(0.15)
-            # only once: two polls don't fit between OD readings at the default interval, and the dodging timer then stops the job.
-            self.poll_and_update_dc()
+            if self._estimate_duty_cycle > 0:
+                # kick even from target_rpm_during_od_reading's duty cycle: the stir bar may have stalled during the reading.
+                self.spin_up(self._estimate_duty_cycle, kick_seconds=START_KICK_SECONDS)
+            else:
+                self.set_duty_cycle(0)
+
+        poll_for_seconds = self.seconds_to_poll()
+        # this all has to fit before the next OD reading, or the dodging timer stops the job.
+        spare_seconds = (
+            self._seconds_stirring_between_od_readings
+            - START_KICK_SECONDS
+            - poll_for_seconds
+            - DODGING_SPARE_SECONDS
+        )
+        if spare_seconds < SECONDS_TO_REACH_TARGET_RPM:
+            # the stir bar isn't back to speed in time, so keep the duty cycle; still poll to report the RPM and catch stalls.
+            with self.duty_cycle_lock:
+                self.poll(poll_for_seconds)
+            return
+
+        # wait without the lock, so target_rpm changes still apply. The event is set if dodging stops or the job sleeps.
+        if self._event_is_dodging_od.wait(SECONDS_TO_REACH_TARGET_RPM):
+            return
+        with self.duty_cycle_lock:
+            if self._paused_for_od_reading:
+                return
+            self.poll_and_update_dc(poll_for_seconds)
 
     def duty_cycle_during_od_reading(self) -> float:
         assert self.target_rpm_during_od_reading is not None
@@ -401,6 +431,12 @@ class Stirrer(BackgroundJobWithDodging):
             self.logger.warning(
                 "Recommended to increase `seconds_between_readings` to ensure there is time to start/stop stirring. Try 8 or more."
             )
+
+        pre_delay = config.getfloat("stirring.config", "pre_delay_duration", fallback=1.5)
+        post_delay = config.getfloat("stirring.config", "post_delay_duration", fallback=0.5)
+        self._seconds_stirring_between_od_readings = (
+            interval - self.OD_READING_DURATION - pre_delay - post_delay
+        )
 
         # while dodging, the RPM is polled in action_to_do_after_od_reading instead.
         if self.rpm_check_repeated_timer is not None:
@@ -605,18 +641,19 @@ class Stirrer(BackgroundJobWithDodging):
             return
 
         if poll_for_seconds is None:
-            if self.target_rpm > 0:
-                target_n_data_points = 10
-                rps = self.target_rpm / 60.0
-                poll_for_seconds = max(
-                    1.0, min(target_n_data_points / rps, 5.0)
-                )  # things can break if this function takes too long, but always get _some_ data.
-            else:
-                poll_for_seconds = 1.0
+            poll_for_seconds = self.seconds_to_poll()
 
         measured_rpm = self.poll(poll_for_seconds)
         self.update_dc_with_measured_rpm(measured_rpm)
         return
+
+    def seconds_to_poll(self) -> float:
+        if self.target_rpm:
+            target_n_data_points = 10
+            rps = self.target_rpm / 60.0
+            # things can break if this function takes too long, but always get _some_ data.
+            return max(1.0, min(target_n_data_points / rps, 5.0))
+        return 1.0
 
     def on_ready_to_sleeping(self) -> None:
         with self.duty_cycle_lock:

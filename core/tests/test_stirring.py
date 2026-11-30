@@ -412,13 +412,18 @@ def test_warning_when_dodging_without_stirring_calibration() -> None:
         )
 
 
-def test_target_rpm_during_od_reading_defaults_to_zero() -> None:
-    exp = "test_target_rpm_during_od_reading_defaults_to_zero"
+def test_target_rpm_during_od_reading_defaults_to_400_when_not_in_config() -> None:
+    exp = "test_target_rpm_during_od_reading_defaults_to_400_when_not_in_config"
+    from pioreactor.config import config
 
-    with start_od_reading({"1": "90"}, interval=10.0, unit=unit, experiment=exp, fake_data=True):
-        with start_stirring(500, unit, exp, use_rpm=True, enable_dodging_od=True) as st:
-            # default target_rpm_during_od_reading should be 0.0 and no error occurs
-            assert st.target_rpm_during_od_reading == 0.0
+    original = config.get("stirring.config", "target_rpm_during_od_reading", fallback=None)
+    config.remove_option("stirring.config", "target_rpm_during_od_reading")
+    try:
+        with start_stirring(500, unit, exp, use_rpm=True) as st:
+            assert st.target_rpm_during_od_reading == 400.0
+    finally:
+        if original is not None:
+            config.set("stirring.config", "target_rpm_during_od_reading", original)
 
 
 def linear_stirring_calibration(name: str) -> SimpleStirringCalibration:
@@ -766,5 +771,55 @@ def test_rpm_polling_after_od_reading_fits_in_the_default_od_interval(
             od_duration=st.OD_READING_DURATION,
             pre_delay=1.5,
             post_delay=0.25,
-            after_action=START_KICK_SECONDS + 0.15 + sum(polls),
+            after_action=START_KICK_SECONDS + sum(polls),
         )
+
+
+def test_dodging_kicks_when_restarting_from_a_nonzero_rpm_during_od_reading(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exp = "test_dodging_kicks_when_restarting_from_a_nonzero_rpm_during_od_reading"
+    cal = linear_stirring_calibration(exp)
+
+    with start_dodging_stirrer(
+        exp, calibration=cal, learned_duty_cycle=35.0, target_rpm_during_od_reading=500
+    ) as st:
+        st.action_to_do_before_od_reading()
+        assert st.duty_cycle == pytest.approx(25.0)
+
+        kicks: list[float] = []
+        monkeypatch.setattr(st, "spin_up", lambda dc, kick_seconds: kicks.append(dc))
+        st.action_to_do_after_od_reading()
+        assert kicks == [pytest.approx(35.0)]
+
+
+@pytest.mark.parametrize(
+    ("seconds_stirring", "duty_cycle_is_updated"),
+    [(30.0, True), (2.25, False)],  # an OD reading every ~35 s vs. every 5 s
+)
+def test_dodging_only_corrects_the_duty_cycle_once_the_stir_bar_is_back_to_speed(
+    monkeypatch: pytest.MonkeyPatch, seconds_stirring: float, duty_cycle_is_updated: bool
+) -> None:
+    exp = "test_dodging_only_corrects_the_duty_cycle_once_the_stir_bar_is_back_to_speed"
+    monkeypatch.setattr(stirring_mod, "SECONDS_TO_REACH_TARGET_RPM", 0.01)
+    polls: list[float] = []
+
+    with start_stirring(1000, unit, exp, use_rpm=True, calibration=False) as st:
+
+        def fake_poll(poll_for_seconds: float) -> float:
+            polls.append(poll_for_seconds)
+            return 500.0  # too slow
+
+        monkeypatch.setattr(st, "poll", fake_poll)
+        st.currently_dodging_od = True
+        st._event_is_dodging_od.clear()
+        st._seconds_stirring_between_od_readings = seconds_stirring
+        st._estimate_duty_cycle = 35.0
+
+        st.action_to_do_after_od_reading()
+
+        assert len(polls) == 1
+        if duty_cycle_is_updated:
+            assert st.duty_cycle > 35.0
+        else:
+            assert st.duty_cycle == pytest.approx(35.0)
