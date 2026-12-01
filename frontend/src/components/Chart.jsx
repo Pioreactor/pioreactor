@@ -811,11 +811,9 @@ function Chart(props) {
     let transformX;
     if (byDuration) {
       transformX = (x) =>
-        Math.round(
-          ((dayjs.utc(x, "YYYY-MM-DDTHH:mm:ss.SSS").valueOf() - experimentStartMs) / MS_PER_HOUR) * 1e3
-        ) / 1e3;
+        Math.round(((dayjs.utc(x).valueOf() - experimentStartMs) / MS_PER_HOUR) * 1e3) / 1e3;
     } else {
-      transformX = (x) => dayjs.utc(x, "YYYY-MM-DDTHH:mm:ss.SSS").valueOf();
+      transformX = (x) => dayjs.utc(x).valueOf();
     }
 
     async function getHistoricalDataFromServer() {

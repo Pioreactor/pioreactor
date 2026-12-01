@@ -1,7 +1,7 @@
 import { ZebraTableRow } from "./TableRows";
 import { LogTableCell as StyledTableCell, LogTimeTableCell as StyledTimeTableCell, LogSourceTableCell as StyledSourceTableCell } from "./LogTableCells";
 import { uiColors } from "../theme/colors";
-import { useState, useEffect, useMemo, useEffectEvent } from 'react';
+import { memo, useState, useEffect, useMemo, useEffectEvent } from 'react';
 import { useMQTT } from '../providers/MQTTContext'; // Import the useMQTT hook
 import dayjs from 'dayjs';
 import utc from 'dayjs/plugin/utc';
@@ -68,6 +68,34 @@ const EMPTY_STATE_ILLUSTRATIONS = [
   "/static/svgs/bacteria-two-bacillus-touching.svg",
   "/static/svgs/bacteria-three-bacillus-touching.svg",
 ];
+
+const LogRow = memo(function LogRow({ log, unitLabel, experiment, clusterUnits }) {
+  const unit = log.pioreactor_unit;
+  // An explicit input format rejects timestamps without milliseconds when customParseFormat is loaded.
+  const localTime = dayjs.utc(log.timestamp).local().format('YYYY-MM-DD HH:mm:ss');
+
+  return (
+    <ZebraTableRow>
+      <StyledTimeTableCell level={log.level}>{localTime}</StyledTimeTableCell>
+      <StyledTableCell level={log.level}>
+        <Chip
+          size="small"
+          icon={<PioreactorIcon/>}
+          label={unitLabel ? `${unitLabel} / ${unit}` : unit}
+          clickable
+          component={Link}
+          to={"/pioreactors/" + unit}
+          data-pioreactor-unit={unit}
+          sx={HIGHLIGHTABLE_CHIP_SX}
+        />
+      </StyledTableCell>
+      <StyledSourceTableCell level={log.level}>{log.task.replace(/_/g, ' ')}</StyledSourceTableCell>
+      <StyledTableCell level={log.level}>
+        <LogMessage message={log.message} units={clusterUnits} experiment={experiment} unit={unit} />
+      </StyledTableCell>
+    </ZebraTableRow>
+  );
+});
 
 function PaginatedLogTable({pioreactorUnit, experiment, relabelMap, logLevel }) {
   const [listOfLogs, setListOfLogs] = useState([]);
@@ -143,14 +171,6 @@ function PaginatedLogTable({pioreactorUnit, experiment, relabelMap, logLevel }) 
     }
   };
 
-  const toTimestampObject = (timestamp) => {
-    // Parse ISO 8601 without a format string: when customParseFormat is loaded, a format
-    // makes parsing strict and rejects dayjs objects and timestamps without milliseconds.
-    return dayjs.utc(timestamp);
-  };
-
-
-
   const onLiveLogMessage = useEffectEvent((topic, message, _packet) => {
     if (!message || !topic) return;
 
@@ -160,7 +180,7 @@ function PaginatedLogTable({pioreactorUnit, experiment, relabelMap, logLevel }) 
     setListOfLogs((currentLogs) =>
       [
         {
-          timestamp: toTimestampObject(payload.timestamp),
+          timestamp: dayjs.utc(payload.timestamp),
           pioreactor_unit: unit,
           experiment: topic.toString().split('/')[2],
           message: String(payload.message),
@@ -190,16 +210,6 @@ function PaginatedLogTable({pioreactorUnit, experiment, relabelMap, logLevel }) 
     setOnlyAssignedLogs(!event.target.checked)
   }
 
-  const relabelUnit = (unit) => {
-    return relabelMap && relabelMap[unit] ? `${relabelMap[unit]} / ${unit}` : unit;
-  };
-
-  const timestampCell = (timestamp) => {
-    const ts = toTimestampObject(timestamp);
-    const localTs = ts.local();
-    return localTs.format('YYYY-MM-DD HH:mm:ss');
-  };
-
   const hasLogs = listOfLogs.length > 0;
   const showEmptyState = !hasLogs && !loading;
 
@@ -226,27 +236,13 @@ function PaginatedLogTable({pioreactorUnit, experiment, relabelMap, logLevel }) 
                 </TableHead>
                 <TableBody>
                   {listOfLogs.map((log) => (
-                    <ZebraTableRow key={log.key}>
-                      <StyledTimeTableCell level={log.level}>
-                        {timestampCell(log.timestamp)}
-                      </StyledTimeTableCell>
-                      <StyledTableCell level={log.level}>
-                        <Chip
-                          size="small"
-                          icon={<PioreactorIcon/>}
-                          label={relabelUnit(log.pioreactor_unit)}
-                          clickable
-                          component={Link}
-                          to={"/pioreactors/" + log.pioreactor_unit}
-                          data-pioreactor-unit={log.pioreactor_unit}
-                          sx={HIGHLIGHTABLE_CHIP_SX}
-                        />
-                      </StyledTableCell>
-                      <StyledSourceTableCell level={log.level}>{log.task.replace(/_/g, ' ')}</StyledSourceTableCell>
-                      <StyledTableCell level={log.level}>
-                        <LogMessage message={log.message} units={clusterUnits} experiment={log.experiment ?? experiment} unit={log.pioreactor_unit} />
-                      </StyledTableCell>
-                    </ZebraTableRow>
+                    <LogRow
+                      key={log.key}
+                      log={log}
+                      unitLabel={relabelMap?.[log.pioreactor_unit]}
+                      experiment={log.experiment ?? experiment}
+                      clusterUnits={clusterUnits}
+                    />
                   ))}
                 </TableBody>
               </Table>

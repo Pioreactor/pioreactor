@@ -546,7 +546,7 @@ export function DescriptorStatusMessage({ status, errorText = "Job controls unav
   return null;
 }
 
-export function TabPanel({ children, value, index, ...other }) {
+export function TabPanel({ children, render, value, index, ...other }) {
   return (
     <div
       role="tabpanel"
@@ -557,7 +557,7 @@ export function TabPanel({ children, value, index, ...other }) {
       {...other}
     >
       {value === index && (
-        <div>{children}</div>
+        <div>{render ? render() : children}</div>
       )}
     </div>
   );

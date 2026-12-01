@@ -42,6 +42,7 @@ from pioreactor.camera import camera_focus_preview_path
 from pioreactor.camera import CAMERA_STILL_CONTENT_TYPE
 from pioreactor.camera import camera_still_filename
 from pioreactor.camera import camera_still_image_path
+from pioreactor.camera import CAMERA_STILLS_RELATIVE_DIR
 from pioreactor.camera import camera_storage_name_is_safe
 from pioreactor.camera import CameraStillAlreadyExistsError
 from pioreactor.camera import delete_camera_still
@@ -2169,8 +2170,11 @@ def get_zipped_dot_pioreactor() -> ResponseReturnValue:
                     continue
                 # Store paths inside the archive relative to DOT_PIOREACTOR
                 arcname = path.relative_to(base_dir)
+                is_camera_jpeg = arcname.suffix.lower() in (".jpg", ".jpeg") and arcname.is_relative_to(
+                    CAMERA_STILLS_RELATIVE_DIR
+                )
                 try:
-                    zf.write(str(path), arcname=str(arcname))
+                    zf.write(path, arcname, compress_type=zipfile.ZIP_STORED if is_camera_jpeg else None)
                 except Exception as e:
                     publish_to_error_log(f"Failed to add {path} to zip: {e}", "zipped_dot_pioreactor")
 

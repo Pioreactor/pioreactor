@@ -1,10 +1,8 @@
 # -*- coding: utf-8 -*-
 import ast
-import json
 import os
 import re
 import shutil
-import sqlite3
 import subprocess
 import tempfile
 import typing as t
@@ -14,7 +12,6 @@ from pathlib import Path
 from shlex import join
 from shlex import quote
 from typing import Any
-from uuid import uuid4
 
 import click
 from pioreactor import exc
@@ -109,6 +106,8 @@ def update_command(command: list[str], priority: float, allow_failure: bool = Fa
 
 
 def build_staged_release_archive_location(release_filename: str) -> str:
+    from uuid import uuid4
+
     return str(
         Path(tempfile.gettempdir()) / f"{STAGED_RELEASE_ARCHIVE_PREFIX}{uuid4().hex}_{release_filename}"
     )
@@ -1213,7 +1212,6 @@ def status(field: str | None, json_output: bool) -> None:
     Provide FIELD (for example, identity:unit) to print only its value.
     Field queries exit with code 1 for WARN or FAIL; use --json to inspect the status.
     """
-    from msgspec import to_builtins
     from pioreactor.cli.status_checks import collect_status_checks
     from pioreactor.cli.status_checks import worst_status
 
@@ -1225,6 +1223,10 @@ def status(field: str | None, json_output: bool) -> None:
             raise click.BadParameter(f"Unknown status field: {field}", param_hint="FIELD")
 
     if json_output:
+        import json
+
+        from msgspec import to_builtins
+
         click.echo(json.dumps({"status": worst_status(checks), "checks": to_builtins(checks)}))
         if field is not None and checks[0].status != "OK":
             raise click.exceptions.Exit(1)
@@ -1295,6 +1297,8 @@ def cache() -> None:
 @cache.command(name="list", short_help="list local cache names")
 def list_caches() -> None:
     """Print sorted, unique cache names from persistent and intermittent storage."""
+    import sqlite3
+
     config = get_config()
     cache_names: set[str] = set()
     for storage in ("temporary_cache", "persistent_cache"):

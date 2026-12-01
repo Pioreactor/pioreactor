@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import configparser
+import gzip
 import ipaddress
 import math
 import re
@@ -13,6 +14,7 @@ from contextlib import ExitStack
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import quote
@@ -115,6 +117,7 @@ STAGED_RELEASE_ARCHIVE_PREFIX = "pioreactor_update_archive_"
 MAX_RECENT_LOG_LINES = 100
 MAX_TIME_SERIES_LOOKBACK_HOURS = 1_000_000
 MAX_TIME_SERIES_TARGET_POINTS = 1_000_000
+MIN_TIME_SERIES_GZIP_BYTES = 1024
 
 TimeSeriesDataSource = t.Literal[
     "growth_rates",
@@ -139,6 +142,23 @@ for rule, options, view_func in registered_api_routes():
 
 def as_json_response(json: str | bytes) -> Response:
     return Response(json, mimetype="application/json")
+
+
+def time_series_response(data: str | bytes) -> Response:
+    response = as_json_response(data)
+    body = response.get_data()
+    encodings = request.accept_encodings
+    # Identity is acceptable by default unless the client excludes it explicitly or via '*'.
+    identity_allowed = encodings["identity"] > 0 or encodings.find("identity") == -1
+    prefers_gzip = encodings.best_match(("gzip", "identity")) == "gzip"
+    if prefers_gzip and (len(body) >= MIN_TIME_SERIES_GZIP_BYTES or not identity_allowed):
+        response.set_data(gzip.compress(body, compresslevel=1, mtime=0))
+        response.headers["Content-Encoding"] = "gzip"
+    elif not identity_allowed:
+        return Response(status=406, headers={"Vary": "Accept-Encoding"})
+
+    response.vary.add("Accept-Encoding")
+    return attach_cache_control(response)
 
 
 def time_series_cutoff_timestamp(experiment: str, cutoff_timestamp: str) -> str:
@@ -235,7 +255,7 @@ def query_time_series_from_database(
         if probe["n"] <= target_points:
             all_rows = query_app_db(
                 f"""
-                SELECT timestamp,
+                SELECT timestamp AS x,
                        round({value_column}, ?) AS y
                 {series_filter}
                 LIMIT ?
@@ -247,7 +267,7 @@ def query_time_series_from_database(
         else:
             last_row = query_app_db(
                 f"""
-                SELECT timestamp,
+                SELECT timestamp AS x,
                        round({value_column}, ?) AS y
                 FROM {data_source} INDEXED BY {index}
                 WHERE experiment=?
@@ -273,6 +293,7 @@ def query_time_series_from_database(
             if target_points == 1:
                 rows = [last_row]
             else:
+                last_timestamp = last_row["x"]
                 sampled_rows = query_app_db(
                     f"""
                     WITH RECURSIVE targets(i, target_timestamp) AS (
@@ -310,7 +331,7 @@ def query_time_series_from_database(
                         WHERE selected_rowid IS NOT NULL
                         GROUP BY selected_rowid
                     )
-                    SELECT t.timestamp,
+                    SELECT t.timestamp AS x,
                            round(t.{value_column}, ?) AS y
                     FROM unique_chosen
                     JOIN {data_source} AS t ON t.rowid=unique_chosen.selected_rowid
@@ -319,16 +340,16 @@ def query_time_series_from_database(
                     (
                         probe["first_timestamp"],
                         target_points,
-                        last_row["timestamp"],
+                        last_timestamp,
                         probe["first_timestamp"],
-                        last_row["timestamp"],
+                        last_timestamp,
                         probe["first_timestamp"],
                         target_points,
                         target_points,
                         experiment,
                         unit,
                         *channel_args,
-                        last_row["timestamp"],
+                        last_timestamp,
                         rounding_digits,
                     ),
                 )
@@ -336,7 +357,7 @@ def query_time_series_from_database(
                 rows = sampled_rows
 
         response_series.append(f"{unit}-{channel}" if partition_by_channel else unit)
-        response_data.append([{"x": row["timestamp"], "y": row["y"]} for row in rows])
+        response_data.append(rows)
 
     return encode({"series": response_series, "data": response_data})
 
@@ -699,6 +720,11 @@ def get_camera_worker_response(
         response = get_from_unit(
             registered_worker_or_abort(pioreactor_unit),
             worker_endpoint,
+            headers={
+                name: request.headers[name]
+                for name in ("If-None-Match", "If-Modified-Since")
+                if name in request.headers
+            },
             timeout=timeout,
         )
         response.raise_for_status()
@@ -709,6 +735,11 @@ def get_camera_worker_response(
         response.content,
         status=response.status_code,
         content_type=response.headers.get("Content-Type", default_content_type),
+        headers={
+            name: response.headers[name]
+            for name in ("ETag", "Last-Modified", "Cache-Control")
+            if name in response.headers
+        },
     )
 
 
@@ -1698,14 +1729,15 @@ def get_system_logs_for_unit(pioreactor_unit: str) -> ResponseReturnValue:
     min_level = request.args.get("min_level", "INFO")
     level_filter, level_params = get_level_filter(min_level)
 
+    # Match the partial index predicate even on SQLite builds without STAT4.
     recent_logs = query_app_db(
         f"""SELECT l.timestamp, l.level, l.pioreactor_unit, l.message, l.task, l.experiment
             FROM logs AS l
-            WHERE (l.experiment=?)
+            WHERE l.experiment = '{UNIVERSAL_EXPERIMENT}'
                 AND (l.pioreactor_unit=? or l.pioreactor_unit=?)
                 AND {level_filter}
             ORDER BY l.timestamp DESC LIMIT 100 OFFSET ?;""",
-        (UNIVERSAL_EXPERIMENT, pioreactor_unit, UNIVERSAL_IDENTIFIER, *level_params, skip),
+        (pioreactor_unit, UNIVERSAL_IDENTIFIER, *level_params, skip),
     )
 
     return jsonify(recent_logs)
@@ -1800,7 +1832,7 @@ def get_growth_rates(experiment: str) -> ResponseReturnValue:
         target_points=target_points,
         pioreactor_unit=None,
     )
-    return attach_cache_control(as_json_response(growth_rates))
+    return time_series_response(growth_rates)
 
 
 @api_bp.route("/experiments/<experiment>/time_series/temperature_readings", methods=["GET"])
@@ -1815,7 +1847,7 @@ def get_temperature_readings(experiment: str) -> ResponseReturnValue:
         target_points=target_points,
         pioreactor_unit=None,
     )
-    return attach_cache_control(as_json_response(temperature_readings))
+    return time_series_response(temperature_readings)
 
 
 @api_bp.route("/experiments/<experiment>/time_series/od_readings_filtered", methods=["GET"])
@@ -1830,7 +1862,7 @@ def get_od_readings_filtered(experiment: str) -> ResponseReturnValue:
         target_points=target_points,
         pioreactor_unit=None,
     )
-    return attach_cache_control(as_json_response(filtered_od_readings))
+    return time_series_response(filtered_od_readings)
 
 
 @api_bp.route("/experiments/<experiment>/time_series/od_readings", methods=["GET"])
@@ -1845,7 +1877,7 @@ def get_od_readings(experiment: str) -> ResponseReturnValue:
         target_points=target_points,
         pioreactor_unit=None,
     )
-    return attach_cache_control(as_json_response(raw_od_readings))
+    return time_series_response(raw_od_readings)
 
 
 @api_bp.route("/experiments/<experiment>/time_series/od_readings_fused", methods=["GET"])
@@ -1859,7 +1891,7 @@ def get_od_readings_fused(experiment: str) -> ResponseReturnValue:
         target_points=target_points,
         pioreactor_unit=None,
     )
-    return attach_cache_control(as_json_response(fused_od_readings))
+    return time_series_response(fused_od_readings)
 
 
 @api_bp.route("/experiments/<experiment>/time_series/raw_od_readings", methods=["GET"])
@@ -1874,7 +1906,7 @@ def get_od_raw_readings(experiment: str) -> ResponseReturnValue:
         target_points=target_points,
         pioreactor_unit=None,
     )
-    return attach_cache_control(as_json_response(raw_od_readings))
+    return time_series_response(raw_od_readings)
 
 
 @api_bp.route("/experiments/<experiment>/time_series/<data_source>/<column>", methods=["GET"])
@@ -1927,7 +1959,7 @@ def get_fallback_time_series(experiment: str, data_source: str, column: str) -> 
         abort_with(400, str(e))
 
     assert isinstance(r, dict)
-    return attach_cache_control(as_json_response(r["json"]))
+    return time_series_response(r["json"])
 
 
 @api_bp.route("/workers/<pioreactor_unit>/experiments/<experiment>/time_series/growth_rates", methods=["GET"])
@@ -1941,7 +1973,7 @@ def get_growth_rates_per_unit(pioreactor_unit: str, experiment: str) -> Response
         target_points=target_points,
         pioreactor_unit=pioreactor_unit,
     )
-    return attach_cache_control(as_json_response(growth_rates))
+    return time_series_response(growth_rates)
 
 
 @api_bp.route(
@@ -1958,7 +1990,7 @@ def get_temperature_readings_per_unit(pioreactor_unit: str, experiment: str) -> 
         target_points=target_points,
         pioreactor_unit=pioreactor_unit,
     )
-    return attach_cache_control(as_json_response(temperature_readings))
+    return time_series_response(temperature_readings)
 
 
 @api_bp.route(
@@ -1975,7 +2007,7 @@ def get_od_readings_filtered_per_unit(pioreactor_unit: str, experiment: str) -> 
         target_points=target_points,
         pioreactor_unit=pioreactor_unit,
     )
-    return attach_cache_control(as_json_response(filtered_od_readings))
+    return time_series_response(filtered_od_readings)
 
 
 @api_bp.route("/workers/<pioreactor_unit>/experiments/<experiment>/time_series/od_readings", methods=["GET"])
@@ -1989,7 +2021,7 @@ def get_od_readings_per_unit(pioreactor_unit: str, experiment: str) -> ResponseR
         target_points=target_points,
         pioreactor_unit=pioreactor_unit,
     )
-    return attach_cache_control(as_json_response(raw_od_readings))
+    return time_series_response(raw_od_readings)
 
 
 @api_bp.route(
@@ -2006,7 +2038,7 @@ def get_od_readings_fused_per_unit(pioreactor_unit: str, experiment: str) -> Res
         target_points=target_points,
         pioreactor_unit=pioreactor_unit,
     )
-    return attach_cache_control(as_json_response(fused_od_readings))
+    return time_series_response(fused_od_readings)
 
 
 @api_bp.route(
@@ -2023,7 +2055,7 @@ def get_od_raw_readings_per_unit(pioreactor_unit: str, experiment: str) -> Respo
         target_points=target_points,
         pioreactor_unit=pioreactor_unit,
     )
-    return attach_cache_control(as_json_response(raw_od_readings))
+    return time_series_response(raw_od_readings)
 
 
 @api_bp.route(
@@ -2081,7 +2113,7 @@ def get_fallback_time_series_per_unit(
         abort_with(400, str(e))
 
     assert isinstance(r, dict)
-    return attach_cache_control(as_json_response(r["json"]))
+    return time_series_response(r["json"])
 
 
 @api_bp.route("/experiments/<experiment>/media_rates", methods=["GET"])
@@ -2297,7 +2329,7 @@ def get_zipped_dot_pioreactor(pioreactor_unit: str) -> ResponseReturnValue:
                     with remote_zip.open(file_info) as file_data:
                         contents = file_data.read()
                     new_name = f"{worker}/{file_info.filename}"
-                    aggregate_zip.writestr(new_name, contents)
+                    aggregate_zip.writestr(new_name, contents, compress_type=file_info.compress_type)
 
     aggregate_buffer.seek(0)
     return send_file(
@@ -3336,6 +3368,11 @@ def update_app_from_release_archive() -> DelayedResponseReturnValue:
     return create_task_response(task)
 
 
+@lru_cache(maxsize=128)
+def decode_exportable_dataset(contents: bytes) -> Dataset:
+    return yaml_decode(contents, type=Dataset)
+
+
 @api_bp.route("/datasets/exportable", methods=["GET"])
 def get_exportable_datasets() -> ResponseReturnValue:
     try:
@@ -3344,7 +3381,7 @@ def get_exportable_datasets() -> ResponseReturnValue:
         parsed_yaml = []
         for file in builtins + plugins:
             try:
-                dataset = yaml_decode(file.read_bytes(), type=Dataset)
+                dataset = decode_exportable_dataset(file.read_bytes())
                 parsed_yaml.append(dataset)
             except (ValidationError, DecodeError) as e:
                 publish_to_error_log(f"Yaml error in {Path(file).name}: {e}", "get_exportable_datasets")
@@ -3371,7 +3408,7 @@ def preview_exportable_dataset(target_dataset: str) -> ResponseReturnValue:
 
     for file in builtins + plugins:
         try:
-            dataset = yaml_decode(file.read_bytes(), type=Dataset)
+            dataset = decode_exportable_dataset(file.read_bytes())
             if dataset.dataset_name == target_dataset:
                 query = f"SELECT * FROM ({dataset.table or dataset.query}) LIMIT ?;"
                 result = query_app_db(query, (n_rows,))

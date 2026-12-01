@@ -2,19 +2,12 @@
 
 #### Enhancements
 
- - New installs now default to `target_rpm_during_od_reading=400` in `[stirring.config]`, so with OD dodging enabled the stir bar slows to 400 RPM during each OD reading instead of stopping. Existing installs keep their current value; to opt in, set:
-
-   ```
-   [stirring.config]
-   target_rpm_during_od_reading=400
-   ```
-
- - Improved the stirring calibration. With no duty cycle bounds given, it now measures from 10% to 70% duty cycle (before, a narrow range around `initial_duty_cycle`), wide enough to cover the low RPMs used while dodging OD readings. It records 16 points (two rounds of 8 duty cycles, each in random order) instead of 15, and gives the stir bar a short kick at full power before every reading, so a stall at a low duty cycle can't drag down the readings after it. The calibration now takes about 1½ minutes. Custom bounds must satisfy 0% ≤ minimum < maximum ≤ 100%.
- - When slowing stirring to `target_rpm_during_od_reading` with a stirring calibration, the duty cycle is now limited to the calibration's measured range instead of extrapolating below it, where the stir bar can stall. Recalibrate stirring to cover low RPMs.
+ - New installs default to `target_rpm_during_od_reading=400`, so with OD dodging the stir bar slows to 400 RPM during OD readings instead of stopping.
+ - The stirring calibration now covers 10-70% duty cycle by default, so it includes the low RPMs used while dodging. Recalibrate stirring to benefit.
 
 #### Bug fixes
 
- - Fixed stirring running too fast when dodging OD readings. The RPM was checked about 0.15 s after the stir bar restarted, while it was still speeding up, so stirring kept raising the duty cycle until the real speed settled 25-40% above target (for example 1200-1300 RPM for a 900 RPM target) while the UI showed about 900 RPM. Stirring now restarts after each OD reading with a short kick at full power, including when slowed by a non-zero `target_rpm_during_od_reading`, and checks the RPM 3 seconds later, once the stir bar is back to speed. If OD readings are too close together for that (under about 9 seconds apart with the default delays), stirring keeps its calibrated duty cycle instead of correcting from a reading taken during spin-up. Thanks to felpeg for reporting this!
+ - Fixed stirring settling ~30% above its target RPM when dodging OD readings. Thanks to felpeg for reporting!
 
 ### 26.13.0
 

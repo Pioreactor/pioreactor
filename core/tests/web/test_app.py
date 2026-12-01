@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import gzip
 import json
 import sqlite3
 import zipfile
@@ -911,6 +912,14 @@ def test_get_system_logs_filters_universal_experiment(client) -> None:
     assert all(row["experiment"] == UNIVERSAL_EXPERIMENT for row in data)
 
 
+def test_system_logs_query_can_use_new_image_index(client: FlaskClient) -> None:
+    # INDEXED BY makes SQLite reject the endpoint's query if it cannot use the partial index.
+    g._app_database.execute(
+        "CREATE TEMP VIEW logs AS SELECT * FROM main.logs INDEXED BY logs_system_unit_level_timestamp_ix"
+    )
+    assert client.get("/api/units/unit1/system_logs").status_code == 200
+
+
 def test_get_recent_logs_excludes_universal_experiment(client) -> None:
     from pioreactor.web.app import modify_app_db
     from pioreactor.whoami import UNIVERSAL_EXPERIMENT
@@ -1118,6 +1127,48 @@ def test_time_series_accepts_frontend_raw_point_limit(client: FlaskClient) -> No
     )
 
     assert response.status_code == 200
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/experiments/exp1/time_series/growth_rates",
+        "/api/workers/unit1/experiments/exp1/time_series/growth_rates/rate",
+    ],
+)
+def test_time_series_negotiates_gzip(client: FlaskClient, path: str) -> None:
+    g._app_database.executemany(
+        "INSERT INTO growth_rates (experiment, pioreactor_unit, timestamp, rate) VALUES ('exp1', 'unit1', ?, ?)",
+        [(f"2023-10-01T14:{minute:02d}:00Z", 0.1) for minute in range(60)],
+    )
+    path += "?lookback=1000000"
+    plain = client.get(path)
+    compressed = client.get(path, headers={"Accept-Encoding": "br, gzip"})
+    assert compressed.status_code == plain.status_code == 200
+    assert "Content-Encoding" not in plain.headers
+    assert compressed.headers["Content-Encoding"] == "gzip"
+    assert gzip.decompress(compressed.data) == plain.data
+    assert compressed.content_length == len(compressed.data) < len(plain.data)
+    assert compressed.headers["Cache-Control"] == plain.headers["Cache-Control"]
+    for response in (plain, compressed):
+        assert response.mimetype == "application/json"
+        assert "Accept-Encoding" in response.vary
+
+    for encoding in ("br", "gzip;q=0, *;q=1", "gzip;q=0.5, identity;q=1"):
+        response = client.get(path, headers={"Accept-Encoding": encoding})
+        assert "Content-Encoding" not in response.headers
+        assert response.data == plain.data
+
+
+def test_small_time_series_uses_identity_when_acceptable(client: FlaskClient) -> None:
+    path = "/api/experiments/no-data/time_series/growth_rates"
+    plain = client.get(path, headers={"Accept-Encoding": "gzip"})
+    assert plain.get_json() == {"series": [], "data": []}
+    assert "Content-Encoding" not in plain.headers
+
+    compressed = client.get(path, headers={"Accept-Encoding": "gzip, identity;q=0"})
+    assert gzip.decompress(compressed.data) == plain.data
+    assert client.get(path, headers={"Accept-Encoding": "*;q=0"}).status_code == 406
 
 
 @pytest.mark.parametrize(
@@ -2937,24 +2988,38 @@ def test_capture_camera_still_proxy_posts_to_worker_experiment_stills(
     }
 
 
-def test_camera_still_proxy_preserves_image_content_type(client, monkeypatch: MonkeyPatch) -> None:
+def test_camera_still_proxy_preserves_image_and_cache_headers(
+    client: FlaskClient, monkeypatch: MonkeyPatch
+) -> None:
     import pioreactor.web.api as mod
     from pioreactor.mureq import _prepare_request
     from pioreactor.mureq import Response as MureqResponse
     from pioreactor.pubsub import create_webserver_path
 
     captured: dict[str, str] = {}
+    cache_headers = {
+        "ETag": '"still-1"',
+        "Last-Modified": "Mon, 30 Nov 2026 12:00:00 GMT",
+        "Cache-Control": "no-cache",
+    }
 
-    def fake_get_from(address: str, endpoint: str, **kwargs: object) -> MureqResponse:
+    def fake_get_from(
+        address: str, endpoint: str, *, headers: dict[str, str], **kwargs: object
+    ) -> MureqResponse:
         _, connection, path = _prepare_request("GET", create_webserver_path(address, endpoint))
         connection.close()
         captured["address"] = address
         captured["endpoint"] = endpoint
         captured["path"] = path
+        if (
+            headers.get("If-None-Match") == cache_headers["ETag"]
+            and headers.get("If-Modified-Since") == cache_headers["Last-Modified"]
+        ):
+            return MureqResponse(f"http://{address}{endpoint}", 304, cache_headers, b"")
         return MureqResponse(
             f"http://{address}{endpoint}",
             200,
-            {"Content-Type": "image/jpeg"},
+            {"Content-Type": "image/jpeg", **cache_headers},
             b"fake jpeg",
         )
 
@@ -2963,7 +3028,8 @@ def test_camera_still_proxy_preserves_image_content_type(client, monkeypatch: Mo
     monkeypatch.setattr("pioreactor.utils.networking.resolve_to_address", lambda unit: f"{unit}.local")
     monkeypatch.setattr("pioreactor.pubsub.get_from", fake_get_from)
 
-    response = client.get("/api/workers/unit1/camera/experiments/experiment%20a/stills/image%201.jpg")
+    url = "/api/workers/unit1/camera/experiments/experiment%20a/stills/image%201.jpg"
+    response = client.get(url)
 
     assert response.status_code == 200
     assert response.data == b"fake jpeg"
@@ -2973,6 +3039,17 @@ def test_camera_still_proxy_preserves_image_content_type(client, monkeypatch: Mo
         "endpoint": "/unit_api/camera/experiments/experiment%20a/stills/image%201.jpg",
         "path": "/unit_api/camera/experiments/experiment%20a/stills/image%201.jpg",
     }
+    assert {name: response.headers[name] for name in cache_headers} == cache_headers
+    revalidated = client.get(
+        url,
+        headers={
+            "If-None-Match": response.headers["ETag"],
+            "If-Modified-Since": response.headers["Last-Modified"],
+        },
+    )
+    assert revalidated.status_code == 304
+    assert revalidated.data == b""
+    assert revalidated.headers["ETag"] == cache_headers["ETag"]
 
 
 def test_delete_camera_still_proxy_forwards_to_worker(client, monkeypatch: MonkeyPatch) -> None:
@@ -3550,7 +3627,8 @@ def test_preview_exportable_dataset_uses_default_row_limit(
 ) -> None:
     exportable_datasets_dir = tmp_path / "exportable_datasets"
     exportable_datasets_dir.mkdir()
-    (exportable_datasets_dir / "test_dataset.yaml").write_text(
+    descriptor = exportable_datasets_dir / "test_dataset.yaml"
+    descriptor.write_text(
         """\
 dataset_name: test_dataset
 default_order_by: null
@@ -3583,6 +3661,11 @@ table: experiments
     assert captured["query"] == "SELECT * FROM (experiments) LIMIT ?;"
     assert captured["args"] == (5,)
     assert captured["one"] is False
+
+    descriptor.write_text(descriptor.read_text().replace("table: experiments", "table: od_readings"))
+    assert client.get("/api/datasets/exportable").get_json()[0]["table"] == "od_readings"
+    assert client.get("/api/datasets/exportable/test_dataset/preview").status_code == 200
+    assert captured["query"] == "SELECT * FROM (od_readings) LIMIT ?;"
 
 
 def test_preview_exportable_dataset_accepts_small_row_limit(
@@ -4118,24 +4201,31 @@ def test_zipped_calibrations_unwraps_raw_fanout_envelopes(
         assert all(not name.startswith("unit2/") for name in zf.namelist())
 
 
-def test_zipped_dot_pioreactor_single_unit_unwraps_raw_fanout_envelope(
-    client: FlaskClient, monkeypatch: MonkeyPatch
+@pytest.mark.parametrize("target", ["unit1", "$broadcast"])
+def test_zipped_dot_pioreactor_preserves_worker_files_and_compression(
+    client: FlaskClient, monkeypatch: MonkeyPatch, target: str
 ) -> None:
     archive = BytesIO()
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("config.ini", "[section]\n")
+        zf.writestr("still.jpg", b"jpeg", compress_type=zipfile.ZIP_STORED)
 
-    class FakeTask:
-        def get(self, blocking: bool, timeout: float) -> dict[str, object]:
-            return {"unit1": {"ok": True, "unit": "unit1", "value": archive.getvalue()}}
+    units = ["unit1", "unit2"] if target == "$broadcast" else [target]
+    task = Mock()
+    task.get.return_value = {unit: {"ok": True, "unit": unit, "value": archive.getvalue()} for unit in units}
+    monkeypatch.setattr("pioreactor.web.api.multicast_to_unit", lambda *a, **k: task)
+    monkeypatch.setattr("pioreactor.web.api.fanout.broadcast_across_cluster", lambda *a, **k: task)
 
-    monkeypatch.setattr("pioreactor.web.api.multicast_to_unit", lambda *a, **k: FakeTask())
-
-    response = client.get("/api/units/unit1/zipped_dot_pioreactor")
+    response = client.get(f"/api/units/{target}/zipped_dot_pioreactor")
 
     assert response.status_code == 200
     with zipfile.ZipFile(BytesIO(response.data), "r") as zf:
-        assert zf.read("config.ini") == b"[section]\n"
+        for unit in units:
+            prefix = f"{unit}/" if target == "$broadcast" else ""
+            assert zf.read(prefix + "config.ini") == b"[section]\n"
+            assert zf.getinfo(prefix + "config.ini").compress_type == zipfile.ZIP_DEFLATED
+            assert zf.read(prefix + "still.jpg") == b"jpeg"
+            assert zf.getinfo(prefix + "still.jpg").compress_type == zipfile.ZIP_STORED
 
 
 def test_zipped_dot_pioreactor_single_unit_rejects_failed_fanout_envelope(

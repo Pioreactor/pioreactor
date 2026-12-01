@@ -701,8 +701,8 @@ function SettingsActionsDialog({
     setSnackbarOpen(false)
   }
 
-  function createUserButtonsBasedOnState(jobState, job){
-    switch (jobState){
+  function renderJobButtons(job){
+    switch (jobs[job].state){
       case "lost":
         return (<div key={"patient_buttons_lost" + job}>
                   <PatientButton
@@ -808,7 +808,6 @@ function SettingsActionsDialog({
 
 
   const LEDMap = config['leds'] || {}
-  const buttons = Object.fromEntries(Object.entries(jobs || {}).map(([job_key, job]) => [job_key, createUserButtonsBasedOnState(job.state, job_key)]));
   const isXrModel = Boolean(modelDetails?.model_name?.toLowerCase().includes("xr"));
 
   const isLargeScreen = useMediaQuery(theme => theme.breakpoints.down('xl'));
@@ -928,7 +927,7 @@ function SettingsActionsDialog({
       </Tabs>
       </DialogTitle>
       <DialogContent>
-        <TabPanel value={tabValue} index={0}>
+        <TabPanel value={tabValue} index={0} render={() => <>
           {/* Unit Specific Activites */}
           {Object.entries(jobs)
             .filter(([_, job]) => job.metadata.display)
@@ -960,7 +959,7 @@ function SettingsActionsDialog({
                 <div dangerouslySetInnerHTML={{__html: job.metadata.description}}/>
               </Typography>
               <Box sx={{justifyContent:"space-between", display:"flex"}}>
-                {buttons[job_key]}
+                {renderJobButtons(job_key)}
 
                 <AdvancedConfigButton jobName={job_key} displayName={job.metadata.display_name} unit={unit} experiment={experiment} config={config[`${job_key}.config`]} disabled={job.state !== "disconnected"} />
               </Box>
@@ -985,7 +984,7 @@ function SettingsActionsDialog({
                 <Typography variant="body2" component="div" gutterBottom>
                 Currently running temperature automation <Chip size="small" label={temperatureControlJob.publishedSettings.automation_name.value}/>
                 </Typography>
-                {buttons[temperatureControlJob.metadata.key]}
+                {renderJobButtons(temperatureControlJob.metadata.key)}
                </React.Fragment>
               :<React.Fragment>
                 <Typography variant="body2" component="p" gutterBottom>
@@ -1062,7 +1061,7 @@ function SettingsActionsDialog({
                 <Typography variant="body2" component="div" gutterBottom>
                 Currently running dosing automation <Chip size="small" label={dosingControlJob.publishedSettings.automation_name.value}/>.
                 </Typography>
-                {buttons[dosingControlJob.metadata.key]}
+                {renderJobButtons(dosingControlJob.metadata.key)}
                </React.Fragment>
               :<React.Fragment>
                 <Typography variant="body2" component="p" gutterBottom>
@@ -1150,7 +1149,7 @@ function SettingsActionsDialog({
                 <Typography variant="body2" component="div" gutterBottom>
                 Currently running LED automation <Chip size="small" label={ledControlJob.publishedSettings.automation_name.value}/>.
                 </Typography>
-                {buttons[ledControlJob.metadata.key]}
+                {renderJobButtons(ledControlJob.metadata.key)}
                </React.Fragment>
               :<React.Fragment>
                 <Typography variant="body2" component="p" gutterBottom>
@@ -1214,10 +1213,10 @@ function SettingsActionsDialog({
           <ControlDivider/>
 
 
-        </TabPanel>
+        </>} />
 
 
-        <TabPanel value={tabValue} index={1}>
+        <TabPanel value={tabValue} index={1} render={() => <>
           <Typography  gutterBottom>
             Assign temporary label to Pioreactor
           </Typography>
@@ -1253,9 +1252,9 @@ function SettingsActionsDialog({
                           <ControlDivider/>
                         </React.Fragment>
           )))}
-        </TabPanel>
+        </>} />
 
-        <TabPanel value={tabValue} index={2}>
+        <TabPanel value={tabValue} index={2} render={() => <>
           <Alert severity="warning" sx={{mb: '10px', mt: '10px'}}>It's easy to overflow your vial. Make sure you don't add too much media.</Alert>
 
           <Typography  gutterBottom>
@@ -1316,9 +1315,9 @@ function SettingsActionsDialog({
           />
 
 
-        </TabPanel>
+        </>} />
 
-        <TabPanel value={tabValue} index={3}>
+        <TabPanel value={tabValue} index={3} render={() => <>
           <Typography sx={{textTransform: "capitalize"}}>
             {(LEDMap['A']) ? (LEDMap['A'].replace("_", " ").replace("led", "LED")) : "Channel A" }
           </Typography>
@@ -1355,8 +1354,8 @@ function SettingsActionsDialog({
           </Typography>
           <ActionLEDForm experiment={experiment} channel="D" unit={unit} />
           <ControlDivider/>
-        </TabPanel>
-        <TabPanel value={tabValue} index={4}>
+        </>} />
+        <TabPanel value={tabValue} index={4} render={() => <>
           {cameraStatusError && (
             <Alert severity="warning">Could not check camera availability. Reopen this tab to retry.</Alert>
           )}
@@ -1440,7 +1439,7 @@ function SettingsActionsDialog({
               </AccordionDetails>
             </Accordion>
           )}
-        </TabPanel>
+        </>} />
       </DialogContent>
     </Dialog>
     <Snackbar

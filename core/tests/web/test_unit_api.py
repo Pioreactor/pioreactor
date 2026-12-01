@@ -638,7 +638,7 @@ def test_zipped_dot_pioreactor_skips_symlink_outside_root(
 
 
 def test_zipped_dot_pioreactor_skips_database_backups(
-    client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    client: FlaskClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     dot_pioreactor = tmp_path / ".pioreactor"
     storage = dot_pioreactor / "storage"
@@ -646,6 +646,8 @@ def test_zipped_dot_pioreactor_skips_database_backups(
     (storage / "pioreactor.sqlite.backup").write_bytes(b"own")
     (storage / "leader1.pioreactor.sqlite.backup").write_bytes(b"leader's")
     (storage / "notes.txt").write_text("kept", encoding="utf-8")
+    (storage / "camera_stills").mkdir()
+    (storage / "camera_stills" / "still.jpg").write_bytes(b"jpeg")
     monkeypatch.setenv("DOT_PIOREACTOR", str(dot_pioreactor))
 
     response = client.get("/unit_api/zipped_dot_pioreactor")
@@ -653,7 +655,9 @@ def test_zipped_dot_pioreactor_skips_database_backups(
     assert response.status_code == 200
     with zipfile.ZipFile(BytesIO(response.data)) as archive:
         names = archive.namelist()
-    assert "storage/notes.txt" in names
+        assert archive.getinfo("storage/notes.txt").compress_type == zipfile.ZIP_DEFLATED
+        assert archive.read("storage/camera_stills/still.jpg") == b"jpeg"
+        assert archive.getinfo("storage/camera_stills/still.jpg").compress_type == zipfile.ZIP_STORED
     assert not any(name.endswith(".sqlite.backup") for name in names)
 
 

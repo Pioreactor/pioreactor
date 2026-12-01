@@ -1,8 +1,11 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import dayjs from "dayjs";
+import customParseFormat from "dayjs/plugin/customParseFormat";
 import utc from "dayjs/plugin/utc";
 
 dayjs.extend(utc);
+// The Overview also loads this plugin through the event log dialog.
+dayjs.extend(customParseFormat);
 
 jest.mock("victory", () => {
   const MockVictoryComponent = ({ children }) => <div>{children}</div>;
@@ -107,6 +110,15 @@ test("uses the wildcard unit in overview chart topics", async () => {
 });
 
 const formatServerTimestamp = (ms) => dayjs.utc(ms).format("YYYY-MM-DDTHH:mm:ss.SSS");
+
+test("clock-time history accepts whole-second and fractional UTC timestamps", async () => {
+  renderChart({}, {
+    series: ["unit1"],
+    data: [[{ x: "2026-09-01T01:00:00Z", y: 1 }, { x: "2026-09-01T01:00:00.123456Z", y: 2 }]],
+  });
+  const hour = Date.UTC(2026, 8, 1, 1);
+  await waitFor(() => expect(getRenderedPoints()).toEqual([{ x: hour, y: 1 }, { x: hour + 123, y: 2 }]));
+});
 
 test.each([undefined, "unit1"])("changing time zero reloads uncached history and rebases elapsed time (%s)", async (unit) => {
   const { rerender, props } = renderChart({ unit, byDuration: true }, {

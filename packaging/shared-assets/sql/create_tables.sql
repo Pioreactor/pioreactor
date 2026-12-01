@@ -179,6 +179,10 @@ CREATE INDEX IF NOT EXISTS logs_exp_level_timestamp_ix
 CREATE INDEX IF NOT EXISTS logs_unit_timestamp_ix
    ON logs (pioreactor_unit, timestamp DESC);
 
+CREATE INDEX IF NOT EXISTS logs_system_unit_level_timestamp_ix
+    ON logs (pioreactor_unit, level, timestamp DESC)
+    WHERE experiment = '$experiment';
+
 CREATE INDEX IF NOT EXISTS idx_logs_level_timestamp_desc
     ON logs (level, timestamp DESC);
 
