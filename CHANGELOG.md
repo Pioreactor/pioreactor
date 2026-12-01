@@ -4,10 +4,13 @@
 
  - New installs default to `target_rpm_during_od_reading=400`, so with OD dodging the stir bar slows to 400 RPM during OD readings instead of stopping.
  - The stirring calibration now covers 10-70% duty cycle by default, so it includes the low RPMs used while dodging. Recalibrate stirring to benefit.
+ - Stirring now warns when the supply voltage differs by more than 1 V from the voltage its stirring calibration was made at, for example a calibration made at 5 V on a unit now powered at 12 V. Recalibrate stirring when you see this.
 
 #### Bug fixes
 
  - Fixed stirring settling ~30% above its target RPM when dodging OD readings. Thanks to felpeg for reporting!
+ - Fixed the stir bar being thrown off at start-up on 12 V supplies (like the 40 ml XR with external power). The kick that gets the stirring fan going was always 100% duty cycle. It's now scaled to the supply voltage: about 70% at 5 V and about 30% at 12 V. This also applies when resuming stirring, after each OD reading when dodging, and during stirring calibration. The kick to recover a stalled stir bar is still 100%. Thanks to Teo for the measurements!
+ - Fixed stirring failing to start, or to change its target RPM, when the active stirring calibration has no duty cycle for the target RPM. It now warns and uses its learned duty cycle instead.
 
 ### 26.13.0
 

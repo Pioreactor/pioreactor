@@ -129,6 +129,7 @@ def test_initial_startup_publishes_kick_to_pwm(monkeypatch) -> None:
     exp = "test_initial_startup_publishes_kick_to_pwm"
     observed_dc_payloads: list[dict[str, float]] = []
     monkeypatch.setattr("pioreactor.background_jobs.base.get_running_pio_job_id", lambda _: None)
+    monkeypatch.setattr("pioreactor.hardware.voltage_in_aux", lambda: 5.0)
 
     def collect_pwm_dc(msg) -> None:
         payload = msg.payload.decode()
@@ -139,7 +140,7 @@ def test_initial_startup_publishes_kick_to_pwm(monkeypatch) -> None:
 
     with start_stirring(target_rpm=500, unit=unit, experiment=exp, use_rpm=False):
         assert wait_for(
-            lambda: any(100.0 in payload.values() for payload in observed_dc_payloads),
+            lambda: any(70.0 in payload.values() for payload in observed_dc_payloads),
             timeout=3.0,
         )
 
@@ -823,3 +824,92 @@ def test_dodging_only_corrects_the_duty_cycle_once_the_stir_bar_is_back_to_speed
             assert st.duty_cycle > 35.0
         else:
             assert st.duty_cycle == pytest.approx(35.0)
+
+
+@pytest.mark.parametrize(
+    ("voltage", "duty_cycle", "expected_kick"),
+    [
+        (5.0, 30.0, 70.0),
+        (12.0, 15.0, 100 * 3.5 / 12),
+        (12.0, 40.0, 40.0),  # never kick below the working duty cycle
+        (3.3, 30.0, 100.0),
+    ],
+)
+def test_kick_duty_cycle_scales_with_supply_voltage(
+    voltage: float, duty_cycle: float, expected_kick: float
+) -> None:
+    exp = "test_kick_duty_cycle_scales_with_supply_voltage"
+    with start_stirring(500, unit, exp, use_rpm=True, calibration=False) as st:
+        st._supply_voltage = voltage
+        assert st.kick_duty_cycle(duty_cycle) == pytest.approx(expected_kick)
+
+
+def test_supply_voltage_is_measured_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    exp = "test_supply_voltage_is_measured_once"
+    reads: list[float] = []
+
+    def fake_voltage_in_aux() -> float:
+        reads.append(12.0)
+        return 12.0
+
+    monkeypatch.setattr("pioreactor.hardware.voltage_in_aux", fake_voltage_in_aux)
+    with start_stirring(500, unit, exp, use_rpm=True, calibration=False) as st:
+        st.spin_up(15.0, kick_seconds=0)
+        st.spin_up(15.0, kick_seconds=0)
+        assert reads == [12.0]
+
+
+def test_stirring_starts_when_calibration_has_no_solution(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pioreactor.exc import NoSolutionsFoundError
+
+    exp = "test_stirring_starts_when_calibration_has_no_solution"
+    cal = linear_stirring_calibration(exp)
+
+    def no_solution(*args, **kwargs) -> float:
+        raise NoSolutionsFoundError("No solutions found")
+
+    monkeypatch.setattr(SimpleStirringCalibration, "y_to_x", no_solution)
+
+    with start_stirring(
+        1000,
+        unit,
+        exp,
+        use_rpm=True,
+        calibration=cal,
+        enable_dodging_od=True,
+        target_rpm_during_od_reading=500,
+    ) as st:
+        st._estimate_duty_cycle = 40.0
+        st.set_target_rpm(800)
+        assert st.target_rpm == 800
+        assert st.duty_cycle == pytest.approx(40.0)
+        # dodging falls back to scaling the learned duty cycle.
+        assert st.duty_cycle_during_od_reading() == pytest.approx(40.0 * 500 / 800)
+
+
+def test_warning_when_supply_voltage_differs_from_calibration(monkeypatch: pytest.MonkeyPatch) -> None:
+    exp = "test_warning_when_supply_voltage_differs_from_calibration"
+    cal = linear_stirring_calibration(exp)  # made at 5.0 V
+    monkeypatch.setattr("pioreactor.hardware.voltage_in_aux", lambda: 12.2)
+
+    with collect_all_logs_of_level("WARNING", unit, exp) as warnings:
+        with start_stirring(500, unit, exp, use_rpm=True, calibration=cal):
+            pass
+
+        assert wait_for(
+            lambda: any("was made at 5.0 V" in w["message"] for w in warnings),
+            timeout=3.0,
+        )
+
+
+def test_no_voltage_warning_within_one_volt(monkeypatch: pytest.MonkeyPatch) -> None:
+    exp = "test_no_voltage_warning_within_one_volt"
+    cal = linear_stirring_calibration(exp)  # made at 5.0 V
+    monkeypatch.setattr("pioreactor.hardware.voltage_in_aux", lambda: 5.9)
+    warnings: list[str] = []
+
+    with start_stirring(500, unit, exp, use_rpm=True, calibration=cal) as st:
+        monkeypatch.setattr(st.logger, "warning", lambda msg, *a, **k: warnings.append(msg))
+        st.load_calibration(cal)
+
+    assert not any("was made at" in w for w in warnings)

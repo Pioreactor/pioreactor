@@ -36,10 +36,13 @@ from pioreactor.whoami import is_testing_env
 
 # the RPM sensor can't reliably measure faster than this. See RpmFromFrequency.
 MAX_TARGET_RPM = 2_000.0
-# seconds of 100% duty cycle to get a stopped stir bar moving.
+# seconds of kick (see kick_duty_cycle) to get a stopped stir bar moving.
 START_KICK_SECONDS = 0.5
-# longer, to recover a stalled (decoupled) stir bar.
+# longer, and at 100%, to recover a stalled (decoupled) stir bar.
 STALL_KICK_SECONDS = 0.75
+# average volts at the fan during a kick: ~70% duty cycle at 5 V, ~29% at 12 V.
+# A 100% kick on a 12 V supply throws the stir bar instead of starting it.
+KICK_VOLTS = 3.5
 # while dodging, wait this long after restarting for the stir bar to get back to speed before polling the RPM.
 # Polling sooner reads low, and the PID then raises the duty cycle until the RPM settles well above target.
 SECONDS_TO_REACH_TARGET_RPM = 3.0
@@ -262,6 +265,8 @@ class Stirrer(BackgroundJobWithDodging):
     _paused_for_od_reading: bool = False
     # how long the fan runs between OD readings while dodging. Set in initialize_dodging_operation.
     _seconds_stirring_between_od_readings: float = 0.0
+    # read once, on first use. See supply_voltage.
+    _supply_voltage: float | None = None
 
     def __init__(
         self,
@@ -415,8 +420,10 @@ class Stirrer(BackgroundJobWithDodging):
                 return min(measured_dcs)
             except exc.SolutionAboveDomainError:
                 return max(measured_dcs)
+            except exc.NoSolutionsFoundError:
+                pass  # fall back to scaling, below.
 
-        # without a calibration, assume duty cycle scales linearly with RPM from what we've learned for target_rpm.
+        # without a (usable) calibration, assume duty cycle scales linearly with RPM from what we've learned for target_rpm.
         if self.target_rpm:
             return clamp(0.0, self._estimate_duty_cycle * during_rpm / self.target_rpm, 100.0)
         return self._estimate_duty_cycle
@@ -511,13 +518,28 @@ class Stirrer(BackgroundJobWithDodging):
             )
 
         self.logger.debug(f"Found active stirring calibration `{possible_calibration.calibration_name}`.")
+
+        # allow for noise in the voltage measurement. A 5 V vs 12 V supply is the case to catch.
+        voltage = self.supply_voltage()
+        if possible_calibration.voltage > 0 and abs(voltage - possible_calibration.voltage) > 1.0:
+            self.logger.warning(
+                f"Stirring calibration `{possible_calibration.calibration_name}` was made at {possible_calibration.voltage:.1f} V, "
+                f"but the stirring supply is now {voltage:.1f} V, so its duty cycles will be off. Recalibrate stirring."
+            )
         return possible_calibration
 
     def predict_duty_cycle(self, rpm: float) -> float | None:
         """The calibration's duty cycle for `rpm`, or None without a calibration."""
         if self.calibration is None:
             return None
-        return self.calibration.y_to_x(rpm)
+        try:
+            return self.calibration.y_to_x(rpm)
+        except exc.NoSolutionsFoundError:
+            self.logger.warning(
+                f"Stirring calibration `{self.calibration.calibration_name}` has no duty cycle for {rpm:g} RPM. "
+                "Using the learned duty cycle instead."
+            )
+            return None
 
     def duty_cycle_estimate_for(self, rpm: float) -> float:
         """
@@ -542,9 +564,24 @@ class Stirrer(BackgroundJobWithDodging):
             if self.rpm_calculator:
                 self.rpm_calculator.clean_up()
 
-    def spin_up(self, duty_cycle: float, kick_seconds: float) -> None:
-        """Briefly apply 100% to get the stir bar moving, then settle at `duty_cycle`."""
-        self.set_duty_cycle(100)
+    def supply_voltage(self) -> float:
+        """The stirring (aux) supply voltage, measured once on first use."""
+        if self._supply_voltage is None:
+            self._supply_voltage = hardware.voltage_in_aux()
+        return self._supply_voltage
+
+    def kick_duty_cycle(self, duty_cycle: float) -> float:
+        """Duty cycle that puts ~KICK_VOLTS on the fan, and never less than `duty_cycle`."""
+        voltage = self.supply_voltage()
+        if voltage <= KICK_VOLTS:
+            return 100.0
+        return clamp(duty_cycle, 100.0 * KICK_VOLTS / voltage, 100.0)
+
+    def spin_up(self, duty_cycle: float, kick_seconds: float, kick_duty_cycle: float | None = None) -> None:
+        """Briefly kick to get the stir bar moving, then settle at `duty_cycle`."""
+        if kick_duty_cycle is None:
+            kick_duty_cycle = self.kick_duty_cycle(duty_cycle)
+        self.set_duty_cycle(kick_duty_cycle)
         if not is_testing_env():
             sleep(kick_seconds)
         self.set_duty_cycle(duty_cycle)
@@ -573,7 +610,9 @@ class Stirrer(BackgroundJobWithDodging):
         self.set_duty_cycle(0)
         sleep(STALL_KICK_SECONDS)
         # DC should never need to be above 60 - simply not realistic. We want to avoid the death spiral to 100%.
-        self.spin_up(min(1.01 * self._estimate_duty_cycle, 60), kick_seconds=STALL_KICK_SECONDS)
+        self.spin_up(
+            min(1.01 * self._estimate_duty_cycle, 60), kick_seconds=STALL_KICK_SECONDS, kick_duty_cycle=100.0
+        )
 
     def kick_stirring_but_avoid_od_reading(self) -> None:
         """
