@@ -1,7 +1,5 @@
 # -*- coding: utf-8 -*-
 from contextlib import ExitStack
-from datetime import datetime
-from datetime import UTC
 from math import sqrt
 from unittest.mock import patch
 
@@ -9,17 +7,13 @@ import pytest
 from hypothesis import given
 from hypothesis import settings
 from hypothesis import strategies as st
-from msgspec.json import encode
-from pioreactor import structs
+from pioreactor.exc import ProfileSettingUnavailable
 from pioreactor.experiment_profiles.parser import check_syntax
 from pioreactor.experiment_profiles.parser import parse_profile_expression
 from pioreactor.experiment_profiles.parser import parse_profile_expression_to_bool
-from pioreactor.pubsub import publish
-from pioreactor.whoami import get_assigned_experiment_name
 from pioreactor.whoami import get_unit_name
 
 unit = get_unit_name()
-exp = get_assigned_experiment_name(unit)
 
 
 def expression_sources(leaves: st.SearchStrategy[str]) -> st.SearchStrategy[str]:
@@ -86,9 +80,9 @@ def test_property_syntax_check_has_no_runtime_effects(source: str) -> None:
     with ExitStack() as stack:
         for name in (
             "evaluate",
-            "lookup_mqtt",
+            "lookup_setting",
             "random",
-            "subscribe",
+            "get_from_unit",
             "is_active",
             "get_assigned_experiment_name_from_leader",
         ):
@@ -111,7 +105,10 @@ def test_property_boolean_short_circuit_skips_generated_branch(
 ) -> None:
     operator, left, expected = branch
     with (
-        patch("pioreactor.experiment_profiles.parser.lookup_mqtt", side_effect=AssertionError("MQTT lookup")),
+        patch(
+            "pioreactor.experiment_profiles.parser.lookup_setting",
+            side_effect=AssertionError("Setting lookup"),
+        ),
         patch("pioreactor.experiment_profiles.parser.random", side_effect=AssertionError("Random function")),
     ):
         assert parse_profile_expression(f"{left} {operator} ({source})") is expected
@@ -167,115 +164,44 @@ def test_simple_float_comparison() -> None:
     assert parse_profile_expression_to_bool("-1 <= 1.0")
 
 
-def test_mqtt_fetches() -> None:
-    # complex
-
-    experiment = "_testing_experiment"
-
-    publish(
-        f"pioreactor/{unit}/{experiment}/od_reading/od1",
-        encode(
-            structs.RawODReading(
-                timestamp=datetime.now(UTC),
-                angle="90",
-                od=1.2,
-                channel="2",
-                ir_led_intensity=90,
-            )
-        ),
-        retain=True,
-    )
-
-    assert parse_profile_expression_to_bool(f"{unit}:od_reading:od1.od > 1.0")
-    assert parse_profile_expression_to_bool(f"{unit}:od_reading:od1.od < 2.0")
-    assert not parse_profile_expression_to_bool(f"{unit}:od_reading:od1.od > 2.0")
-
-    # ints
-    publish(f"pioreactor/{unit}/{experiment}/test_job/int", 101, retain=True)
-    assert parse_profile_expression_to_bool(f"{unit}:test_job:int == 101")
-    assert parse_profile_expression_to_bool(f"{unit}:test_job:int > 100")
-
-    # floats
-    publish(f"pioreactor/{unit}/{experiment}/test_job/float", 101.5, retain=True)
-    assert parse_profile_expression_to_bool(f"{unit}:test_job:float > 100.0")
-    assert parse_profile_expression_to_bool(f"{unit}:test_job:float == 101.5")
-
-    # str
-    publish(f"pioreactor/{unit}/{experiment}/test_job/string", "hi", retain=True)
-    assert parse_profile_expression_to_bool(f"{unit}:test_job:string == hi")
-    assert parse_profile_expression_to_bool(f"not {unit}:test_job:string == test")
-
-    # states as str
-    publish(f"pioreactor/{unit}/{experiment}/test_job/$state", "ready", retain=True)
-    assert parse_profile_expression_to_bool(f"{unit}:test_job:$state == ready")
-    assert parse_profile_expression_to_bool(f"not {unit}:test_job:$state == sleeping")
-
-    # bool
-    publish(f"pioreactor/{unit}/{experiment}/test_job/bool_true", "true", retain=True)
-    publish(f"pioreactor/{unit}/{experiment}/test_job/bool_false", "false", retain=True)
-    assert parse_profile_expression_to_bool(f"{unit}:test_job:bool_true")
-    assert parse_profile_expression_to_bool(f"not {unit}:test_job:bool_false")
-    assert parse_profile_expression_to_bool(f"{unit}:test_job:bool_false or {unit}:test_job:bool_true")
+@pytest.mark.parametrize(
+    "stored, path, expected",
+    [
+        (101, "", 101),
+        (101.5, "", 101.5),
+        ("ready", "", "ready"),
+        ("true", "", True),
+        ("false", "", False),
+        (True, "", True),
+        (False, "", False),
+        ({"count": 101}, ".count", 101),
+        ({"count": "101"}, ".count", 101.0),
+        ({"enabled": False}, ".enabled", False),
+    ],
+)
+def test_setting_value_and_type(profile_settings: dict, stored: object, path: str, expected: object) -> None:
+    profile_settings[unit, "test_job", "reading"] = stored
+    result = parse_profile_expression(f"{unit}:test_job:reading{path}")
+    assert result == expected
+    assert type(result) is type(expected)
 
 
-def test_mqtt_fetches_preserve_decoded_json_scalar_types() -> None:
-    experiment = "_testing_experiment"
-
-    publish(f"pioreactor/{unit}/{experiment}/test_job/json_true", encode(True), retain=True)
-    publish(f"pioreactor/{unit}/{experiment}/test_job/json_int", encode(101), retain=True)
-    publish(
-        f"pioreactor/{unit}/{experiment}/test_job/json_nested",
-        encode({"enabled": True, "count": 101}),
-        retain=True,
-    )
-
-    assert parse_profile_expression(f"{unit}:test_job:json_true") is True
-    assert parse_profile_expression(f"{unit}:test_job:json_int") == 101
-    assert type(parse_profile_expression(f"{unit}:test_job:json_int")) is int
-    assert parse_profile_expression(f"{unit}:test_job:json_nested.enabled") is True
-    assert parse_profile_expression(f"{unit}:test_job:json_nested.count") == 101
-    assert type(parse_profile_expression(f"{unit}:test_job:json_nested.count")) is int
-
-
-def test_mqtt_fetches_with_env() -> None:
-    experiment = "_testing_experiment"
-
-    publish(
-        f"pioreactor/{unit}/{experiment}/od_reading/od1",
-        encode(
-            structs.RawODReading(
-                timestamp=datetime.now(UTC),
-                angle="90",
-                od=1.2,
-                channel="2",
-                ir_led_intensity=80,
-            )
-        ),
-        retain=True,
-    )
-
-    assert parse_profile_expression_to_bool("::od_reading:od1.od > 1.0", env={"unit": unit})
-    assert parse_profile_expression_to_bool("::od_reading:od1.od < 2.0", env={"unit": unit})
-    assert not parse_profile_expression_to_bool("::od_reading:od1.od > 2.0", env={"unit": unit})
-
+def test_setting_lookup_with_env(profile_settings: dict) -> None:
+    profile_settings[unit, "od_reading", "od_fused"] = {"od_fused": 1.2}
+    assert parse_profile_expression_to_bool("::od_reading:od_fused.od_fused > 1.0", env={"unit": unit})
     with pytest.raises(KeyError):
-        assert not parse_profile_expression_to_bool("::od_reading:od1.od > 2.0")
+        parse_profile_expression("::od_reading:od_fused.od_fused")
 
 
-def test_mqtt_timeout() -> None:
-    with pytest.raises(ValueError):
-        assert parse_profile_expression_to_bool(f"{unit}:test_job:does_not_exist or True")
+def test_missing_worker_setting(profile_settings: dict) -> None:
+    with pytest.raises(ProfileSettingUnavailable, match="does_not_exist"):
+        parse_profile_expression(f"{unit}:test_job:does_not_exist or True")
 
 
-def test_mqtt_nested_lookup_reports_missing_key() -> None:
-    publish(
-        f"pioreactor/{unit}/{exp}/test_job/rpm_snapshot",
-        encode({"measured_rpm": 1000}),
-        retain=True,
-    )
-
+def test_setting_lookup_reports_missing_key(profile_settings: dict) -> None:
+    profile_settings[unit, "test_job", "rpm_snapshot"] = {"measured_rpm": 1000}
     with pytest.raises(KeyError, match=r"missing nested key `rpm`"):
-        parse_profile_expression_to_bool(f"{unit}:test_job:rpm_snapshot.rpm > 0")
+        parse_profile_expression(f"{unit}:test_job:rpm_snapshot.rpm > 0")
 
 
 def test_calculator() -> None:
@@ -297,7 +223,7 @@ def test_calculator() -> None:
         assert parse_profile_expression("-1.5 / 0") == 0.75
 
 
-def test_env_and_functions() -> None:
+def test_env_and_functions(profile_settings: dict) -> None:
     assert parse_profile_expression("unit()", env={"unit": "test"}) == "test"
     assert parse_profile_expression("unit() == test", env={"unit": "test"})
 
@@ -305,11 +231,7 @@ def test_env_and_functions() -> None:
 
     assert parse_profile_expression("experiment()", env={"experiment": "exp001"}) == "exp001"
 
-    publish(
-        "pioreactor/unit1/_testing_experiment/stirring/target_rpm",
-        100,
-        retain=True,
-    )
+    profile_settings["unit1", "stirring", "target_rpm"] = 100
     assert (
         parse_profile_expression(
             "unit():job_name():target_rpm", env={"unit": "unit1", "job_name": "stirring"}
@@ -327,30 +249,12 @@ def test_env() -> None:
     assert parse_profile_expression("b", env={"b": True})
 
 
-def test_mqtt_fetches_with_calculations() -> None:
-    experiment = "_testing_experiment"
-    publish(
-        f"pioreactor/{unit}/{experiment}/od_reading/od1",
-        encode(
-            structs.RawODReading(
-                timestamp=datetime.now(UTC),
-                angle="90",
-                od=1.2,
-                channel="2",
-                ir_led_intensity=80,
-            )
-        ),
-        retain=True,
-    )
-
-    assert parse_profile_expression(f"2 * {unit}:od_reading:od1.od ") == 2 * 1.2
-    assert (
-        parse_profile_expression(
-            f"{unit}:od_reading:od1.od + {unit}:od_reading:od1.od + {unit}:od_reading:od1.od",
-        )
-        == 3 * 1.2
-    )
-    assert parse_profile_expression(f"({unit}:od_reading:od1.od + {unit}:od_reading:od1.od) > 2.0 ") is True
+def test_setting_lookups_with_calculations(profile_settings: dict) -> None:
+    profile_settings[unit, "od_reading", "od_fused"] = {"od_fused": 1.2}
+    lookup = f"{unit}:od_reading:od_fused.od_fused"
+    assert parse_profile_expression(f"2 * {lookup} ") == 2 * 1.2
+    assert parse_profile_expression(f"{lookup} + {lookup} + {lookup}") == 3 * 1.2
+    assert parse_profile_expression(f"({lookup} + {lookup}) > 2.0 ") is True
 
 
 @pytest.mark.parametrize(
@@ -438,7 +342,7 @@ def test_syntax_validation_has_no_runtime_dependencies(
     def unexpected_call(*args: object, **kwargs: object) -> None:
         pytest.fail("Syntax validation evaluated live state")
 
-    for name in ("subscribe", "is_active", "get_assigned_experiment_name_from_leader", "random"):
+    for name in ("get_from_unit", "is_active", "get_assigned_experiment_name_from_leader", "random"):
         monkeypatch.setattr(f"pioreactor.experiment_profiles.parser.{name}", unexpected_call)
     assert check_syntax(expression)
 
@@ -449,7 +353,7 @@ def test_boolean_short_circuit(operator: str, left: str, right: str, monkeypatch
     def unexpected_call(*args: object, **kwargs: object) -> None:
         pytest.fail("Short-circuited operand was evaluated")
 
-    for name in ("subscribe", "is_active", "get_assigned_experiment_name_from_leader", "random"):
+    for name in ("get_from_unit", "is_active", "get_assigned_experiment_name_from_leader", "random"):
         monkeypatch.setattr(f"pioreactor.experiment_profiles.parser.{name}", unexpected_call)
     assert parse_profile_expression(f"{left} {operator} {right}") is (left == "True")
 

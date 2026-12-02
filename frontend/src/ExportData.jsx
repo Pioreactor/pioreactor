@@ -23,7 +23,7 @@ import TableHead from '@mui/material/TableHead';
 import TableRow from '@mui/material/TableRow';
 import DownloadIcon from '@mui/icons-material/Download';
 import SearchIcon from '@mui/icons-material/Search';
-import TableChartOutlinedIcon from '@mui/icons-material/TableChartOutlined';
+import ViewListOutlinedIcon from '@mui/icons-material/ViewListOutlined';
 import { useLocation } from "react-router";
 import { fetchTaskResult } from "./utils/tasks";
 import Snackbar from './components/Snackbar';
@@ -282,7 +282,7 @@ function SampleRows({ datasetName }) {
     return (
       <>
         <Button onClick={loadPreview} disabled={isLoading} sx={{ ml: -1 }}>
-          <TableChartOutlinedIcon fontSize="small" sx={textIcon} /> {isLoading ? "Loading..." : "Show sample rows"}
+          <ViewListOutlinedIcon fontSize="small" sx={textIcon} /> {isLoading ? "Loading..." : "Show sample rows"}
         </Button>
         {error && <Alert severity="error" sx={{ mt: 1 }}>{error}</Alert>}
       </>

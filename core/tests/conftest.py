@@ -2,11 +2,14 @@
 import contextlib
 import re
 from collections.abc import Generator
+from http.client import HTTPMessage
 from unittest.mock import MagicMock
 from unittest.mock import patch
+from urllib.parse import unquote
 from urllib.parse import urlparse
 
 import pytest
+from msgspec.json import encode
 from pioreactor import pubsub
 from pioreactor.mureq import Response
 from pioreactor.pubsub import prune_retained_messages
@@ -82,6 +85,38 @@ def clean_test_artifacts_after_test(request: pytest.FixtureRequest) -> Generator
 @pytest.fixture()
 def active_workers_in_cluster():
     return ["unit1", "unit2"]
+
+
+@pytest.fixture
+def local_profile_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Serve profile setting reads through this test worker's real API and job database."""
+    from pioreactor.web.app import create_app
+
+    client = create_app().test_client()
+
+    def get_from_unit(unit: str, endpoint: str, *, params: dict[str, str], timeout: float) -> Response:
+        result = client.get(endpoint, query_string=params)
+        return Response(endpoint, result.status_code, HTTPMessage(), result.data)
+
+    monkeypatch.setattr("pioreactor.experiment_profiles.parser.get_from_unit", get_from_unit)
+
+
+@pytest.fixture
+def profile_settings(monkeypatch: pytest.MonkeyPatch) -> dict[tuple[str, str, str], object]:
+    settings: dict[tuple[str, str, str], object] = {}
+
+    def get_setting(unit: str, endpoint: str, *, params: dict[str, str], timeout: float) -> Response:
+        assert params == {"experiment": "_testing_experiment"}
+        match = re.fullmatch(r"/unit_api/jobs/settings/job_name/([^/]+)/setting/([^/]+)", endpoint)
+        assert match is not None
+        job, setting = map(unquote, match.groups())
+        key = unit, job, setting
+        if key not in settings:
+            return Response(endpoint, 404, HTTPMessage(), b"{}")
+        return Response(endpoint, 200, HTTPMessage(), encode({setting: settings[key]}))
+
+    monkeypatch.setattr("pioreactor.experiment_profiles.parser.get_from_unit", get_setting)
+    return settings
 
 
 @pytest.fixture(autouse=True)

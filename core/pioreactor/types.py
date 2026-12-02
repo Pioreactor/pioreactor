@@ -72,8 +72,12 @@ class PublishableSetting(t.TypedDict, total=False):
     settable:
         a bool representing if the attribute can be changed over MQTT
 
+    retain (optional):
+        By default MQTT keeps the latest value and the job republishes it on reconnect.
+        Set False for live updates that should skip retention and reconnect replay.
+
     persist (optional):
-        a bool representing if the attr should be cleared when the job cleans up. Default False.
+        Set True to keep the setting when the job cleans up. Default False.
 
     """
 
@@ -100,6 +104,7 @@ class PublishableSetting(t.TypedDict, total=False):
     ]
     unit: t.NotRequired[str]
     settable: t.Required[bool]
+    retain: t.NotRequired[bool]
     persist: t.NotRequired[bool]
 
 

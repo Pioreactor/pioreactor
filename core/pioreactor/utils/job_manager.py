@@ -127,7 +127,10 @@ class JobManager:
                     UPDATE SET value = :value,
                                 updated_at = STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'NOW')
                 """
-                if isinstance(value, dict):
+                if isinstance(value, bool):
+                    # SQLite otherwise makes a boolean indistinguishable from an integer setting.
+                    value = dumps(value)
+                elif isinstance(value, dict):
                     value = dumps(value).decode()  # back to string, not bytes
                 elif isinstance(value, Struct):
                     value = str(value)  # complex type
@@ -197,6 +200,8 @@ class JobManager:
                 result = self.cursor.fetchone()  # returns None if not found
 
                 if result:
+                    if result[0] in (b"true", b"false"):
+                        return result[0] == b"true"
                     return result[0]
 
                 if timeout is None or timer() >= timeout:

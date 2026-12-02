@@ -5,9 +5,9 @@ from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler
 from http.server import HTTPServer
 from pathlib import Path
+from sched import scheduler
 from threading import Event
 from threading import Thread
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
@@ -48,8 +48,6 @@ from pioreactor.mureq import Response
 from pioreactor.pubsub import post_into_unit
 from pioreactor.pubsub import publish
 from pioreactor.pubsub import subscribe_and_callback
-from pioreactor.structs import RawODReading
-from pioreactor.utils.timing import current_utc_datetime
 from tests.conftest import capture_requests
 
 
@@ -695,7 +693,7 @@ def test_execute_experiment_profile_start_reports_result_poll_failure_without_re
 
 @patch("pioreactor.actions.leader.experiment_profile._load_experiment_profile")
 def test_execute_experiment_log_actions(
-    mock__load_experiment_profile, active_workers_in_cluster, monkeypatch: pytest.MonkeyPatch
+    mock__load_experiment_profile, active_workers_in_cluster, profile_settings: dict
 ) -> None:
     experiment = "_testing_experiment"
 
@@ -709,15 +707,7 @@ def test_execute_experiment_log_actions(
         options=_LogOptions(message=r"test experiment=${{experiment()}}", level="DEBUG"),
     )
 
-    unit = "unit1"
-    job_name = "job2"
-    lookup_topics: list[str] = []
-
-    def fake_subscribe(topic: str, **kwargs: object) -> SimpleNamespace:
-        lookup_topics.append(topic)
-        return SimpleNamespace(payload=b"10.5")
-
-    monkeypatch.setattr("pioreactor.experiment_profiles.parser.subscribe", fake_subscribe)
+    profile_settings["unit1", "job2", "target"] = 10.5
 
     action4 = Log(
         hours_elapsed=4 / 60 / 60,
@@ -752,18 +742,17 @@ def test_execute_experiment_log_actions(
         ("DEBUG", f"test experiment={experiment}"),
         ("DEBUG", "dynamic data looks like 10.5"),
     ]
-    assert lookup_topics and set(lookup_topics) == {f"pioreactor/{unit}/{experiment}/{job_name}/target"}
 
 
-def test_log_action_evaluates_mqtt_message_once_for_request_and_debug_log() -> None:
+def test_log_action_reads_setting_once_for_request_and_debug_log() -> None:
     logger = MagicMock()
     parent_job = MagicMock(exit_event=Event(), job_key="experiment_profile/1")
 
     with (
         patch(
-            "pioreactor.experiment_profiles.parser.subscribe",
-            side_effect=[SimpleNamespace(payload=b"10.5"), SimpleNamespace(payload=b"20.5")],
-        ) as mock_subscribe,
+            "pioreactor.experiment_profiles.parser.get_from_unit",
+            return_value=Response("", 200, {}, b'{"target_rpm":10.5}'),
+        ) as get_setting,
         patch("pioreactor.actions.leader.experiment_profile.post_into_leader") as mock_post,
     ):
         experiment_profile_module.log(
@@ -779,9 +768,7 @@ def test_log_action_evaluates_mqtt_message_once_for_request_and_debug_log() -> N
             _LogOptions(message="target=${{unit1:stirring:target_rpm}}"),
         )()
 
-    mock_subscribe.assert_called_once_with(
-        "pioreactor/unit1/_testing_experiment/stirring/target_rpm", timeout=2.0
-    )
+    get_setting.assert_called_once()
     mock_post.assert_called_once()
     assert mock_post.call_args.args == ("/api/workers/unit1/experiments/_testing_experiment/logs",)
     assert mock_post.call_args.kwargs["json"]["message"] == "target=10.5"
@@ -1179,11 +1166,11 @@ def test_execute_experiment_profile_dry_run_skips_job_mutations(
 
 
 @patch("pioreactor.actions.leader.experiment_profile._load_experiment_profile")
-def test_execute_experiment_profile_expression(mock__load_experiment_profile) -> None:
+def test_execute_experiment_profile_expression(mock__load_experiment_profile, profile_settings: dict) -> None:
     experiment = "_testing_experiment"
     unit = "unit1"
     job_name = "jobbing"
-    publish(f"pioreactor/{unit}/{experiment}/{job_name}/target", 10, retain=True)
+    profile_settings[unit, job_name, "target"] = 10
 
     action = Start(
         hours_elapsed=0,
@@ -1408,15 +1395,11 @@ def test_repeat_warns_and_skips_actions_beyond_every(mock__load_experiment_profi
 
 @patch("pioreactor.actions.leader.experiment_profile._load_experiment_profile")
 def test_repeat_logs_useful_error_for_missing_nested_key_in_while(
-    mock__load_experiment_profile, caplog
+    mock__load_experiment_profile, caplog, profile_settings: dict
 ) -> None:
     experiment = "_testing_experiment"
 
-    publish(
-        "pioreactor/unit1/_testing_experiment/jobbing/rpm_snapshot",
-        encode({"measured_rpm": 500}),
-        retain=True,
-    )
+    profile_settings["unit1", "jobbing", "rpm_snapshot"] = {"measured_rpm": 500}
 
     repeat = Repeat(
         t="0s",
@@ -1451,16 +1434,12 @@ def test_repeat_logs_useful_error_for_missing_nested_key_in_while(
 
 @patch("pioreactor.actions.leader.experiment_profile._load_experiment_profile")
 def test_execute_experiment_profile_expression_in_common(
-    mock__load_experiment_profile, active_workers_in_cluster
+    mock__load_experiment_profile, active_workers_in_cluster, profile_settings: dict
 ) -> None:
     job_name = "jobbing"
 
     for worker in active_workers_in_cluster:
-        publish(
-            f"pioreactor/{worker}/_testing_experiment/{job_name}/target",
-            10,
-            retain=True,
-        )
+        profile_settings[worker, job_name, "target"] = 10
 
     action = Start(
         hours_elapsed=0,
@@ -1504,16 +1483,12 @@ def test_execute_experiment_profile_expression_in_common(
 
 @patch("pioreactor.actions.leader.experiment_profile._load_experiment_profile")
 def test_execute_experiment_profile_expression_in_common_also_works_with_unit_function(
-    mock__load_experiment_profile, active_workers_in_cluster
+    mock__load_experiment_profile, active_workers_in_cluster, profile_settings: dict
 ) -> None:
     job_name = "jobbing"
 
     for worker in active_workers_in_cluster:
-        publish(
-            f"pioreactor/{worker}/_testing_experiment/{job_name}/target",
-            10,
-            retain=True,
-        )
+        profile_settings[worker, job_name, "target"] = 10
 
     action = Start(
         hours_elapsed=0,
@@ -1558,7 +1533,9 @@ def test_execute_experiment_profile_expression_in_common_also_works_with_unit_fu
 @patch("pioreactor.actions.leader.experiment_profile._load_experiment_profile")
 def test_execute_experiment_profile_when_action_simple(
     mock__load_experiment_profile,
+    profile_settings: dict,
 ) -> None:
+    profile_settings["unit1", "od_reading", "od1"] = {"od": 2.5}
     experiment = "_testing_experiment"
     action = When(
         hours_elapsed=0.1 / 60 / 60,
@@ -1583,21 +1560,6 @@ def test_execute_experiment_profile_when_action_simple(
     )
 
     mock__load_experiment_profile.return_value = profile
-
-    # Simulate OD value
-    publish(
-        f"pioreactor/unit1/{experiment}/od_reading/od1",
-        encode(
-            RawODReading(
-                od=2.5,
-                angle="90",
-                timestamp=current_utc_datetime(),
-                channel="1",
-                ir_led_intensity=80,
-            )
-        ),
-        retain=True,
-    )
 
     with capture_requests() as bucket:
         execute_experiment_profile("profile.yaml", experiment)
@@ -1660,7 +1622,9 @@ def test_execute_experiment_profile_log_action_preserves_api_error_details(
 @patch("pioreactor.actions.leader.experiment_profile._load_experiment_profile")
 def test_execute_experiment_profile_when_action_with_if(
     mock__load_experiment_profile,
+    profile_settings: dict,
 ) -> None:
+    profile_settings["unit1", "od_reading", "od1"] = {"od": 2.5}
     experiment = "_testing_experiment"
     action = When(
         hours_elapsed=0.1 / 60 / 60,
@@ -1686,21 +1650,6 @@ def test_execute_experiment_profile_when_action_with_if(
 
     mock__load_experiment_profile.return_value = profile
 
-    # Simulate OD value
-    publish(
-        f"pioreactor/unit1/{experiment}/od_reading/od1",
-        encode(
-            RawODReading(
-                od=2.5,
-                angle="90",
-                timestamp=current_utc_datetime(),
-                channel="1",
-                ir_led_intensity=80,
-            )
-        ),
-        retain=True,
-    )
-
     with capture_requests() as bucket:
         execute_experiment_profile("profile.yaml", experiment)
 
@@ -1711,10 +1660,51 @@ def test_execute_experiment_profile_when_action_with_if(
     )
 
 
+@pytest.mark.parametrize("guard", ["wait_until", "if_"])
+def test_when_waits_for_a_running_job_even_with_retained_state(
+    local_profile_worker: None, guard: str
+) -> None:
+    experiment = "_testing_experiment"
+    unit = "unit1"
+    publish(f"pioreactor/{unit}/{experiment}/stirring/$state", "ready", retain=True, qos=2)
+    condition = "${{::stirring:$state == ready}}"
+    action = When(
+        t="0s",
+        if_=condition if guard == "if_" else True,
+        wait_until=condition if guard == "wait_until" else "true",
+        actions=[Log(t="0s", options=_LogOptions(message="stirring is ready"))],
+    )
+    now = 0.0
+    schedule = scheduler(lambda: now, lambda _delay: None)
+    check = experiment_profile_module.wrapped_execute_action(
+        unit,
+        experiment,
+        {},
+        "stirring",
+        MagicMock(),
+        schedule,
+        experiment_profile_module.ActionMetrics(),
+        MagicMock(exit_event=Event()),
+        action,
+    )
+
+    with patch("pioreactor.actions.leader.experiment_profile.post_into_leader") as log_request:
+        check()
+        log_request.assert_not_called()
+        (retry,) = schedule.queue
+        assert retry.time > now
+        with start_stirring(target_rpm=500, unit=unit, experiment=experiment):
+            now = retry.time
+            assert schedule.run(blocking=False) is None
+        log_request.assert_called_once()
+        assert log_request.call_args.kwargs["json"]["message"] == "stirring is ready"
+
+
 @pytest.mark.slow
 @patch("pioreactor.actions.leader.experiment_profile._load_experiment_profile")
 def test_execute_experiment_profile_when_action_condition_eventually_met(
     mock__load_experiment_profile,
+    local_profile_worker: None,
 ) -> None:
     experiment = "_testing_experiment"
 
@@ -1764,6 +1754,7 @@ def test_execute_experiment_profile_when_action_condition_eventually_met(
 @patch("pioreactor.actions.leader.experiment_profile._load_experiment_profile")
 def test_execute_experiment_profile_when_action_nested(
     mock__load_experiment_profile,
+    local_profile_worker: None,
 ) -> None:
     experiment = "_testing_experiment"
 
@@ -1993,12 +1984,12 @@ def test_repeat_actions_can_fail_syntax(mock__load_experiment_profile) -> None:
 
 @patch("pioreactor.actions.leader.experiment_profile._load_experiment_profile")
 def test_execute_experiment_profile_with_config_overrides(
-    mock__load_experiment_profile,
+    mock__load_experiment_profile, profile_settings: dict
 ) -> None:
     experiment = "_testing_experiment"
     unit = "unit1"
     job_name = "jobbing"
-    publish(f"pioreactor/{unit}/{experiment}/{job_name}/target", 10, retain=True)
+    profile_settings[unit, job_name, "target"] = 10
 
     action = Start(
         hours_elapsed=0,

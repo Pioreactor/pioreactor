@@ -3907,6 +3907,131 @@ def test_get_settings_unit_api(client) -> None:
         assert float(r.json["target_rpm"]) == 500.0
 
 
+def test_worker_returns_decoded_settings_for_single_and_bulk_reads(client: FlaskClient) -> None:
+    from pioreactor.utils.job_manager import JobManager
+
+    with JobManager() as jm:
+        job_id = jm.register_and_set_running("unit1", "exp1", "test_job", "test", 1, "leader", False)
+        jm.upsert_setting(job_id, "sample", {"od": 0.42})
+        jm.upsert_setting(job_id, "encoded", b'{"enabled":false}')
+        jm.upsert_setting(job_id, "label", b"ready")
+        jm.upsert_setting(job_id, "count", 101)
+        jm.upsert_setting(job_id, "enabled", False)
+
+        expected = {
+            "sample": {"od": 0.42},
+            "encoded": {"enabled": False},
+            "label": "ready",
+            "count": 101,
+            "enabled": False,
+        }
+        endpoint = "/unit_api/jobs/settings/job_name/test_job"
+        settings = client.get(endpoint).get_json()["settings"]
+        assert settings == expected
+        assert settings["enabled"] is False
+        assert jm.get_setting_from_running_job("test_job", "enabled") is False
+        for setting, value in expected.items():
+            assert client.get(f"{endpoint}/setting/{setting}").get_json() == {setting: value}
+
+
+def test_withdrawn_stirring_setting_is_unavailable_over_http(client: FlaskClient) -> None:
+    from pioreactor.background_jobs.stirring import start_stirring
+
+    setting = "target_rpm_during_od_reading"
+    endpoint = f"/unit_api/jobs/settings/job_name/stirring/setting/{setting}"
+    with start_stirring() as stirring:
+        stirring.add_to_published_settings(setting, {"datatype": "float", "settable": True})
+        assert client.get(endpoint).get_json() == {setting: stirring.target_rpm_during_od_reading}
+        stirring.remove_from_published_settings(setting)
+        assert client.get(endpoint).status_code == 404
+
+
+def test_profile_reads_live_od_settings_from_the_running_worker_job(local_profile_worker: None) -> None:
+    from pioreactor.exc import ProfileSettingUnavailable
+    from pioreactor.experiment_profiles.parser import parse_profile_expression
+    from pioreactor.utils.job_manager import JobManager
+
+    env = {"unit": "unit2", "job_name": "od_reading"}
+    with JobManager() as jm:
+        job_id = jm.register_and_set_running(
+            "unit2", "_testing_experiment", "od_reading", "test", 1, "leader", False
+        )
+        with pytest.raises(ProfileSettingUnavailable, match="404"):
+            parse_profile_expression("::od_reading:od1.od", env)
+
+        for prefix in ("od", "raw_od", "calibrated_od"):
+            for channel in range(1, 5):
+                setting = f"{prefix}{channel}"
+                jm.upsert_setting(job_id, setting, {"od": channel / 10})
+                assert parse_profile_expression(f"::od_reading:{setting}.od", env) == channel / 10
+
+        diagnostic = "relative_intensity_of_ir_led"
+        jm.upsert_setting(job_id, diagnostic, {diagnostic: 0.98})
+        assert parse_profile_expression(f"unit2:od_reading:{diagnostic}.{diagnostic}") == 0.98
+        jm.upsert_setting(job_id, "od1", b'{"od":2.5}')
+        assert parse_profile_expression("unit():job_name():od1.od > 2", env) is True
+
+        jm.set_not_running(job_id)
+        other_job = jm.register_and_set_running(
+            "unit2", "other_experiment", "od_reading", "test", 2, "leader", False
+        )
+        jm.upsert_setting(other_job, "od1", {"od": 9.0})
+        with pytest.raises(ProfileSettingUnavailable, match="404"):
+            parse_profile_expression("::od_reading:od1.od", env)
+
+
+def test_profile_reads_led_intensity_between_jobs(local_profile_worker: None) -> None:
+    from pioreactor.actions.led_intensity import led_intensity
+    from pioreactor.experiment_profiles.parser import parse_profile_expression
+
+    env = {"unit": "unit1"}
+    assert parse_profile_expression("::leds:intensity.B", env) == 0
+    assert led_intensity({"B": 37.5}, unit="unit1", experiment="_testing_experiment")
+    assert parse_profile_expression("::leds:intensity", env) == {"A": 0, "B": 37.5, "C": 0, "D": 0}
+    assert parse_profile_expression("::leds:intensity.B", env) == 37.5
+
+
+def test_profile_reads_bioreactor_value_without_a_job(
+    local_profile_worker: None, client: FlaskClient
+) -> None:
+    from pioreactor.bioreactor import get_default_bioreactor_value
+    from pioreactor.bioreactor import set_bioreactor_value
+    from pioreactor.experiment_profiles.parser import parse_profile_expression
+
+    env = {"unit": "unit1"}
+    endpoint = "/unit_api/jobs/settings/job_name/bioreactor/setting/"
+    setting = "current_volume_ml"
+    set_bioreactor_value("another_experiment", setting, 8.5)
+    assert client.get(endpoint + setting, query_string={"experiment": "another_experiment"}).json == {
+        setting: {"value": 8.5}
+    }
+    expression = "::bioreactor:current_volume_ml.value"
+    assert parse_profile_expression(expression, env) == get_default_bioreactor_value(setting)
+    set_bioreactor_value("_testing_experiment", setting, 12.5)
+    assert parse_profile_expression(expression + " > 12", env) is True
+    assert parse_profile_expression(expression, env) == 12.5
+    assert (
+        client.get(endpoint + "unknown", query_string={"experiment": "_testing_experiment"}).status_code
+        == 404
+    )
+
+
+def test_profile_reads_active_pwm_channels(local_profile_worker: None) -> None:
+    from pioreactor.experiment_profiles.parser import parse_profile_expression
+    from pioreactor.hardware import get_pwm_to_pin_map
+    from pioreactor.utils.pwm import PWM
+    from tests.utils import FakeMQTTClient
+
+    env = {"unit": "unit1"}
+    with PWM(
+        get_pwm_to_pin_map()["1"], 100, experiment="_testing_experiment", pub_client=FakeMQTTClient()
+    ) as pwm:
+        pwm.start(37.5)
+        assert parse_profile_expression("::pwms:channel_dc.channels.1", env) == 37.5
+        assert parse_profile_expression("unit1:pwms:channel_dc.channels.1") == 37.5
+    assert "1" not in parse_profile_expression("::pwms:channel_dc.channels", env)
+
+
 def test_get_settings_api(client, monkeypatch: MonkeyPatch) -> None:
     from pioreactor.mureq import Response as MureqResponse
 

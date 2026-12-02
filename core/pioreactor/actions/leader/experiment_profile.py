@@ -12,8 +12,8 @@ import click
 from msgspec.yaml import decode
 from pioreactor import types as pt
 from pioreactor.cluster_management import get_active_workers_in_experiment
-from pioreactor.exc import MQTTValueError
 from pioreactor.exc import NotAssignedAnExperimentError
+from pioreactor.exc import ProfileSettingUnavailable
 from pioreactor.experiment_profiles import profile_struct as struct
 from pioreactor.experiment_profiles.plugin_versions import parse_plugin_version_constraint
 from pioreactor.experiment_profiles.validate import (
@@ -383,21 +383,17 @@ def wrapped_execute_action(
                 schedule,
             )
 
-        case struct.When(_, _, if_, condition_, wait_until, actions):
-            c = wait_until or condition_
+        case struct.When():
             return when(
                 unit,
                 experiment,
                 parent_job,
                 job_name,
                 dry_run,
-                if_,
                 env,
                 logger,
                 action_metrics,
-                c,
                 action,
-                actions,
                 schedule,
             )
 
@@ -483,13 +479,10 @@ def when(
     parent_job: long_running_managed_lifecycle,
     job_name: str,
     dry_run: bool,
-    if_: BoolExpression,
     env: Env,
     logger: CustomLogger,
     action_metrics: ActionMetrics,
-    condition_: BoolExpression,
     when_action: struct.When,
-    actions: list[struct.Action],
     schedule: scheduler,
 ) -> Callable[..., None]:
     def _callable() -> None:
@@ -497,65 +490,51 @@ def when(
         if (get_assigned_experiment_name_from_leader(unit) != experiment) and not is_testing_env():
             return
 
-        nonlocal env
-        env = env | {
+        current_env = env | {
             "hours_elapsed": action_metrics.hours_elapsed(),
             "action_count": action_metrics.count,
         }
 
-        if evaluate_bool_expression(if_, env):
-            try:
-                condition_met = evaluate_bool_expression(condition_, env)
-            except MQTTValueError:
-                condition_met = False
-                # log randomly.
-                if random.random() < 1 / 45.0:  # on average, once every 15min.
-                    logger.warning(
-                        f"Data not found in MQTT for condition `{condition_}`. Double check the fields and that the required jobs are running"
-                    )
+        try:
+            if not _should_execute_action(when_action.if_, current_env, logger):
+                return
+            condition_met = evaluate_bool_expression(
+                when_action.wait_until or when_action.condition_, current_env
+            )
+        except ProfileSettingUnavailable as exc:
+            condition_met = False
+            if random.random() < 1 / 45.0:  # on average, once every 15 minutes
+                logger.warning(f"Waiting for a profile setting. {exc}")
 
-            if condition_met:
-                for action in actions:
-                    schedule.enter(
-                        delay=time_to_seconds(coalesce(action.t, action.hours_elapsed)),
-                        priority=get_simple_priority(action),
-                        action=wrapped_execute_action(
-                            unit,
-                            experiment,
-                            env,
-                            job_name,
-                            logger,
-                            schedule,
-                            action_metrics,
-                            parent_job,
-                            action,
-                            dry_run,
-                        ),
-                    )
-
-            else:
+        if condition_met:
+            for action in when_action.actions:
                 schedule.enter(
-                    # adding a random element eventually smooth out these checks, so that there's not a thundering herd to check, and allows other actions to execute inbetween.
-                    delay=15 + 10 * random.random(),
-                    priority=get_simple_priority(when_action),
+                    delay=time_to_seconds(coalesce(action.t, action.hours_elapsed)),
+                    priority=get_simple_priority(action),
                     action=wrapped_execute_action(
                         unit,
                         experiment,
-                        env,
+                        current_env,
                         job_name,
                         logger,
                         schedule,
                         action_metrics,
                         parent_job,
-                        when_action,
+                        action,
                         dry_run,
                     ),
                 )
 
         else:
-            logger.debug(f"Action's `if` condition, `{if_}`, evaluated False. Skipping action.")
+            schedule.enter(
+                # Stagger checks across workers.
+                delay=15 + 10 * random.random(),
+                priority=get_simple_priority(when_action),
+                action=when_callback,
+            )
 
-    return wrap_in_try_except(_callable, logger, parent_job.exit_event, action_metrics)
+    when_callback = wrap_in_try_except(_callable, logger, parent_job.exit_event, action_metrics)
+    return when_callback
 
 
 def repeat(

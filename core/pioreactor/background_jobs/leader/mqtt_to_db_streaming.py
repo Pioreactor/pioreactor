@@ -13,6 +13,7 @@ from pioreactor import types as pt
 from pioreactor.automations import events as automation_events  # noqa: F401
 from pioreactor.background_jobs.base import LongRunningBackgroundJob
 from pioreactor.config import config
+from pioreactor.config import uses_local_mqtt_bridge
 from pioreactor.pubsub import QOS
 from pioreactor.utils import local_intermittent_storage
 from pioreactor.utils.sqlite_worker import Sqlite3Worker
@@ -74,12 +75,16 @@ class MqttToDBStreamer(LongRunningBackgroundJob):
         self._inserts_in_last_60s = 0
         self._database_write_errors_in_last_60s = 0
         self._latest_database_write_error = None
+        bridged = uses_local_mqtt_bridge()
+        self._unit_topic_prefix = f"pioreactor/{unit}/" if bridged else ""
+
         self.sqliteworker = Sqlite3Worker(
             config["storage"]["database"],
             max_queue_size=250,
             max_batch_delay_s=0.1,
             raise_on_error=False,
             on_error=self.on_database_write_error,
+            require_existing=bridged,
         )
 
         self.logger.debug(f"Listening to {topics_to_tables}")
@@ -132,6 +137,8 @@ class MqttToDBStreamer(LongRunningBackgroundJob):
         table: str,
     ) -> Callable[[pt.MQTTMessage], None]:
         def callback(message: pt.MQTTMessage) -> None:
+            if not message.topic.startswith(self._unit_topic_prefix):
+                return
             if "/_testing_" in message.topic:
                 # filter out testing data from DB
                 return
@@ -552,7 +559,7 @@ def start_mqtt_to_db_streaming() -> MqttToDBStreamer:
 @click.command(name="mqtt_to_db_streaming")
 def click_mqtt_to_db_streaming() -> None:
     """
-    (leader only) Send MQTT streams to the database. Parsers should return a dict of all the entries in the corresponding table.
+    Record MQTT streams in the local database.
     """
     import os
 

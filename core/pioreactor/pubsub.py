@@ -18,8 +18,8 @@ from paho.mqtt.enums import CallbackAPIVersion
 from paho.mqtt.enums import MQTTErrorCode
 from pioreactor import types as pt
 from pioreactor.config import config
+from pioreactor.config import get_mqtt_connection
 from pioreactor.config import leader_address
-from pioreactor.config import mqtt_address
 from pioreactor.logging import create_logger
 
 if TYPE_CHECKING:
@@ -86,8 +86,11 @@ class QOS:
     EXACTLY_ONCE = 2
 
 
+_mqtt_host, _mqtt_port, _mqtt_tls = get_mqtt_connection()
+
+
 def create_client(
-    hostname: str = mqtt_address,
+    hostname: str = _mqtt_host,
     last_will: dict[str, Any] | None = None,
     client_id: str = "",
     keepalive: int = 60,
@@ -98,8 +101,8 @@ def create_client(
     on_subscribe: Callable[..., Any] | None = None,
     on_message: Callable[..., Any] | None = None,
     userdata: dict[str, Any] | None = None,
-    port: int = config.getint("mqtt", "broker_port", fallback=1883),
-    tls: bool = config.getboolean("mqtt", "use_tls", fallback="0"),
+    port: int = _mqtt_port,
+    tls: bool = _mqtt_tls,
     skip_loop: bool = False,
 ) -> Client:
     """

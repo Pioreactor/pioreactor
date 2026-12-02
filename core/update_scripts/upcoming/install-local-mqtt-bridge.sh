@@ -1,0 +1,1 @@
+../../../packaging/runtime-files/bash/install-local-mqtt-bridge.sh

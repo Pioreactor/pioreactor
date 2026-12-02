@@ -65,3 +65,30 @@ Deploy the proxy configuration with the frontend. A wheel-only or frontend-only
 installation does not run the release migration and must provision the route
 separately. Existing external-broker installations should set `ui_use_proxy=false`
 before adopting the new frontend.
+
+## Worker MQTT bridge
+
+Set `local_bridge=true` under `[mqtt]` in the individual worker configuration,
+and reboot the idle worker. To switch back, set it to `false` and
+reboot. The Raspberry Pi image and release update install the systemd units.
+The leader keeps its usual broker and cluster-wide database writer.
+
+On a bridged worker, jobs connect to `127.0.0.1:1883`, the local `/mqtt`
+proxy uses port 9001, and `mqtt_to_db_streaming` records that unit's messages
+in `[storage] database`. The bridge uses the configured upstream MQTT
+address, port, credentials and TLS settings. The existing worker database must
+be provisioned before enabling the bridge.
+
+Both roles run the packaged `mosquitto.service` with `/etc/mosquitto/mosquitto.conf`,
+including its listeners and local password file. The worker adds a generated
+fragment in `/etc/mosquitto/pioreactor.d/` for its upstream connection and
+enables persistence. The queue uses the broker’s configured persistence directory
+(`/var/lib/mosquitto/` on the Pioreactor image).
+
+The bridge forwards dosing and LED events, job settings (including plugin
+settings), logs, per-channel OD blanks, and experiment profile names. A plugin
+that publishes data outside these topic patterns needs a matching upstream
+filter. The worker can queue up to 10,000 messages beyond those in flight.
+The leader sends targeted and broadcast setting changes while connected.
+Reconnecting starts a fresh command session on the leader and resumes the
+worker's local queue.

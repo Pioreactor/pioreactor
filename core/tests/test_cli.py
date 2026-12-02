@@ -116,13 +116,12 @@ def test_pio_mqtt_subscribes_with_exactly_once(monkeypatch) -> None:
             result = runner.invoke(pio, ["mqtt", "-t", "pioreactor/unit/exp/dosing_events"])
 
     assert result.exit_code == 0
-    # connect to the cluster's broker, not localhost: workers don't run one.
     assert captured_args == [
         "mosquitto_sub",
         "-h",
         config_module.mqtt_address,
         "-p",
-        "1883",
+        str(config_module.get_mqtt_connection()[1]),
         "-v",
         "-t",
         "pioreactor/unit/exp/dosing_events",

@@ -20,6 +20,7 @@ from pioreactor.cli import resume_garbage_collection
 from pioreactor.cli.lazy_group import LazyGroup
 from pioreactor.config import get_config
 from pioreactor.config import set_config_value_in_file
+from pioreactor.config import uses_local_mqtt_bridge
 from pioreactor.paths import get_dot_pioreactor_path
 from pioreactor.paths import get_pio_venv_path
 
@@ -340,7 +341,7 @@ def restart_inactive_pioreactor_web_services(tools: dict[str, str]) -> list[str]
 
 def get_inactive_pioreactor_startup_run_services(systemctl_path: str) -> list[str]:
     job_names = ["monitor"]
-    if whoami.am_I_leader():
+    if whoami.am_I_leader() or uses_local_mqtt_bridge():
         job_names.append("mqtt_to_db_streaming")
 
     inactive_services: list[str] = []
@@ -1654,7 +1655,7 @@ def update_firmware(version: str | None) -> None:
     logger.info(f"Updated Pioreactor firmware to version {version_installed}.")
 
 
-if whoami.am_I_leader():
+if whoami.am_I_leader() or uses_local_mqtt_bridge():
 
     @pio.command(short_help="access the database's CLI")
     def db() -> None:
@@ -1674,15 +1675,17 @@ if whoami.am_I_leader():
     @click.option("--topic", "-t", default="pioreactor/#")
     def mqtt(topic: str) -> None:
         from pioreactor.config import config
-        from pioreactor.config import mqtt_address
+        from pioreactor.config import get_mqtt_connection
 
+        host, port, tls = get_mqtt_connection()
         with subprocess.Popen(
             [
                 "mosquitto_sub",
                 "-h",
-                mqtt_address,
+                host,
                 "-p",
-                str(config.getint("mqtt", "broker_port", fallback=1883)),
+                str(port),
+                *(["--capath", "/etc/ssl/certs"] if tls else []),
                 "-v",
                 "-t",
                 topic,

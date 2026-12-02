@@ -31,9 +31,11 @@ from msgspec.yaml import decode as yaml_decode
 from pioreactor import exc
 from pioreactor import structs
 from pioreactor import whoami
+from pioreactor.actions.led_intensity import read_led_intensities
 from pioreactor.background_jobs.base import format_with_optional_units
 from pioreactor.bioreactor import get_all_bioreactor_values
 from pioreactor.bioreactor import get_bioreactor_value
+from pioreactor.bioreactor import get_bioreactor_variable_definitions
 from pioreactor.bioreactor import set_and_publish_bioreactor_value
 from pioreactor.calibrations import CALIBRATION_PATH
 from pioreactor.calibrations.registry import get_calibration_protocols as get_calibration_protocols_registry
@@ -62,6 +64,7 @@ from pioreactor.config import get_leader_address
 from pioreactor.config import get_leader_hostname
 from pioreactor.config import normalize_ini_text
 from pioreactor.estimators import ESTIMATOR_PATH
+from pioreactor.hardware import get_pwm_to_pin_map
 from pioreactor.logging import create_logger
 from pioreactor.models import get_registered_models
 from pioreactor.paths import get_dot_pioreactor_path
@@ -73,6 +76,7 @@ from pioreactor.unit_active import is_locally_active
 from pioreactor.unit_active import save_local_active
 from pioreactor.unit_model import get_local_model
 from pioreactor.unit_model import save_local_model
+from pioreactor.utils import local_intermittent_storage
 from pioreactor.utils import local_persistent_storage
 from pioreactor.utils import usb as usb_utils
 from pioreactor.utils.clock import is_clock_synchronized
@@ -1463,6 +1467,18 @@ def get_all_long_running_jobs() -> ResponseReturnValue:
 ### SETTINGS
 
 
+def decode_job_setting(value: Any) -> Any:
+    """SQLite holds structured settings as JSON alongside plain strings and numbers."""
+    if isinstance(value, (str, bytes)):
+        try:
+            if isinstance(value, bytes):
+                value = value.decode()
+            return json.loads(value)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            pass
+    return value
+
+
 @unit_api_bp.route("/jobs/settings/job_name/<job_name>", methods=["GET"])
 def get_job_settings(job_name: str) -> ResponseReturnValue:
     """Return published settings for a running job."""
@@ -1480,27 +1496,54 @@ def get_job_settings(job_name: str) -> ResponseReturnValue:
     if not settings:
         abort_with(404, "No settings found for job.")
 
-    return jsonify({"settings": {s["setting"]: s["value"] for s in settings}})
+    return jsonify({"settings": {s["setting"]: decode_job_setting(s["value"]) for s in settings}})
 
 
 @unit_api_bp.route("/jobs/settings/job_name/<job_name>/setting/<setting>", methods=["GET"])
 def get_job_setting(job_name: str, setting: str) -> ResponseReturnValue:
+    """Read a running job's setting, optionally scoped to the requested experiment."""
     setting_metadata = query_temp_local_metadata_db(
         """
     SELECT s.setting, s.value FROM
         pio_job_published_settings s
         JOIN pio_job_metadata m
             on m.job_id = s.job_id
-        WHERE m.is_running=1 AND m.job_name=(?) AND setting = (?)
+        WHERE m.is_running=1 AND m.job_name=? AND s.setting=? AND m.experiment=COALESCE(?, m.experiment)
     """,
-        (job_name, setting),
+        (job_name, setting, request.args.get("experiment")),
         one=True,
     )
     assert isinstance(setting_metadata, (dict, type(None)))
     if not setting_metadata:
         abort_with(404, "Setting not found.")
 
-    return jsonify({setting_metadata["setting"]: setting_metadata["value"]})
+    return jsonify({setting: decode_job_setting(setting_metadata["value"])})
+
+
+@unit_api_bp.get("/jobs/settings/job_name/leds/setting/intensity")
+def get_led_intensity_setting() -> ResponseReturnValue:
+    """LED intensity belongs to the unit and is available between jobs."""
+    with local_intermittent_storage("leds") as led_cache:
+        return jsonify({"intensity": read_led_intensities(led_cache)})
+
+
+@unit_api_bp.get("/jobs/settings/job_name/bioreactor/setting/<setting>")
+def get_bioreactor_setting(setting: str) -> ResponseReturnValue:
+    if setting not in get_bioreactor_variable_definitions():
+        abort_with(404, "Unknown bioreactor variable.")
+    value = get_bioreactor_value(request.args["experiment"], setting)
+    return jsonify({setting: {"value": value}})
+
+
+@unit_api_bp.get("/jobs/settings/job_name/pwms/setting/channel_dc")
+def get_pwm_duty_cycle_setting() -> ResponseReturnValue:
+    channels = {}
+    with local_intermittent_storage("pwm_dc") as cache:
+        for channel, pin in get_pwm_to_pin_map().items():
+            duty_cycle = cache.getfloat(pin, fallback=0.0)
+            if duty_cycle:
+                channels[channel] = duty_cycle
+    return jsonify({"channel_dc": {"channels": channels}})
 
 
 @unit_api_bp.route("/bioreactor/experiments/<experiment>", methods=["GET"])

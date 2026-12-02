@@ -415,7 +415,30 @@ def get_leader_address() -> str:
 
 @cache
 def _get_mqtt_address() -> str:
-    return get_config().get("mqtt", "broker_address", fallback=get_leader_address()).split(";")[0]
+    return get_mqtt_connection()[0]
+
+
+def uses_local_mqtt_bridge() -> bool:
+    from pioreactor.whoami import get_unit_name
+
+    return (
+        config.getboolean("mqtt", "local_bridge", fallback=False) and get_unit_name() != get_leader_hostname()
+    )
+
+
+def get_upstream_mqtt_connection() -> tuple[str, int, bool]:
+    host = config.get("mqtt", "broker_address", fallback=get_leader_address()).split(";")[0].strip()
+    return (
+        host,
+        config.getint("mqtt", "broker_port", fallback=1883),
+        config.getboolean("mqtt", "use_tls", fallback=False),
+    )
+
+
+def get_mqtt_connection() -> tuple[str, int, bool]:
+    if uses_local_mqtt_bridge():
+        return "127.0.0.1", 1883, False
+    return get_upstream_mqtt_connection()
 
 
 def temporary_config_change(config: ConfigParserMod, section: str, parameter: str, new_value: str) -> Any:

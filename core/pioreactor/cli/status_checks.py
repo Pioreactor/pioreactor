@@ -26,6 +26,7 @@ from pioreactor import pubsub
 from pioreactor import whoami
 from pioreactor.cluster_management import get_workers_in_inventory
 from pioreactor.config import config
+from pioreactor.config import get_mqtt_connection
 from pioreactor.paths import get_dot_pioreactor_path
 from pioreactor.structs import Model
 from pioreactor.utils import job_manager
@@ -241,8 +242,7 @@ def check_ipv4() -> StatusCheck:
 def check_mqtt() -> StatusCheck:
     broker_host, broker_port, config_note = "localhost", 1883, ""
     try:
-        broker_host = config.get("mqtt", "broker_address", fallback="localhost").split(";")[0].strip()
-        broker_port = config.getint("mqtt", "broker_port", fallback=1883)
+        broker_host, broker_port, _tls = get_mqtt_connection()
     except Exception as e:
         config_note = f" (using defaults: {e})"
 

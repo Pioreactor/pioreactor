@@ -21,6 +21,7 @@
 """Thread safe sqlite3 interface."""
 import sqlite3
 import threading
+from pathlib import Path
 from queue import Empty
 from queue import Queue
 from time import monotonic
@@ -55,6 +56,7 @@ class Sqlite3Worker(threading.Thread):
         max_batch_delay_s: float | None = None,
         raise_on_error: bool = True,
         on_error: SqliteErrorCallback | None = None,
+        require_existing: bool = False,
     ) -> None:
         """Automatically starts the thread.
 
@@ -68,7 +70,10 @@ class Sqlite3Worker(threading.Thread):
         threading.Thread.__init__(self, name=__name__)
         self.daemon = True
         self._sqlite3_conn = sqlite3.connect(
-            file_name, check_same_thread=False, detect_types=sqlite3.PARSE_DECLTYPES
+            f"{Path(file_name).resolve().as_uri()}?mode=rw" if require_existing else file_name,
+            uri=require_existing,
+            check_same_thread=False,
+            detect_types=sqlite3.PARSE_DECLTYPES,
         )
         self._sqlite3_cursor = self._sqlite3_conn.cursor()
         self._sqlite3_cursor.executescript(

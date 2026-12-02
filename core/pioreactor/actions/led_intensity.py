@@ -21,6 +21,7 @@ from pioreactor.types import Unit
 from pioreactor.utils import is_lock_owner_alive
 from pioreactor.utils import local_intermittent_storage
 from pioreactor.utils.job_manager import JobManager
+from pioreactor.utils.sqlite_cache import cache
 from pioreactor.utils.timing import current_utc_datetime
 from pioreactor.whoami import get_assigned_experiment_name
 from pioreactor.whoami import get_unit_name
@@ -87,6 +88,10 @@ def is_led_channel_locked(channel: LedChannel) -> bool:
         return _live_lock_owner(cache, channel) is not None
 
 
+def read_led_intensities(led_cache: cache) -> LEDsToIntensityMapping:
+    return {channel: led_cache.getfloat(channel, fallback=0.0) for channel in ALL_LED_CHANNELS}
+
+
 def _update_current_state(
     state: LEDsToIntensityMapping,
 ) -> tuple[LEDsToIntensityMapping, LEDsToIntensityMapping]:
@@ -98,10 +103,7 @@ def _update_current_state(
     """
 
     with local_intermittent_storage("leds") as led_cache:
-        # rehydrate old cache
-        old_state: LEDsToIntensityMapping = {
-            channel: led_cache.getfloat(str(channel), fallback=0.0) for channel in ALL_LED_CHANNELS
-        }
+        old_state = read_led_intensities(led_cache)
 
         # update cache
         for channel, intensity in state.items():
@@ -312,9 +314,7 @@ def click_led_intensity(
     # create a synthetic job-manager entry for it.
     if status:
         with local_intermittent_storage("leds") as cache:
-            all_leds_are_off = all(
-                cache.getfloat(channel, fallback=0.0) == 0.0 for channel in ALL_LED_CHANNELS
-            )
+            all_leds_are_off = not any(read_led_intensities(cache).values())
 
         with JobManager() as job_manager:
             if all_leds_are_off:

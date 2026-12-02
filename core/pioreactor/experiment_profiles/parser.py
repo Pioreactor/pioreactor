@@ -4,23 +4,22 @@ import re
 from collections.abc import Callable
 from random import random
 from typing import Any
+from urllib.parse import quote
 
-from msgspec import DecodeError
 from msgspec import Struct
-from msgspec.json import decode
-from pioreactor.exc import MQTTValueError
 from pioreactor.exc import NotActiveWorkerError
-from pioreactor.pubsub import subscribe
+from pioreactor.exc import ProfileSettingUnavailable
+from pioreactor.mureq import HTTPException
+from pioreactor.pubsub import get_from_unit
 from pioreactor.whoami import get_assigned_experiment_name_from_leader
 from pioreactor.whoami import is_active
 
 
-# Order matters: MQTT references and functions must precede bare names.
+# Setting references and functions must precede bare names.
+_SETTING_PATH = r"[a-zA-Z_$][a-zA-Z0-9_]*(?:\.(?:[a-zA-Z_$][a-zA-Z0-9_]*|[0-9]+))*"
 _TOKEN = re.compile(
-    r"(?P<LOOKUP>([a-zA-Z_\$][a-zA-Z0-9_]*(\(\))?:){2}"
-    r"([a-zA-Z_\$][a-zA-Z0-9_]*\.)*[a-zA-Z_\$][a-zA-Z0-9_]*)"
-    r"|(?P<COMMON>::([a-zA-Z_\$][a-zA-Z0-9_]*:)"
-    r"([a-zA-Z_\$][a-zA-Z0-9_]*\.)*[a-zA-Z_\$][a-zA-Z0-9_]*)"
+    rf"(?P<LOOKUP>(?:[a-zA-Z_$][a-zA-Z0-9_]*(?:\(\))?:){{2}}{_SETTING_PATH})"
+    rf"|(?P<COMMON>::[a-zA-Z_$][a-zA-Z0-9_]*:{_SETTING_PATH})"
     r"|(?P<FUNCTION>[a-zA-Z_$][a-zA-Z0-9_]*\(\))"
     r"|(?P<NAME>[a-zA-Z_$][a-zA-Z0-9_]*)"
     r"|(?P<OP>\*\*|<=|>=|==|[+*/<>()-])"
@@ -64,7 +63,7 @@ class Expression(Struct):
 
 
 class ProfileParser:
-    """Build a tree without resolving names, invoking functions, or reading MQTT."""
+    """Build a tree without resolving names, invoking functions, or reading settings."""
 
     def __init__(self, source: str) -> None:
         self.tokens: list[tuple[str, str]] = []
@@ -145,7 +144,7 @@ def evaluate(expression: Expression, env: dict[str, Any]) -> Any:
         if value in ("unit()", "hours_elapsed()", "experiment()", "job_name()"):
             return env[value[:-2]]
         raise ValueError(f"{value} is not a valid function in profile expressions.")
-    return lookup_mqtt(value.replace("::", env["unit"] + ":") if kind == "COMMON" else value, env)
+    return lookup_setting(value.replace("::", env["unit"] + ":") if kind == "COMMON" else value, env)
 
 
 def convert_string(input_value: object) -> object:
@@ -168,13 +167,12 @@ def convert_string(input_value: object) -> object:
     return input_value
 
 
-def lookup_mqtt(data_string: str, env: dict[str, Any]) -> Any:
+def lookup_setting(data_string: str, env: dict[str, Any]) -> Any:
+    """Read a setting from the active worker in its assigned experiment."""
     unit, job, setting_keys = data_string.split(":")
     setting, *keys = setting_keys.split(".")
 
-    # HACK
     if unit == "unit()":
-        # technically, common mqtt expressions can use ::job:attr, or unit():job:attr - they are equivalent.
         unit = env["unit"]
     if job == "job_name()":
         job = env["job_name"]
@@ -184,42 +182,34 @@ def lookup_mqtt(data_string: str, env: dict[str, Any]) -> Any:
     if not is_active(unit):
         raise NotActiveWorkerError(f"Worker {unit} is not active.")
 
-    result = subscribe(f"pioreactor/{unit}/{experiment}/{job}/{setting}", timeout=2.0)
-
-    if result:
-        # error handling here
-        try:
-            data_blob = decode(result.payload)
-        except DecodeError:
-            # just a string?
-            return convert_string(result.payload.decode())
-
-        value = data_blob
-
-        if len(keys) > 0:
-            # its a nested json object, iteratively nest into it.
-            for key in keys:
-                if not isinstance(value, dict):
-                    raise TypeError(
-                        f"Expression lookup `{data_string}` attempted nested key access `{key}` "
-                        f"on a non-mapping value of type `{type(value).__name__}`."
-                    )
-
-                if key not in value:
-                    available_keys = ", ".join(str(k) for k in value.keys())
-                    raise KeyError(
-                        f"Expression lookup `{data_string}` referenced missing nested key `{key}`. "
-                        f"Available keys: [{available_keys}]"
-                    )
-
-                value = value[key]
-
-        return convert_string(value)
-
-    else:
-        raise MQTTValueError(
-            f"{':'.join([unit, job, setting_keys])} does not exist for experiment `{experiment}`"
+    try:
+        response = get_from_unit(
+            unit,
+            f"/unit_api/jobs/settings/job_name/{quote(job, safe='')}/setting/{quote(setting, safe='')}",
+            params={"experiment": experiment},
+            timeout=2.0,
         )
+        response.raise_for_status()
+    except HTTPException as e:
+        raise ProfileSettingUnavailable(
+            f"Unable to read `{unit}:{job}:{setting}` for experiment `{experiment}`: {e}"
+        ) from e
+    value = response.json()[setting]
+
+    for key in keys:
+        if not isinstance(value, dict):
+            raise TypeError(
+                f"Expression lookup `{data_string}` attempted nested key access `{key}` "
+                f"on a non-mapping value of type `{type(value).__name__}`."
+            )
+        if key not in value:
+            available_keys = ", ".join(str(k) for k in value)
+            raise KeyError(
+                f"Expression lookup `{data_string}` referenced missing nested key `{key}`. "
+                f"Available keys: [{available_keys}]"
+            )
+        value = value[key]
+    return convert_string(value)
 
 
 def parse_profile_expression_to_bool(profile_string: str, env: dict[str, Any] | None = None) -> bool:

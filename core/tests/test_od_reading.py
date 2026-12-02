@@ -4,6 +4,7 @@ import signal as signal_module
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from queue import Queue
 from threading import Event
 from typing import Any
 
@@ -35,11 +36,13 @@ from pioreactor.config import temporary_config_change
 from pioreactor.config import temporary_config_changes
 from pioreactor.exc import JobPresentError
 from pioreactor.pubsub import collect_all_logs_of_level
+from pioreactor.pubsub import create_client
 from pioreactor.pubsub import subscribe
 from pioreactor.utils import local_intermittent_storage
 from pioreactor.utils import local_persistent_storage
 from pioreactor.utils.adcs import ADS1114_ADC
 from pioreactor.utils.adcs import ADS1115_ADC
+from pioreactor.utils.job_manager import JobManager
 from pioreactor.utils.od_fusion import compute_fused_od
 from pioreactor.utils.od_fusion import fit_fusion_model
 from pioreactor.utils.od_fusion import FUSION_ANGLES
@@ -2853,31 +2856,64 @@ def test_fused_od_is_cleared_when_estimator_returns_none(monkeypatch) -> None:
         ]
 
 
-def test_relative_intensity_topic_publishes_a_json_payload(monkeypatch) -> None:
-    experiment = "test_relative_intensity_topic_publishes_a_json_payload"
-
+def test_od_samples_are_live_only_and_aggregate_is_retained(monkeypatch: pytest.MonkeyPatch) -> None:
+    experiment = "test_od_samples_are_live_only_and_aggregate_is_retained"
+    root = f"pioreactor/{get_unit_name()}/{experiment}/od_reading"
+    diagnostic = "relative_intensity_of_ir_led"
+    live_settings = {diagnostic} | {
+        f"{prefix}{channel}" for prefix in ("od", "raw_od", "calibrated_od") for channel in range(1, 5)
+    }
     monkeypatch.setattr("pioreactor.background_jobs.od_reading.random.random", lambda: 0.0)
 
     with start_od_reading(
-        make_channels("45", "REF"),
+        make_channels("90", "REF"),
         interval=None,
         fake_data=True,
         experiment=experiment,
-        calibration=False,
+        calibration=_linear_od90_calibration("1"),
         estimator=False,
+        ir_led_intensity=90.0,
     ) as od_job:
-        assert od_job.published_settings["relative_intensity_of_ir_led"]["datatype"] == "json"
+        assert all(od_job.published_settings[name]["retain"] is False for name in live_settings)
+        messages: Queue[pt.MQTTMessage] = Queue()
+        subscribed = Event()
+        with create_client(
+            on_subscribe=lambda *_: subscribed.set(),
+            on_message=lambda _client, _userdata, msg: messages.put(msg),
+        ) as listener:
+            listener.subscribe([(f"{root}/{name}", 2) for name in live_settings])
+            assert subscribed.wait(2)
+            sample = od_job.record_from_adc()
+            assert sample is not None
+            readings = [messages.get(timeout=2) for _ in range(4)]
+            by_topic = {msg.topic: msg.payload for msg in readings}
+            assert (
+                decode(by_topic[f"{root}/calibrated_od1"], type=structs.CalibratedODReading)
+                == sample.ods["1"]
+            )
+            assert by_topic[f"{root}/od1"] == by_topic[f"{root}/calibrated_od1"]
+            assert decode(by_topic[f"{root}/raw_od1"], type=structs.RawODReading) == od_job.raw_od1
+            payload = decode(by_topic[f"{root}/{diagnostic}"])
+            assert diagnostic in payload and "timestamp" in payload
+            with JobManager() as jm:
+                assert decode(jm.get_setting_from_running_job("od_reading", diagnostic)) == payload
 
-        od_job.record_from_adc()
+            # Job state is published last on reconnect, after the job restores its retained settings.
+            state_topic = f"{root}/$state"
+            listener.subscribe(state_topic, qos=2)
+            state = messages.get(timeout=2)
+            assert state.topic == state_topic and state.retain
+            od_job.sub_client.disconnect()
+            od_job.sub_client.loop_stop()
+            od_job.sub_client.reconnect()
+            od_job.sub_client.loop_start()
+            state = messages.get(timeout=5)
+            assert state.topic == state_topic and not state.retain
 
-        msg = subscribe(
-            f"pioreactor/{get_unit_name()}/{experiment}/od_reading/relative_intensity_of_ir_led",
-            timeout=1.0,
-        )
-        assert msg is not None
-        payload = decode(msg.payload, type=dict[str, object])
-        assert "relative_intensity_of_ir_led" in payload
-        assert "timestamp" in payload
+        assert subscribe([f"{root}/{name}" for name in live_settings], timeout=0.5) is None
+        aggregate = subscribe(f"{root}/ods", timeout=2)
+        assert aggregate is not None and aggregate.retain
+        assert decode(aggregate.payload, type=structs.ODReadings) == sample
 
 
 def test_average_over_raw_pd_readings_uses_per_channel_counts() -> None:

@@ -77,10 +77,8 @@ class RoleError(Exception):
     """
 
 
-class MQTTValueError(ValueError):
-    """
-    Data from MQTT is not expected / correct
-    """
+class ProfileSettingUnavailable(ValueError):
+    """The worker could not supply a setting referenced by an experiment profile."""
 
 
 class RsyncError(OSError):
