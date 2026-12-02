@@ -164,6 +164,14 @@ export const MQTTProvider = ({ name, config, children }) => {
 
     let isActive = true;
     let authenticationFailed = false;
+    let disconnectNoticeTimer = null;
+    const scheduleDisconnectNotice = () => {
+      if (!isActive || authenticationFailed || disconnectNoticeTimer !== null) return;
+      // Allow the first five-second retry time to connect before showing the notice.
+      disconnectNoticeTimer = setTimeout(() => {
+        setError('MQTT disconnected. Reconnecting automatically...');
+      }, 8000);
+    };
     // MQTT.js owns timeouts, broker rotation, and retries, including initial failures.
     const mqttClient = mqtt.connect({
       servers,
@@ -182,6 +190,8 @@ export const MQTTProvider = ({ name, config, children }) => {
     mqttClient.on('connect', () => {
       if (!isActive) return;
       console.log(`Connected to MQTT broker for ${name}.`);
+      clearTimeout(disconnectNoticeTimer);
+      disconnectNoticeTimer = null;
       setError(null);
       setClient(mqttClient);
     });
@@ -196,19 +206,18 @@ export const MQTTProvider = ({ name, config, children }) => {
       // MQTT 3 and MQTT 5 codes for bad credentials / unauthorized access.
       if ([4, 5, 134, 135].includes(err.code)) {
         authenticationFailed = true;
+        clearTimeout(disconnectNoticeTimer);
         setError('MQTT authentication failed. Check mqtt.username and mqtt.password.');
         mqttClient.end(true);
       } else {
-        setError('MQTT disconnected. Reconnecting automatically...');
+        scheduleDisconnectNotice();
       }
     });
-    mqttClient.on('close', () => {
-      if (!isActive || authenticationFailed) return;
-      setError('MQTT disconnected. Reconnecting automatically...');
-    });
+    mqttClient.on('close', scheduleDisconnectNotice);
 
     return () => {
       isActive = false;
+      clearTimeout(disconnectNoticeTimer);
       // Also cancels an initial connection and MQTT.js reconnect timers.
       mqttClient.end(true);
     };

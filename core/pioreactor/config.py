@@ -65,6 +65,16 @@ class ConfigParserMod(configparser.ConfigParser):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, allow_no_value=True, **kwargs)
 
+    def as_dict(self) -> dict[str, dict[str, str]]:
+        """Serialize the merged config without reporting deprecated options as individual reads."""
+        return {
+            section: {
+                key: self.get(section, key) if value and "%" in value else value
+                for key, value in self.items(section, raw=True)
+            }
+            for section in self.sections()
+        }
+
     def invert_section(self, section: str) -> dict[str, str]:
         """
         creates an inverted lookup from a config section. Useful to find LEDs and PWM.

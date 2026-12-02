@@ -4,6 +4,8 @@ import { render } from "@testing-library/react";
 import { MQTTProvider, useMQTT, getMqttEndpoint } from "../providers/MQTTContext";
 import mqtt from "mqtt";
 
+jest.mock("../components/Snackbar", () => ({ open, message }) => open ? message : null);
+
 const createMockClient = () => Object.assign(new EventEmitter(), {
   end: jest.fn(),
   subscribe: jest.fn(),
@@ -95,6 +97,26 @@ describe("MQTTContext", () => {
  describe("MQTT connection lifecycle", () => {
   beforeEach(() => { mqtt.connect.mockReset(); jest.useFakeTimers(); });
   afterEach(() => { jest.useRealTimers(); });
+
+  test("only shows the disconnect notice for a sustained outage", () => {
+    const client = createMockClient();
+    mqtt.connect.mockReturnValue(client);
+    const view = render(<MQTTProvider name="test" config={baseConfig} />);
+    const notice = "MQTT disconnected. Reconnecting automatically...";
+
+    act(() => { client.emit("close"); jest.advanceTimersByTime(6000); });
+    expect(view.queryByText(notice)).toBeNull();
+    act(() => { client.emit("connect"); jest.advanceTimersByTime(8000); });
+    expect(view.queryByText(notice)).toBeNull();
+
+    act(() => { client.emit("error", new Error("offline")); jest.advanceTimersByTime(5000); });
+    act(() => { client.emit("close"); jest.advanceTimersByTime(2999); });
+    expect(view.queryByText(notice)).toBeNull();
+    act(() => { jest.advanceTimersByTime(1); });
+    expect(view.getByText(notice)).toBeTruthy();
+    act(() => { client.emit("connect"); });
+    expect(view.queryByText(notice)).toBeNull();
+  });
 
   test("accepts a slow initial connection and recovers repeatedly on the same client", async () => {
     const client = createMockClient();

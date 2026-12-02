@@ -128,3 +128,20 @@ def test_getboolean_parses_boolean_string_fallbacks(fallback: str, expected: boo
 
     assert config.getboolean("present", "missing", fallback=fallback) is expected
     assert config.getboolean("missing", "value", fallback=fallback) is expected
+
+
+def test_merged_config_snapshot_leaves_deprecation_log_for_direct_reads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pioreactor.config import build_config
+
+    monkeypatch.setattr("pioreactor.config._warned_deprecated_options", set())
+    config = build_config(
+        "[cluster.topology]\nleader_hostname=leader\nleader_address=leader.local\n"
+        "[od_reading.config]\nseconds_between_readings=4\n"
+    )
+    with patch("pioreactor.logging.create_logger") as logger:
+        assert config.as_dict()["od_reading.config"]["samples_per_second"] == "0.25"
+        logger.assert_not_called()
+        assert config.getfloat("od_reading.config", "samples_per_second") == 0.25
+        logger.return_value.debug.assert_called_once()

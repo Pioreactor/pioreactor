@@ -773,7 +773,7 @@ function formatBytes(bytes) {
     unitIndex += 1;
   }
 
-  const precision = value >= 10 || unitIndex === 0 ? 0 : 1;
+  const precision = unitIndex === 0 ? 0 : 1;
   return `${value.toFixed(precision)} ${units[unitIndex]}`;
 }
 

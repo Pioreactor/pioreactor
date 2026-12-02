@@ -759,7 +759,7 @@ def _render_merged_config_from_disk(specific_config_text: str | None = None) -> 
         else _read_config_text(_get_unit_specific_config_path())
     )
     merged = build_config(shared_config_text, effective_specific_text)
-    return {section: dict(merged[section]) for section in merged.sections()}
+    return merged.as_dict()
 
 
 ### SYSTEM

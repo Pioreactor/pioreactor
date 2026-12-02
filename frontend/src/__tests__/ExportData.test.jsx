@@ -65,7 +65,7 @@ describe("ExportData", () => {
   test("renders the experiments already loaded by the experiment provider", async () => {
     renderExportData();
 
-    fireEvent.mouseDown(screen.getByRole("combobox"));
+    fireEvent.mouseDown(screen.getByRole("combobox", { name: /^Experiment/ }));
 
     expect(await screen.findByRole("option", { name: "exp-1" })).toBeInTheDocument();
     expect(screen.getByRole("option", { name: "<System>" })).toBeInTheDocument();
@@ -89,8 +89,7 @@ describe("ExportData", () => {
 
     renderExportData(`/export-data?experiment=exp-1&datasets=od_readings${query}`);
     await screen.findByRole("checkbox", { name: "OD readings" });
-    fireEvent.click(screen.getByText("Export options"));
-    const partitionCheckbox = screen.getByRole("checkbox", { name: "Partition output CSVs by Pioreactor" });
+    const partitionCheckbox = screen.getByRole("checkbox", { name: "One CSV per Pioreactor" });
     expect(partitionCheckbox.checked).toBe(initiallyChecked);
 
     for (const checked of [!initiallyChecked, initiallyChecked, !initiallyChecked]) {
@@ -125,7 +124,7 @@ describe("ExportData", () => {
     renderExportData("/export-data?experiment=E%20coli%2C%2037C");
 
     await waitFor(() => {
-      expect(screen.getByRole("combobox")).toHaveTextContent("E coli, 37C");
+      expect(screen.getByRole("combobox", { name: /^Experiment/ })).toHaveTextContent("E coli, 37C");
     });
   });
 
@@ -158,7 +157,7 @@ describe("ExportData", () => {
 
     renderExportData();
 
-    fireEvent.mouseDown(await screen.findByRole("combobox"));
+    fireEvent.mouseDown(await screen.findByRole("combobox", { name: /^Experiment/ }));
     fireEvent.click(await screen.findByRole("option", { name: "exp-1" }));
     fireEvent.click(await screen.findByRole("checkbox", { name: "OD readings" }));
 
@@ -211,7 +210,7 @@ describe("ExportData", () => {
 
     renderExportData();
 
-    fireEvent.mouseDown(await screen.findByRole("combobox"));
+    fireEvent.mouseDown(await screen.findByRole("combobox", { name: /^Experiment/ }));
     fireEvent.click(await screen.findByRole("option", { name: "exp-1" }));
     fireEvent.click(await screen.findByRole("checkbox", { name: "OD readings" }));
     fireEvent.click(screen.getByRole("button", { name: /^export 1$/i }));
@@ -247,11 +246,11 @@ describe("ExportData", () => {
 
     renderExportData();
 
-    fireEvent.mouseDown(await screen.findByRole("combobox"));
+    fireEvent.mouseDown(await screen.findByRole("combobox", { name: /^Experiment/ }));
     fireEvent.click(await screen.findByRole("option", { name: "exp-1" }));
     fireEvent.click(await screen.findByRole("checkbox", { name: "OD readings" }));
-    fireEvent.click(screen.getByText("Export options"));
-    fireEvent.click(screen.getByRole("checkbox", { name: "Filter by time range" }));
+    fireEvent.mouseDown(screen.getByRole("combobox", { name: /^Time range/ }));
+    fireEvent.click(await screen.findByRole("option", { name: "Custom range" }));
     fireEvent.change(screen.getByLabelText("Start time"), {
       target: { value: "2025-11-02T01:30" },
     });
@@ -265,5 +264,55 @@ describe("ExportData", () => {
       expect(body.start_time).toBe(new Date("2025-11-02T01:30").toISOString());
       expect(body.end_time).toBeNull();
     });
+  });
+  test("shows the focused dataset's columns", async () => {
+    global.fetch = jest.fn((url) => {
+      if (url === "/api/datasets/exportable") {
+        return Promise.resolve({
+          ok: true,
+          json: async () => [
+            {
+              dataset_name: "od_readings",
+              display_name: "OD readings",
+              description: "Optical density readings.",
+              source: "app",
+              column_descriptions: { od_reading: "Calibrated optical density.", angle: "Photodiode angle." },
+              column_units: { angle: "degrees" },
+            },
+            {
+              dataset_name: "logs",
+              display_name: "Pioreactor logs",
+              description: "Logs from all Pioreactors.",
+              source: "app",
+              column_descriptions: { message: "Log message." },
+            },
+            {
+              dataset_name: "flow_rates",
+              display_name: "Flow rates",
+              description: "From a plugin.",
+              source: "flow-plugin",
+            },
+          ],
+        });
+      }
+
+      throw new Error(`Unexpected fetch call: ${url}`);
+    });
+
+    renderExportData("/export-data?experiment=exp-1&datasets=logs");
+
+    // The first selected dataset is shown in the detail pane.
+    expect(await screen.findByRole("heading", { name: "Pioreactor logs" })).toBeInTheDocument();
+    expect(screen.getByText("Log message.")).toBeInTheDocument();
+
+    expect(screen.getByRole("button", { name: "Flow rates" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "OD readings" }));
+    expect(await screen.findByRole("heading", { name: "OD readings" })).toBeInTheDocument();
+    expect(screen.getByText("Photodiode angle. (degrees)")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("checkbox", { name: "OD readings" }));
+    expect(screen.getByRole("checkbox", { name: "OD readings" }).checked).toBe(true);
+    expect(screen.getByRole("button", { name: /^export 2$/i })).toBeEnabled();
   });
 });

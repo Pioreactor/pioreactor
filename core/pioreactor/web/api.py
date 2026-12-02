@@ -577,7 +577,7 @@ def _render_leader_merged_config() -> dict[str, dict[str, str]]:
         _read_text(_get_shared_config_path()),
         _read_text(_get_leader_unit_specific_config_path(), allow_missing=True),
     )
-    return {section: dict(config[section]) for section in config.sections()}
+    return config.as_dict()
 
 
 def _validate_shared_config(code: str) -> str:
