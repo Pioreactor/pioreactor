@@ -1574,30 +1574,21 @@ def get_level_filter(min_level: str) -> tuple[str, tuple[str, ...]]:
     return f"level IN ({placeholders})", selected_levels
 
 
-def build_experiment_logs_query(levels: tuple[str, ...]) -> str:
-    log_columns = "l.timestamp, l.level, l.pioreactor_unit, l.message, l.task, l.experiment"
+def build_logs_query(
+    levels: tuple[str, ...], skip: int, experiment: str | None = None
+) -> tuple[str, tuple[str | int, ...]]:
+    if experiment is None:
+        predicate = "level = ?"
+        params = levels
+    else:
+        predicate = "experiment = ? AND level = ?"
+        params = tuple(arg for level in levels for arg in (experiment, level))
 
-    if len(levels) == 1:
-        return f"""
-            SELECT {log_columns}
-            FROM logs AS l
-            WHERE l.experiment=?
-                AND l.level=?
-            ORDER BY l.timestamp DESC LIMIT 100 OFFSET ?;"""
-
-    level_queries = "\nUNION ALL\n".join(
-        f"""SELECT {log_columns}
-            FROM logs AS l
-            WHERE l.experiment=?
-                AND l.level=?"""
-        for _ in levels
-    )
-    return f"""
-        SELECT timestamp, level, pioreactor_unit, message, task, experiment
-        FROM (
-            {level_queries}
-        )
-        ORDER BY timestamp DESC LIMIT 100 OFFSET ?;"""
+    # Each level has a timestamp-ordered index range. SQLite merges them and stops at the page limit.
+    select = f"""SELECT timestamp, level, pioreactor_unit, message, task, experiment
+                 FROM logs WHERE {predicate}"""
+    query = "\nUNION ALL\n".join([select] * len(levels))
+    return f"{query} ORDER BY timestamp DESC LIMIT 100 OFFSET ?", (*params, skip)
 
 
 @api_bp.route("/experiments/<experiment>/recent_logs", methods=["GET"])
@@ -1625,39 +1616,13 @@ def get_recent_logs(experiment: str) -> ResponseReturnValue:
 
 
 @api_bp.route("/logs", methods=["GET"])
-def get_logs() -> ResponseReturnValue:
-    """Shows event logs from all units, uses pagination."""
-
+@api_bp.route("/experiments/<experiment>/logs", methods=["GET"], endpoint="get_exp_logs")
+def get_logs(experiment: str | None = None) -> ResponseReturnValue:
+    """Return a page of logs from all units, optionally scoped to one experiment."""
     skip = parse_integer_query_parameter("skip", 0, minimum=0)
-    min_level = request.args.get("min_level", "INFO")
-    level_filter, level_params = get_level_filter(min_level)
-
-    recent_logs = query_app_db(
-        f"""SELECT l.timestamp, level, l.pioreactor_unit, message, task, l.experiment
-            FROM logs AS l
-            WHERE {level_filter}
-            ORDER BY l.timestamp DESC LIMIT 100 OFFSET ?;""",
-        (*level_params, skip),
-    )
-
-    return jsonify(recent_logs)
-
-
-@api_bp.route("/experiments/<experiment>/logs", methods=["GET"])
-def get_exp_logs(experiment: str) -> ResponseReturnValue:
-    """Shows event logs from all units, uses pagination."""
-
-    skip = parse_integer_query_parameter("skip", 0, minimum=0)
-    min_level = request.args.get("min_level", "INFO")
-    levels = get_levels_for_min_level(min_level)
-    query_args = tuple(arg for level in levels for arg in (experiment, level)) + (skip,)
-
-    recent_logs = query_app_db(
-        build_experiment_logs_query(levels),
-        query_args,
-    )
-
-    return jsonify(recent_logs)
+    levels = get_levels_for_min_level(request.args.get("min_level", "INFO"))
+    query, params = build_logs_query(levels, skip, experiment)
+    return jsonify(query_app_db(query, params))
 
 
 @api_bp.route("/workers/<pioreactor_unit>/experiments/<experiment>/recent_logs", methods=["GET"])

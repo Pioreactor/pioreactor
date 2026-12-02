@@ -1,4 +1,5 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { MemoryRouter } from "react-router";
 
 jest.mock("../providers/ExperimentContext", () => ({
   useExperiment: jest.fn(),
@@ -28,7 +29,6 @@ jest.mock("../components/LogTable", () => () => null);
 jest.mock("../components/ExperimentSummary", () => () => null);
 jest.mock("../components/Chart", () => ({ chartKey }) => <div data-testid="chart">{chartKey}</div>);
 jest.mock("../components/ChartPreferencesControl", () => () => null);
-jest.mock("../components/MediaCard", () => () => null);
 jest.mock("../Profiles", () => ({
   RunningProfilesContainer: () => null,
 }));
@@ -94,7 +94,7 @@ describe("ExperimentOverview", () => {
         });
       }
 
-      if (url === "/api/experiments/exp1/chart_preferences") {
+      if (url.endsWith("/chart_preferences")) {
         return Promise.resolve({
           ok: true,
           json: () => Promise.resolve({
@@ -104,13 +104,22 @@ describe("ExperimentOverview", () => {
         });
       }
 
-      if (url === "/api/experiments/exp1/workers") {
+      if (url.endsWith("/historical_worker_assignments")) {
+        return Promise.resolve({ ok: true, json: async () => [
+          { pioreactor_unit: "unit10", is_currently_assigned_to_experiment: 0 },
+          { pioreactor_unit: "unit2", is_currently_assigned_to_experiment: 1 },
+        ] });
+      }
+      if (url.includes("/media_rates?")) {
+        return Promise.resolve({ ok: true, json: async () => ({ all: { mediaRate: 0, altMediaRate: 0 } }) });
+      }
+      if (url.endsWith("/workers")) {
         return Promise.resolve({
           ok: true,
           json: () =>
             Promise.resolve([
               {
-                pioreactor_unit: "unit1",
+                pioreactor_unit: "unit2",
                 is_active: 1,
               },
             ]),
@@ -125,17 +134,11 @@ describe("ExperimentOverview", () => {
     jest.resetAllMocks();
   });
 
-  test("does not refetch workers when only the description changes", async () => {
-    const { rerender } = render(<Overview title="Pioreactor ~ Overview" />);
+  test("shares assignment history with Dosing and reuses it after a description edit", async () => {
+    const { rerender } = render(<Overview title="Pioreactor ~ Overview" />, { wrapper: MemoryRouter });
 
-    await waitFor(() =>
-      expect(
-        global.fetch.mock.calls.filter(([url]) => url === "/api/experiments/exp1/workers"),
-      ).toHaveLength(1),
-    );
-
-    expect(global.fetch).toHaveBeenCalledWith("/api/experiments/exp1/workers");
-    expect(getRelabelMap).toHaveBeenCalledTimes(1);
+    const table = await screen.findByRole("table", { name: "media throughput" });
+    expect(within(table).getAllByRole("link").map(link => link.textContent)).toEqual(["unit2", "unit10"]);
 
     contextValue = {
       ...contextValue,
@@ -147,22 +150,36 @@ describe("ExperimentOverview", () => {
 
     rerender(<Overview title="Pioreactor ~ Overview" />);
 
-    await waitFor(() =>
-      expect(
-        global.fetch.mock.calls.filter(([url]) => url === "/api/experiments/exp1/workers"),
-      ).toHaveLength(1),
-    );
-
-    const workerFetches = global.fetch.mock.calls.filter(
-      ([url]) => url === "/api/experiments/exp1/workers",
-    );
-
-    expect(workerFetches).toHaveLength(1);
+    const urls = global.fetch.mock.calls.map(([url]) => url);
+    expect(urls.filter(url => url.endsWith("/workers"))).toHaveLength(1);
+    expect(urls.filter(url => url.endsWith("/historical_worker_assignments"))).toHaveLength(1);
     expect(getRelabelMap).toHaveBeenCalledTimes(1);
   });
 
+  test("keeps the new experiment's history error when the previous history resolves late", async () => {
+    const handleFetch = global.fetch.getMockImplementation();
+    let finishOldHistory;
+    global.fetch.mockImplementation(url => {
+      if (url === "/api/experiments/exp1/historical_worker_assignments") {
+        return new Promise(resolve => { finishOldHistory = resolve; });
+      }
+      if (url === "/api/experiments/exp2/historical_worker_assignments") {
+        return Promise.resolve({ ok: false, statusText: "Unavailable" });
+      }
+      return handleFetch(url);
+    });
+    const { rerender } = render(<Overview />, { wrapper: MemoryRouter });
+    expect(await screen.findByRole("progressbar", { name: "Loading dosing data" })).toBeInTheDocument();
+    contextValue.experimentMetadata = { ...contextValue.experimentMetadata, experiment: "exp2" };
+    rerender(<Overview />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Unable to load Pioreactor assignment history.");
+    await act(async () => finishOldHistory({ ok: true, json: async () => [{ pioreactor_unit: "old-unit" }] }));
+    expect(screen.getByRole("alert")).toHaveTextContent("Unable to load Pioreactor assignment history.");
+    expect(screen.getAllByTestId("chart")).toHaveLength(2);
+  });
+
   test("renders charts in the saved experiment order", async () => {
-    render(<Overview title="Pioreactor ~ Overview" />);
+    render(<Overview title="Pioreactor ~ Overview" />, { wrapper: MemoryRouter });
 
     await waitFor(() => expect(screen.getAllByTestId("chart")).toHaveLength(2));
     expect(screen.getAllByTestId("chart").map((chart) => chart.textContent)).toEqual([

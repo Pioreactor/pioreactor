@@ -26,6 +26,37 @@ import ChartControlsRow from "./components/ChartControlsRow";
 import useExperimentChartPreferences from "./hooks/useExperimentChartPreferences";
 import { experimentPathSegment } from "./utils/url";
 
+const EMPTY_UNIT_NAMES = [];
+
+function useExperimentUnitNames(experiment, endpoint) {
+  const [result, setResult] = useState(null);
+
+  useEffect(() => {
+    if (!experiment) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+
+    async function load() {
+      try {
+        const response = await fetch(`/api/experiments/${experimentPathSegment(experiment)}/${endpoint}`, { signal });
+        if (!response.ok) throw new Error(response.statusText);
+        const units = await response.json();
+        if (!signal.aborted) setResult({ experiment, unitNames: sortNatural(units.map(byUnit)) });
+      } catch (error) {
+        if (!signal.aborted) {
+          console.error(`Failed to fetch ${endpoint}:`, error);
+          setResult({ experiment, error: true });
+        }
+      }
+    }
+
+    load();
+    return () => controller.abort();
+  }, [experiment, endpoint]);
+
+  return result?.experiment === experiment ? result : null;
+}
+
 function evaluateChartLookback(timeWindow, lookbackExpression) {
   if (timeWindow >= 0) {
     return timeWindow;
@@ -137,12 +168,8 @@ function Overview(props) {
   const initialTimeWindow = parseInt(localStorage.getItem('timeWindow')) >= 0 ? parseInt(localStorage.getItem('timeWindow')) :  1000000;
   const [timeScale, setTimeScale] = useState(initialTimeScale);
   const [timeWindow, setTimeWindow] = useState(initialTimeWindow);
-  const [units, setUnits] = useState([])
-  // Every Pioreactor ever assigned to the experiment; their lines stay in the charts after unassignment.
-  const [historicalUnitNames, setHistoricalUnitNames] = useState([])
-  const [hasFetchedUnits, setHasFetchedUnits] = useState(false)
-  // Set even when the workers request fails, so charts still render.
-  const [unitsSettledFor, setUnitsSettledFor] = useState(null)
+  const workers = useExperimentUnitNames(experimentMetadata.experiment, "workers");
+  const assignmentHistory = useExperimentUnitNames(experimentMetadata.experiment, "historical_worker_assignments");
   const theme = useTheme();
   const isTwoColumn = useMediaQuery(theme.breakpoints.up("lg"), { noSsr: true })
   const cardsConfig = config['ui.overview.cards'] || {};
@@ -152,10 +179,11 @@ function Overview(props) {
     configReady,
     experiment: experimentMetadata.experiment,
   });
-  const unitNames = useMemo(() => units.map((unit) => unit.pioreactor_unit), [units])
+  const unitNames = workers?.unitNames ?? EMPTY_UNIT_NAMES;
+  const historicalUnitNames = assignmentHistory?.unitNames ?? EMPTY_UNIT_NAMES;
   // Current units first, so unassigned ones don't shift their colors.
   const colorUnitNames = useMemo(
-    () => [...unitNames, ...sortNatural(historicalUnitNames.filter((unit) => !unitNames.includes(unit)))],
+    () => [...unitNames, ...historicalUnitNames.filter((unit) => !unitNames.includes(unit))],
     [unitNames, historicalUnitNames],
   )
   const colorChoiceUnitNames = useMemo(() => sortNatural(colorUnitNames), [colorUnitNames])
@@ -181,40 +209,7 @@ function Overview(props) {
     getRelabelMap(setRelabelMap, experimentMetadata.experiment)
   }, [experimentMetadata.experiment])
 
-  useEffect(() => {
-    async function fetchWorkers(experiment) {
-      const historyRequest = Promise.resolve()
-        .then(() => fetch(`/api/experiments/${experimentPathSegment(experiment)}/historical_worker_assignments`))
-        .then((response) => (response.ok ? response.json() : []))
-        .catch(() => []);
-      try {
-        const response = await fetch(`/api/experiments/${experimentPathSegment(experiment)}/workers`);
-        if (response.ok) {
-          const units = await response.json();
-          setUnits(sortNatural(units, byUnit));
-          setHasFetchedUnits(true);
-        } else {
-          console.error('Failed to fetch workers:', response.statusText);
-        }
-      } catch (error) {
-        console.error('Error fetching workers:', error);
-      } finally {
-        const assignments = await historyRequest;
-        setHistoricalUnitNames(assignments.map(byUnit));
-        setUnitsSettledFor(experiment);
-      }
-    };
-
-
-    if (experimentMetadata.experiment){
-        setHasFetchedUnits(false)
-        setUnits([])
-        setHistoricalUnitNames([])
-        fetchWorkers(experimentMetadata.experiment)
-    }
-  }, [experimentMetadata.experiment])
-
-  const showAssignmentAlert = hasFetchedUnits && unitNames.length === 0
+  const showAssignmentAlert = workers?.unitNames?.length === 0;
 
   const chartControls = (
     <ChartControlsRow
@@ -257,7 +252,7 @@ function Overview(props) {
             lg: 7
           }}>
           {/* Charts keep the colors they resolve when history loads, so wait for the seeded map. */}
-          {unitsSettledFor === experimentMetadata.experiment
+          {workers && assignmentHistory
             ? <Charts chartPreferences={chartPreferences} unitsColorMap={unitsColorMap} unitColorsKey={unitColorsKey} config={config} timeScale={timeScale} timeWindow={timeWindow} experimentMetadata={experimentMetadata} relabelMap={relabelMap}/>
             : <CircularProgress aria-label="Loading charts" size={24} />}
         </Grid>
@@ -275,7 +270,13 @@ function Overview(props) {
 
           {( cardsConfig['dosings'] === "1") &&
             <Grid size={12}>
-              <MediaCard key={experimentMetadata.experiment} experiment={experimentMetadata.experiment} startedAt={experimentMetadata.started_at} relabelMap={relabelMap}/>
+              <MediaCard
+                key={experimentMetadata.experiment}
+                experiment={experimentMetadata.experiment}
+                startedAt={experimentMetadata.started_at}
+                relabelMap={relabelMap}
+                assignmentHistory={assignmentHistory}
+              />
             </Grid>
           }
 

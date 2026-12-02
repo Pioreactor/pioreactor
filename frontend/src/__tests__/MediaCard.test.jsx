@@ -20,13 +20,10 @@ test("changing start time refreshes per-unit and total rates with a new cache ke
   const originalStart = "2026-03-01T12:00:00Z";
   const newStart = "2026-03-02T12:00:00Z";
   global.fetch = jest.fn(async url => {
-    if (url.endsWith("/historical_worker_assignments")) {
-      return { ok: true, json: async () => [{ pioreactor_unit: "unit1" }, { pioreactor_unit: "unit2" }] };
-    }
     const mediaRate = new URL(url, "http://localhost").searchParams.get("started_at") === newStart ? 1 : 9;
     return { ok: true, json: async () => ({ unit1: { mediaRate, altMediaRate: 0 }, all: { mediaRate, altMediaRate: 0 } }) };
   });
-  const view = startedAt => <MemoryRouter><MediaCard experiment="exp1" startedAt={startedAt} /></MemoryRouter>;
+  const view = startedAt => <MemoryRouter><MediaCard experiment="exp1" startedAt={startedAt} assignmentHistory={{ unitNames: ["unit1", "unit2"] }} /></MemoryRouter>;
   const { rerender } = render(view(originalStart));
   await waitFor(() => expect(screen.getAllByText(/9.0mL\/h/)).toHaveLength(2));
   rerender(view(newStart));
@@ -37,20 +34,17 @@ test("changing start time refreshes per-unit and total rates with a new cache ke
   expect(rateUrls[0]).not.toBe(rateUrls[1]);
 });
 
-test("includes previously assigned Pioreactors and their dosing totals in natural order", async () => {
+test("includes previously assigned Pioreactors in dosing totals", async () => {
   const subscribeToTopic = jest.fn();
   useMQTT.mockReturnValue({ client: {}, subscribeToTopic, unsubscribeFromTopic: jest.fn() });
-  global.fetch = jest.fn(async url => ({
+  global.fetch = jest.fn(async () => ({
     ok: true,
-    json: async () => url.endsWith("/historical_worker_assignments") ? [
-      { pioreactor_unit: "unit10", is_currently_assigned_to_experiment: 0 },
-      { pioreactor_unit: "unit2", is_currently_assigned_to_experiment: 1 },
-    ] : {
+    json: async () => ({
       unit10: { mediaRate: 3, altMediaRate: 1 },
       all: { mediaRate: 3, altMediaRate: 1 },
-    },
+    }),
   }));
-  render(<MemoryRouter><MediaCard experiment="exp1" startedAt="2026-03-01T12:00:00Z" relabelMap={{ unit10: "Former culture" }} /></MemoryRouter>);
+  render(<MemoryRouter><MediaCard experiment="exp1" startedAt="2026-03-01T12:00:00Z" relabelMap={{ unit10: "Former culture" }} assignmentHistory={{ unitNames: ["unit2", "unit10"] }} /></MemoryRouter>);
 
   await screen.findByRole("link", { name: "Former culture / unit10" });
   const onMessage = subscribeToTopic.mock.calls[0][1];

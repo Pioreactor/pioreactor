@@ -23,7 +23,7 @@ const { RunningProfilesProvider } = require("../providers/RunningProfilesContext
 const cards = [
   {
     name: "Dosing",
-    element: <MediaCard experiment="exp1" startedAt="2026-11-06T12:00:00Z" />,
+    element: <MediaCard experiment="exp1" startedAt="2026-11-06T12:00:00Z" assignmentHistory={{ unitNames: [] }} />,
     empty: "No Pioreactors have been assigned to this experiment.",
     loading: "Loading dosing data",
   },

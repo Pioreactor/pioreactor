@@ -1014,48 +1014,50 @@ def test_log_query_parameter_validation_returns_structured_400(
     assert payload["remediation"]
 
 
-def test_get_experiment_logs_filters_by_min_level_and_orders_by_timestamp(client) -> None:
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("/api/experiments/exp1/logs?min_level=NOTICE", ["Error event", "Warning event", "Notice event"]),
+        ("/api/logs?min_level=NOTICE&skip=1", ["Other experiment", "Warning event", "Notice event"]),
+        ("/api/logs?min_level=ERROR", ["Error event"]),
+    ],
+)
+def test_paginated_logs_filter_and_order(client: FlaskClient, path: str, expected: list[str]) -> None:
     from pioreactor.web.app import modify_app_db
 
     logs = [
-        ("2023-10-04T12:00:00Z", "Info event", "INFO"),
-        ("2023-10-04T12:01:00Z", "Notice event", "NOTICE"),
-        ("2023-10-04T12:02:00Z", "Warning event", "WARNING"),
-        ("2023-10-04T12:03:00Z", "Error event", "ERROR"),
+        ("exp1", "2023-10-04T12:00:00Z", "Info event", "INFO"),
+        ("exp1", "2023-10-04T12:01:00Z", "Notice event", "NOTICE"),
+        ("exp1", "2023-10-04T12:02:00Z", "Warning event", "WARNING"),
+        ("exp2", "2023-10-04T12:02:30Z", "Other experiment", "WARNING"),
+        ("exp1", "2023-10-04T12:03:00Z", "Error event", "ERROR"),
     ]
-    for timestamp, message, level in logs:
+    for experiment, timestamp, message, level in logs:
         modify_app_db(
             "INSERT INTO logs (experiment, pioreactor_unit, timestamp, message, source, level, task) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            ("exp1", "unit1", timestamp, message, "app", level, "app"),
+            (experiment, "unit1", timestamp, message, "app", level, "app"),
         )
 
-    response = client.get("/api/experiments/exp1/logs?min_level=NOTICE")
+    response = client.get(path)
 
     assert response.status_code == 200
-    messages = [row["message"] for row in response.get_json()]
-    assert messages[:3] == ["Error event", "Warning event", "Notice event"]
-    assert "Info event" not in messages
+    assert [row["message"] for row in response.get_json()] == expected
 
 
-def test_experiment_logs_query_uses_experiment_level_timestamp_index() -> None:
-    from pioreactor.web.api import build_experiment_logs_query
+@pytest.mark.parametrize(
+    ("experiment", "index"),
+    [(None, "idx_logs_level_timestamp_desc"), ("exp1", "logs_exp_level_timestamp_ix")],
+)
+def test_paginated_logs_use_ordered_index_ranges(app: Flask, experiment: str | None, index: str) -> None:
+    from pioreactor.web.api import build_logs_query
     from pioreactor.web.api import get_levels_for_min_level
 
-    levels = get_levels_for_min_level("NOTICE")
-    query_args = tuple(arg for level in levels for arg in ("exp1", level)) + (0,)
-    db = sqlite3.connect(":memory:")
-    db.executescript(
-        (Path(__file__).resolve().parents[3] / "packaging/shared-assets/sql/create_tables.sql").read_text()
-    )
-
-    plan = db.execute(
-        "EXPLAIN QUERY PLAN " + build_experiment_logs_query(levels),
-        query_args,
-    ).fetchall()
-
-    details = "\n".join(row[3] for row in plan)
-    assert "logs_exp_level_timestamp_ix" in details
-    assert "logs_exp_timestamp_ix" not in details
+    levels = get_levels_for_min_level("DEBUG")
+    query, params = build_logs_query(levels, 0, experiment)
+    plan = g._app_database.execute("EXPLAIN QUERY PLAN " + query, params)
+    details = "\n".join(row["detail"] for row in plan)
+    assert details.count(index) == len(levels)
+    assert "TEMP B-TREE" not in details
 
 
 @pytest.mark.parametrize(

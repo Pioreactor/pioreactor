@@ -21,47 +21,14 @@ import { useMQTT } from '../providers/MQTTContext';
 import { Link } from 'react-router';
 import { experimentPathSegment } from "../utils/url";
 import { parseBioreactorPayload } from "../utils/bioreactor";
-import { byUnit, sortNatural } from "../utils/naturalSort";
 
 
-function MediaCard({experiment, startedAt, relabelMap}) {
-  const [historicalUnits, setHistoricalUnits] = useState(null);
-  const [assignmentsError, setAssignmentsError] = useState(false);
+function MediaCard({experiment, startedAt, relabelMap, assignmentHistory}) {
+  const historicalUnits = assignmentHistory?.unitNames;
   const [throughputByUnit, setThroughputByUnit] = useState({});
   const [rates, setRates] = useState(null);
   const [ratesError, setRatesError] = useState(false);
   const {client, subscribeToTopic, unsubscribeFromTopic } = useMQTT();
-
-  useEffect(() => {
-    let isCancelled = false;
-    setHistoricalUnits(null);
-    setAssignmentsError(false);
-
-    async function getHistoricalUnits() {
-      try {
-        const response = await fetch(`/api/experiments/${experimentPathSegment(experiment)}/historical_worker_assignments`);
-        if (!response.ok) {
-          throw new Error("Failed to fetch assignment history");
-        }
-        const assignments = await response.json();
-        if (!isCancelled) {
-          setHistoricalUnits(sortNatural(assignments.map(byUnit)));
-        }
-      } catch (error) {
-        if (!isCancelled) {
-          setAssignmentsError(true);
-        }
-      }
-    }
-
-    if (experiment) {
-      getHistoricalUnits();
-    }
-
-    return () => {
-      isCancelled = true;
-    };
-  }, [experiment]);
 
   useEffect(() => {
     if (!experiment || !client) {
@@ -151,17 +118,17 @@ function MediaCard({experiment, startedAt, relabelMap}) {
           <Box sx={{ fontWeight: "fontWeightRegular" }}>Dosing</Box>
         </Typography>
 
-        {assignmentsError ? (
+        {assignmentHistory?.error ? (
           <Alert severity="error">Unable to load Pioreactor assignment history. Refresh the page to try again.</Alert>
         ) : ratesError ? (
           <Alert severity="error">Unable to load dosing rates. Refresh the page to try again.</Alert>
-        ) : historicalUnits === null || rates === null ? (
+        ) : !assignmentHistory || rates === null ? (
           <LoadingState label="Loading dosing data" />
         ) : historicalUnits.length === 0 && (
           <EmptyState>No Pioreactors have been assigned to this experiment.</EmptyState>
         )}
 
-        {!assignmentsError && !ratesError && rates && historicalUnits?.length > 0 && (
+        {!ratesError && rates && historicalUnits?.length > 0 && (
         <TableContainer sx={{ maxHeight: '300px', width: '100%', overflowY: 'auto' }}>
           <Table size="small" aria-label="media throughput">
             <TableHead>

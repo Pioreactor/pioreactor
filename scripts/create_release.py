@@ -64,6 +64,21 @@ echo "Version check passed: $current_version"
 """
 
 
+PRE_UPDATE_PREAMBLE = "#!/bin/bash\n\nset -xeu\n\nexport LC_ALL=C\n"
+PRE_UPDATE_MIN_VERSION_RE = re.compile(r'^min_version="[^"]*"$', re.MULTILINE)
+
+
+def render_pre_update_script(current: str | None, min_version: str) -> str:
+    """The version check, followed by any release-specific steps already in pre_update.sh."""
+    if current is None:
+        return PRE_UPDATE_TEMPLATE.format(min_version=min_version)
+    if PRE_UPDATE_MIN_VERSION_RE.search(current):
+        return PRE_UPDATE_MIN_VERSION_RE.sub(f'min_version="{min_version}"', current, count=1)
+    # No version check yet: put it ahead of the existing steps, without repeating their preamble.
+    steps = current.removeprefix(PRE_UPDATE_PREAMBLE).lstrip("\n")
+    return PRE_UPDATE_TEMPLATE.format(min_version=min_version) + ("\n" + steps if steps else "")
+
+
 def run_git_command(args: list[str], dry_run: bool) -> None:
     cmd = ["git"] + args
     if dry_run:
@@ -301,10 +316,10 @@ def ensure_pre_update_script(version: str, dry_run: bool) -> bool:
     upcoming = UPDATE_SCRIPTS_DIR / "upcoming"
     pre_update_path = upcoming / "pre_update.sh"
     min_version = get_minimum_required_version_for_release(version)
-    expected = PRE_UPDATE_TEMPLATE.format(min_version=min_version)
+    current = pre_update_path.read_text(encoding="utf-8") if pre_update_path.exists() else None
+    expected = render_pre_update_script(current, min_version)
 
-    if pre_update_path.exists():
-        current = pre_update_path.read_text(encoding="utf-8")
+    if current is not None:
         if current == expected:
             return False
         print(f"Updating {pre_update_path} with minimum version {min_version}")

@@ -50,6 +50,28 @@ def test_ensure_pre_update_script_uses_previous_series_floor_for_first_release(t
     assert 'min_version="26.3.0"' in contents
 
 
+def test_ensure_pre_update_script_keeps_release_specific_steps(tmp_path: Path) -> None:
+    create_release = load_create_release_module()
+    create_release.UPDATE_SCRIPTS_DIR = tmp_path
+    pre_update_path = tmp_path / "upcoming" / "pre_update.sh"
+    pre_update_path.parent.mkdir()
+    pre_update_path.write_text(
+        "#!/bin/bash\n\nset -xeu\n\nexport LC_ALL=C\n\nbash repair.sh\n", encoding="utf-8"
+    )
+
+    assert create_release.ensure_pre_update_script("26.4.0", dry_run=False) is True
+
+    contents = pre_update_path.read_text(encoding="utf-8")
+    assert contents == create_release.PRE_UPDATE_TEMPLATE.format(min_version="26.3.0") + "\nbash repair.sh\n"
+    assert create_release.ensure_pre_update_script("26.4.0", dry_run=False) is False
+
+    assert create_release.ensure_pre_update_script("26.5.0", dry_run=False) is True
+    contents = pre_update_path.read_text(encoding="utf-8")
+    assert 'min_version="26.4.0"' in contents
+    assert 'min_version="26.3.0"' not in contents
+    assert contents.endswith("\nbash repair.sh\n")
+
+
 def test_custopizer_precheck_requires_clean_and_pushed_branch(tmp_path: Path) -> None:
     create_release = load_create_release_module()
     checkout = tmp_path / "CustoPiZer"

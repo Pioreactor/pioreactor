@@ -1340,7 +1340,7 @@ function ManagePioreactorMenu({unit, isLeader, showSnackbar}){
         aria-expanded={open ? 'true' : undefined}
         onClick={handleClick}
       >
-        Manage Pioreactor <ArrowDropDownIcon/>
+        Manage<ArrowDropDownIcon/>
       </Button>
       <Menu
         id="manage-pioreactor-menu"
