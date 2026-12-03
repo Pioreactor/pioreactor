@@ -82,7 +82,7 @@ def _run_fusion_calibration_preflight() -> dict[pt.PdChannel, pt.PdAngle]:
 def _aggregate_angles(readings: structs.ODReadings) -> dict[pt.PdAngle, float]:
     by_angle: dict[pt.PdAngle, list[float]] = {}
     for reading in readings.ods.values():
-        angle = reading.angle
+        angle = cast(pt.PdAngle, reading.angle)
         if angle not in FUSION_ANGLES:
             continue
         by_angle.setdefault(angle, []).append(float(reading.od))
@@ -95,9 +95,12 @@ def _measure_fusion_standard_samples(
     repeats: int = SAMPLES_PER_STANDARD,
 ) -> list[dict[pt.PdAngle, float]]:
     from pioreactor.background_jobs.stirring import start_stirring as stirring
-    from pioreactor.background_jobs.od_reading import start_od_reading
+    from pioreactor.background_jobs.od_reading import start_photodiode_od_reading
     from itertools import cycle
 
+    from pioreactor.hardware import require_photodiodes
+
+    require_photodiodes("OD fusion calibration")
     repeats = max(1, int(repeats))
     samples: list[dict[pt.PdAngle, float]] = []
     _jitter = cycle([0.9, 1.1, 0.8, 1.2])
@@ -109,7 +112,7 @@ def _measure_fusion_standard_samples(
     ) as st:
         st.block_until_rpm_is_close_to_target(abs_tolerance=60)
 
-        with start_od_reading(
+        with start_photodiode_od_reading(
             config["od_config.photodiode_channel"],
             interval=None,
             unit=get_unit_name(),
@@ -119,11 +122,11 @@ def _measure_fusion_standard_samples(
             estimator=False,
         ) as od_reader:
             for _ in range(3):
-                od_reader.record_from_adc()
+                od_reader.record()
                 sleep(1)
 
             for i in range(repeats):
-                od_readings = od_reader.record_from_adc()
+                od_readings = od_reader.record()
                 st.set_target_rpm(rpm * next(_jitter))
                 sleep(2)
                 assert od_readings is not None

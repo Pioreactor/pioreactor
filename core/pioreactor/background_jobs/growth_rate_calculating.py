@@ -53,6 +53,7 @@ import click
 from msgspec import DecodeError
 from msgspec.json import decode
 from msgspec.json import encode as dumps
+from pioreactor import hardware
 from pioreactor import structs
 from pioreactor import types as pt
 from pioreactor import whoami
@@ -70,6 +71,8 @@ POST_DOSE_OBSERVATIONS = 2
 
 
 def _should_use_fused_od(unit: pt.Unit) -> bool:
+    if not hardware.uses_photodiodes():
+        return False
     try:
         model = whoami.get_pioreactor_model(unit)
     except Exception:
@@ -192,12 +195,12 @@ class GrowthRateCalculator(BackgroundJob):
                     yield structs.ODReadings(
                         timestamp=fused.timestamp,
                         ods={
-                            FUSED_PD_CHANNEL: structs.RawODReading(
+                            FUSED_PD_CHANNEL: structs.ODReading(
                                 timestamp=fused.timestamp,
                                 angle=FUSED_PD_ANGLE,
                                 od=fused.od_fused,
                                 channel=FUSED_PD_CHANNEL,
-                                ir_led_intensity=0.0,
+                                calibrated=1,
                             )
                         },
                     )

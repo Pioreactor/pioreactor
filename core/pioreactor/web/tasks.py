@@ -947,7 +947,8 @@ def calibration_measure_standard(
         sorted(channel_angle_map.keys()),
     )
     typed_map = {
-        cast(pt.PdChannel, channel): cast(pt.PdAngle, angle) for channel, angle in channel_angle_map.items()
+        cast(pt.PdChannel, channel): cast(pt.ObservationAngle, angle)
+        for channel, angle in channel_angle_map.items()
     }
     voltages = _measure_standard(
         rpm=rpm,
@@ -956,6 +957,16 @@ def calibration_measure_standard(
     )
     logger.debug("Finished OD standards measurement: rpm=%s", rpm)
     return {str(channel): float(voltage) for channel, voltage in voltages.items()}
+
+
+@huey.task()
+def calibration_measure_external_standard(rpm: float, experiment: str) -> dict[str, dict[str, Any]]:
+    from pioreactor.calibrations.protocols.od_standards import _measure_external_standard
+
+    logger.debug("Starting external OD standards measurement: rpm=%s", rpm)
+    signals = _measure_external_standard(rpm=rpm, experiment=experiment)
+    logger.debug("Finished external OD standards measurement: rpm=%s", rpm)
+    return signals
 
 
 @huey.task()
@@ -1135,6 +1146,14 @@ def _register_core_calibration_actions() -> None:
             ),
             "OD measurement",
             _voltages_normalizer,
+        ),
+    )
+    register_calibration_action(
+        "od_standards_measure_external",
+        lambda payload: (
+            calibration_measure_external_standard(float(payload["rpm"]), payload["experiment"]),
+            "OD measurement",
+            lambda result: {"signals": result},
         ),
     )
     register_calibration_action(

@@ -80,12 +80,15 @@ import random
 import threading
 import types
 from collections.abc import Mapping
+from collections.abc import Sequence
 from statistics import fmean
+from time import monotonic
 from time import sleep
 from time import time
 from typing import Callable
 from typing import cast
 from typing import Protocol
+from typing import Self
 from typing import TYPE_CHECKING
 
 import click
@@ -100,9 +103,14 @@ from pioreactor.background_jobs.base import BackgroundJob
 from pioreactor.background_jobs.base import LoggerMixin
 from pioreactor.config import config
 from pioreactor.logging import create_logger
+from pioreactor.od_devices import create_od_device
+from pioreactor.od_devices import od_calibration_device
+from pioreactor.od_devices import ODDevice
+from pioreactor.od_devices import PHOTODIODE_DRIVER
+from pioreactor.pubsub import Client
 from pioreactor.pubsub import publish
 from pioreactor.pubsub import QOS
-from pioreactor.states import JobState as st
+from pioreactor.structs import artifact_path_component
 from pioreactor.utils import argextrema
 from pioreactor.utils import get_running_pio_job_id
 from pioreactor.utils import local_intermittent_storage
@@ -157,19 +165,18 @@ def average_over_od_readings(*multiple_od_readings: structs.ODReadings) -> struc
             counts_by_channel[pd_channel] = counts_by_channel.get(pd_channel, 0) + 1
 
     timestamp = timing.current_utc_datetime()
-    return structs.ODReadings(
-        timestamp=timestamp,
-        ods={
-            pd_channel: structs.RawODReading(
-                timestamp=timestamp,
-                angle=reference_reading.ods[pd_channel].angle,
-                od=od_value / counts_by_channel[pd_channel],
-                channel=pd_channel,
-                ir_led_intensity=reference_reading.ods[pd_channel].ir_led_intensity,
-            )
-            for pd_channel, od_value in summed_pd_channel_to_od.items()
-        },
-    )
+    averaged: dict[pt.PdChannel, structs.ODReading] = {}
+    for channel, value in summed_pd_channel_to_od.items():
+        original = reference_reading.ods[channel]
+        mean = value / counts_by_channel[channel]
+        averaged[channel] = structs.ODReading(
+            timestamp=timestamp,
+            channel=channel,
+            od=mean,
+            angle=original.angle,
+            calibrated=original.calibrated,
+        )
+    return structs.ODReadings(timestamp=timestamp, ods=averaged)
 
 
 class ADCReader(LoggerMixin):
@@ -869,30 +876,276 @@ class NullIrLedReferenceTracker(IrLedReferenceTracker):
         return 1.0, raw_readings
 
 
+def calibrate_signal_within_recorded_range(
+    calibration_data: structs.CalibrationBase,
+    observed_signal: float,
+    warn: Callable[[str], None],
+    signal_unit: str = "",
+) -> pt.OD:
+    """Invert a signal -> OD curve, clamping signals that fall outside its recorded range.
+
+    `warn` receives a message whenever the signal was clamped; callers rate-limit it.
+    """
+    try:
+        recorded_data = calibration_data.included_recorded_data()
+        recorded_ods = recorded_data["x"]
+        recorded_signals = recorded_data["y"]
+        min_OD, max_OD = min(recorded_ods), max(recorded_ods)
+        signal_od_pairs = list(zip(recorded_signals, recorded_ods))
+        min_signal, od_at_min_signal = min(signal_od_pairs, key=lambda pair: pair[0])
+        max_signal, od_at_max_signal = max(signal_od_pairs, key=lambda pair: pair[0])
+    except ValueError:
+        # can only really occur if data is missing
+        min_OD, max_OD = 0.0, 100_000.0
+        min_signal, max_signal = 0.0, 100_000.0
+        od_at_min_signal, od_at_max_signal = min_OD, max_OD
+
+    def clamp_to_recorded_extrema() -> pt.OD:
+        if observed_signal <= min_signal:
+            return od_at_min_signal
+        elif observed_signal >= max_signal:
+            return od_at_max_signal
+        # if the observed signal lies between the smallest and largest recorded signals but the solver still says “out of
+        # domain” (e.g., non‑monotonic curve giving no valid root in-bounds), we can’t map it normally. In that unlikely situation we snap the
+        # result to whichever recorded signal end (min or max) is nearest to the observed signal, rather than picking an arbitrary side
+        return (
+            od_at_min_signal
+            if abs(observed_signal - min_signal) < abs(observed_signal - max_signal)
+            else od_at_max_signal
+        )
+
+    unit_suffix = f" {signal_unit}" if signal_unit else ""
+    signal_kind = "voltage" if signal_unit == "V" else "signal"
+    try:
+        return calibration_data.y_to_x(observed_signal, enforce_bounds=True)
+    except (
+        exc.NoSolutionsFoundError,
+        exc.SolutionBelowDomainError,
+        exc.SolutionAboveDomainError,
+    ) as error:
+        reported_od = clamp_to_recorded_extrema()
+        if isinstance(error, exc.NoSolutionsFoundError):
+            reason = "The fitted curve has no solution for this signal."
+        else:
+            above = isinstance(error, exc.SolutionAboveDomainError)
+            bound = max_OD if above else min_OD
+            direction = "above" if above else "below"
+            reason = (
+                f"The fitted curve maps this signal {direction} the calibrated OD bound of {bound:.4g} "
+                f"(fitted {signal_kind} at this bound: {calibration_data.x_to_y(bound):.4g}{unit_suffix})."
+            )
+        warn(f"Observed {observed_signal:.4g}{unit_suffix}. {reason} Reporting OD {reported_od:.4g}.")
+        return reported_od
+
+
+def photodiode_signal_scale(ir_led_intensity: float) -> str:
+    """Photodiode signals scale with IR LED intensity, so calibrations record it."""
+    return f"IR LED intensity {float(ir_led_intensity)}%"
+
+
+def photodiode_outputs(
+    channel_angle_map: Mapping[pt.PdChannel, pt.PdAngle], ir_led_intensity: float
+) -> dict[pt.PdChannel, structs.ODSignal]:
+    """Each signal PD channel is one output, named by its angle."""
+    scale = photodiode_signal_scale(ir_led_intensity)
+    return {
+        channel: structs.ODSignal(name=angle, angle=angle, scale=scale)
+        for channel, angle in channel_angle_map.items()
+    }
+
+
+def calibration_signal_scale(calibration: structs.ODCalibration | structs.ExternalODCalibration) -> str:
+    if isinstance(calibration, structs.ODCalibration):
+        return photodiode_signal_scale(calibration.ir_led_intensity)
+    return calibration.signal_scale
+
+
 class HydratedCalibrationModel:
+    """One calibration curve, ready to map a signal value to OD."""
+
     def __init__(
         self,
-        calibration_name: str,
-        calibrate_signal: Callable[[pt.Voltage], pt.OD],
-        verify_reading: Callable[[structs.ODReading], bool],
+        calibration: structs.ODCalibration | structs.ExternalODCalibration,
+        calibrate_signal: Callable[[float], pt.OD],
     ) -> None:
-        self.calibration_name = calibration_name
+        self.calibration = calibration
+        self.calibration_name = calibration.calibration_name
         self._calibrate_signal = calibrate_signal
-        self._verify_reading = verify_reading
 
-    def __call__(self, observed_voltage: pt.Voltage) -> pt.OD:
-        return self._calibrate_signal(observed_voltage)
+    def __call__(self, observed_signal: float) -> pt.OD:
+        return self._calibrate_signal(observed_signal)
 
-    def verify(self, od_reading: structs.ODReading) -> bool:
-        return self._verify_reading(od_reading)
+    def check(self, channel: pt.PdChannel, signal: structs.ODSignal) -> None:
+        """Invariant: a curve is only applied to the uncalibrated signal, on the scale it was fit on."""
+        if signal.calibrated:
+            raise exc.CalibrationError(
+                f"OD calibration `{self.calibration_name}` cannot be applied to channel {channel}: "
+                "the OD device already calibrates that output. Clear the active calibration, or the device's."
+            )
+        expected_scale = calibration_signal_scale(self.calibration)
+        if signal.scale != expected_scale:
+            raise exc.CalibrationError(
+                f"OD calibration `{self.calibration_name}` was fit on {expected_scale}, but channel {channel} "
+                f"now reads on {signal.scale}. Recalibrate, restore the previous setting, or clear the active calibration."
+            )
 
 
-class CalibrationTransformerProtocol(Protocol):
-    models: dict[pt.PdChannel, HydratedCalibrationModel]
+class ODCalibrationTransformer(LoggerMixin):
+    """Applies Pioreactor calibrations to any OD device's outputs.
 
-    def hydate_models(self, calibration_data: structs.ODCalibration | None) -> None: ...
+    Invariant: a model is bound only to a channel producing the signal its calibration
+    was fit on (same driver and signal name), and is re-checked against the channel's
+    scale on every reading.
+    """
 
-    def __call__(self, batched_readings: structs.ODReadings) -> structs.ODReadings: ...
+    _logger_name = "calibration_transformer"
+
+    def __init__(self, driver: str) -> None:
+        super().__init__()
+        self.driver = driver
+        self.models: dict[pt.PdChannel, HydratedCalibrationModel] = {}
+        self._last_bound_warning_at: float | None = None
+
+    def hydrate(
+        self, calibration: structs.CalibrationBase, outputs: Mapping[pt.PdChannel, structs.ODSignal]
+    ) -> None:
+        model = self._hydrate_model(calibration)
+        for channel in self._bind(model.calibration, outputs):
+            if channel in self.models:
+                raise ValueError(f"Calibration model for channel {channel} already hydrated.")
+            model.check(channel, outputs[channel])
+            self.models[channel] = model
+
+    def _bind(
+        self,
+        calibration: structs.ODCalibration | structs.ExternalODCalibration,
+        outputs: Mapping[pt.PdChannel, structs.ODSignal],
+    ) -> list[pt.PdChannel]:
+        if isinstance(calibration, structs.ODCalibration):
+            # Photodiode calibrations belong to the PD channel they were measured on.
+            signal = outputs.get(calibration.pd_channel)
+            if signal is None or signal.name != calibration.angle:
+                raise exc.CalibrationError(
+                    f"OD calibration `{calibration.calibration_name}` was created at {calibration.angle}° on PD channel {calibration.pd_channel}, "
+                    f"but that channel is now configured as {signal.name if signal else 'unused'} in [od_config.photodiode_channel]. "
+                    "Recalibrate, restore the configuration, or clear the active calibration."
+                )
+            return [calibration.pd_channel]
+
+        if calibration.driver != self.driver:
+            raise exc.CalibrationError(
+                f"OD calibration `{calibration.calibration_name}` was fit on the `{calibration.driver}` OD device, "
+                f"but this unit uses `{self.driver}`."
+            )
+        channels = [channel for channel, signal in outputs.items() if signal.name == calibration.signal]
+        if not channels:
+            raise exc.CalibrationError(
+                f"OD calibration `{calibration.calibration_name}` is for the `{calibration.signal}` signal, "
+                f"which the `{self.driver}` OD device is not producing."
+            )
+        return channels
+
+    def _hydrate_model(self, calibration: structs.CalibrationBase) -> HydratedCalibrationModel:
+        photodiode = self.driver == PHOTODIODE_DRIVER
+        is_photodiode_calibration = (
+            isinstance(calibration, structs.ODCalibration) and calibration.y == "Voltage"
+        )
+        is_external_calibration = isinstance(calibration, structs.ExternalODCalibration)
+        if not (is_photodiode_calibration if photodiode else is_external_calibration):
+            message = f"OD calibration `{calibration.calibration_name}` has wrong type."
+            self.logger.error(message)
+            raise exc.CalibrationError(message)
+        assert isinstance(calibration, (structs.ODCalibration, structs.ExternalODCalibration))
+
+        if calibration.curve_data_.type == "poly":
+            coefficients = calibration.curve_data_.coefficients
+            higher_order_terms = coefficients[:-1]
+            if len(higher_order_terms) == 0 or all(c == 0.0 for c in higher_order_terms):
+                self.logger.warning(
+                    "Calibration curve is y(x)=constant. This is probably wrong. Check the calibration YAML file's curve_data_."
+                )
+
+        signal_unit = "V" if photodiode else ""
+
+        def _calibrate_signal(observed_signal: float) -> pt.OD:
+            return calibrate_signal_within_recorded_range(
+                calibration, observed_signal, self._warn_about_bounds, signal_unit=signal_unit
+            )
+
+        return HydratedCalibrationModel(calibration, _calibrate_signal)
+
+    def _warn_about_bounds(self, message: str) -> None:
+        now = time()
+        if self._last_bound_warning_at is None or (now - self._last_bound_warning_at) > 300:
+            self._last_bound_warning_at = now
+            self.logger.warning(message)
+
+    def __call__(
+        self, readings: structs.ODDeviceReadings, outputs: Mapping[pt.PdChannel, structs.ODSignal]
+    ) -> tuple[dict[pt.PdChannel, structs.ODReading], dict[pt.PdChannel, structs.ODReading]]:
+        """Return (published readings, raw readings of calibrated channels)."""
+        published: dict[pt.PdChannel, structs.ODReading] = {}
+        raw: dict[pt.PdChannel, structs.ODReading] = {}
+        for channel, value in readings.values.items():
+            signal = outputs.get(channel)
+            if signal is None:
+                raise ValueError(f"OD device returned channel {channel}, which is not one of its outputs.")
+            model = self.models.get(channel)
+            if model is None:
+                published[channel] = _od_reading(
+                    readings, channel, signal, value, calibrated=signal.calibrated
+                )
+                continue
+            model.check(channel, signal)
+            raw[channel] = _od_reading(readings, channel, signal, value, calibrated=False)
+            published[channel] = _od_reading(readings, channel, signal, model(value), calibrated=True)
+        return published, raw
+
+
+def _od_reading(
+    readings: structs.ODDeviceReadings,
+    channel: pt.PdChannel,
+    signal: structs.ODSignal,
+    value: float,
+    calibrated: bool,
+) -> structs.ODReading:
+    return structs.ODReading(
+        timestamp=readings.timestamp,
+        od=value,
+        channel=channel,
+        angle=signal.angle,
+        calibrated=1 if calibrated else 0,
+    )
+
+
+type CalibrationChoice = bool | None | structs.CalibrationBase | Sequence[structs.CalibrationBase | None]
+
+
+def resolve_od_calibrations(
+    choice: CalibrationChoice, driver: str, outputs: Mapping[pt.PdChannel, structs.ODSignal]
+) -> list[structs.CalibrationBase]:
+    """True: the active calibration of each output's signal. False or None: none. Otherwise, those given."""
+    if choice is True:
+        return load_active_od_calibrations(driver, outputs)
+    if choice is False or choice is None:
+        return []
+    if isinstance(choice, structs.CalibrationBase):
+        return [choice]
+    return [item for item in choice if item is not None]
+
+
+def load_active_od_calibrations(
+    driver: str, outputs: Mapping[pt.PdChannel, structs.ODSignal]
+) -> list[structs.CalibrationBase]:
+    """One lookup per signal name: channels producing the same signal share an active calibration."""
+    from pioreactor.calibrations import load_active_calibration
+
+    calibrations: list[structs.CalibrationBase] = []
+    for name in dict.fromkeys(signal.name for signal in outputs.values()):
+        calibration = load_active_calibration(od_calibration_device(driver, name))
+        if calibration is not None:
+            calibrations.append(calibration)
+    return calibrations
 
 
 class EstimatorTransformerProtocol(Protocol):
@@ -900,7 +1153,7 @@ class EstimatorTransformerProtocol(Protocol):
 
     def hydrate_estimator(self, estimator: structs.ODFusionEstimator | None) -> None: ...
 
-    def __call__(self, raw_od_readings: structs.ODReadings) -> structs.ODFused | None: ...
+    def __call__(self, raw_od_readings: structs.PhotodiodeODReadings) -> structs.ODFused | None: ...
 
 
 class BlankTransformerProtocol(Protocol):
@@ -908,7 +1161,7 @@ class BlankTransformerProtocol(Protocol):
 
     def hydrate(self, experiment: pt.Experiment) -> None: ...
 
-    def __call__(self, od_readings: structs.ODReadings) -> structs.ODReadings: ...
+    def __call__(self, od_readings: structs.PhotodiodeODReadings) -> structs.PhotodiodeODReadings: ...
 
 
 class NullBlankTransformer(LoggerMixin, BlankTransformerProtocol):
@@ -921,7 +1174,7 @@ class NullBlankTransformer(LoggerMixin, BlankTransformerProtocol):
     def hydrate(self, experiment: pt.Experiment) -> None:
         return
 
-    def __call__(self, od_readings: structs.ODReadings) -> structs.ODReadings:
+    def __call__(self, od_readings: structs.PhotodiodeODReadings) -> structs.PhotodiodeODReadings:
         return od_readings
 
 
@@ -950,11 +1203,11 @@ class CachedBlankTransformer(LoggerMixin, BlankTransformerProtocol):
         if self.od_blank is not None:
             self.logger.debug(f"Using per-experiment OD blank correction: {self.od_blank}")
 
-    def __call__(self, od_readings: structs.ODReadings) -> structs.ODReadings:
+    def __call__(self, od_readings: structs.PhotodiodeODReadings) -> structs.PhotodiodeODReadings:
         if not self.od_blank:
             return od_readings
 
-        blank_corrected_ods: dict[pt.PdChannel, structs.ODReading] = {}
+        blank_corrected_ods: dict[pt.PdChannel, structs.RawODReading] = {}
         for channel, od_reading in od_readings.ods.items():
             blank_value = self.od_blank.get(channel, 0.0)
             blank_corrected_od = od_reading.od - blank_value
@@ -973,159 +1226,7 @@ class CachedBlankTransformer(LoggerMixin, BlankTransformerProtocol):
                 ir_led_intensity=od_reading.ir_led_intensity,
             )
 
-        return structs.ODReadings(timestamp=od_readings.timestamp, ods=blank_corrected_ods)
-
-
-class NullCalibrationTransformer(LoggerMixin, CalibrationTransformerProtocol):
-    _logger_name = "calibration_transformer"
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.models: dict[pt.PdChannel, HydratedCalibrationModel] = {}
-
-    def hydate_models(self, calibration_data: structs.ODCalibration | None) -> None:
-        return
-
-    def __call__(self, batched_readings: structs.ODReadings) -> structs.ODReadings:
-        return batched_readings
-
-
-class CachedCalibrationTransformer(LoggerMixin, CalibrationTransformerProtocol):
-    _logger_name = "calibration_transformer"
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.models: dict[pt.PdChannel, HydratedCalibrationModel] = {}
-        self._last_bound_warning_at: float | None = None
-
-    def hydate_models(self, calibration_data: structs.ODCalibration | None) -> None:
-        if calibration_data is None:
-            self.logger.debug("No calibration available for OD, skipping.")
-            return
-
-        channel = calibration_data.pd_channel
-
-        if channel in self.models:
-            raise ValueError(f"Calibration model for channel {channel} already hydrated.")
-
-        self.models[channel] = self._hydrate_model(calibration_data)
-
-    def _hydrate_model(self, calibration_data: structs.ODCalibration) -> HydratedCalibrationModel:
-        if (
-            calibration_data.y != "Voltage"
-        ):  # don't check for OD600 - we can allow other non-OD600 calibrations
-            self.logger.error(
-                f"od{calibration_data.angle} calibration `{calibration_data.calibration_name}` has wrong type."
-            )
-            raise exc.CalibrationError(
-                f"od{calibration_data.angle} calibration `{calibration_data.calibration_name}` has wrong type."
-            )
-
-        if calibration_data.curve_data_.type == "poly":
-            coefficients = calibration_data.curve_data_.coefficients
-            higher_order_terms = coefficients[:-1]
-            if len(higher_order_terms) == 0 or all(c == 0.0 for c in higher_order_terms):
-                self.logger.warning(
-                    "Calibration curve is y(x)=constant. This is probably wrong. Check the calibration YAML file's curve_data_."
-                )
-
-        def _verify(od_reading: structs.ODReading) -> bool:
-            """
-            Verify that the OD reading is within the expected bounds of the calibration.
-            """
-            if od_reading.ir_led_intensity != calibration_data.ir_led_intensity:
-                raise exc.CalibrationError(
-                    f"IR LED intensity {od_reading.ir_led_intensity} does not match calibration {calibration_data.ir_led_intensity} for channel {od_reading.channel}."
-                )
-            return True
-
-        def _calibrate_signal(observed_voltage: pt.Voltage) -> pt.OD:
-            try:
-                recorded_data = calibration_data.included_recorded_data()
-                recorded_ods = recorded_data["x"]
-                recorded_voltages = recorded_data["y"]
-                min_OD, max_OD = min(recorded_ods), max(recorded_ods)
-                voltage_od_pairs = list(zip(recorded_voltages, recorded_ods))
-                min_voltage, od_at_min_voltage = min(voltage_od_pairs, key=lambda pair: pair[0])
-                max_voltage, od_at_max_voltage = max(voltage_od_pairs, key=lambda pair: pair[0])
-            except ValueError:
-                # can only really occur if data is missing
-                min_OD, max_OD = 0.0, 100_000.0
-                min_voltage, max_voltage = 0.0, 100_000.0
-                od_at_min_voltage, od_at_max_voltage = min_OD, max_OD
-
-            def clamp_to_recorded_extrema() -> pt.OD:
-                if observed_voltage <= min_voltage:
-                    return od_at_min_voltage
-                elif observed_voltage >= max_voltage:
-                    return od_at_max_voltage
-                # if the observed voltage lies between the smallest and largest recorded voltages but the polynomial solver still says “out of
-                # domain” (e.g., non‑monotonic curve giving no valid root in-bounds), we can’t map it normally. In that unlikely situation we snap the
-                # result to whichever recorded voltage end (min or max) is nearest to the observed voltage, rather than picking an arbitrary side
-                return (
-                    od_at_min_voltage
-                    if abs(observed_voltage - min_voltage) < abs(observed_voltage - max_voltage)
-                    else od_at_max_voltage
-                )
-
-            try:
-                return calibration_data.y_to_x(observed_voltage, enforce_bounds=True)
-            except (
-                exc.NoSolutionsFoundError,
-                exc.SolutionBelowDomainError,
-                exc.SolutionAboveDomainError,
-            ) as error:
-                reported_od = clamp_to_recorded_extrema()
-                if self._should_warn_about_bounds():
-                    if isinstance(error, exc.NoSolutionsFoundError):
-                        reason = "The fitted curve has no solution for this signal."
-                    else:
-                        above = isinstance(error, exc.SolutionAboveDomainError)
-                        bound = max_OD if above else min_OD
-                        direction = "above" if above else "below"
-                        reason = (
-                            f"The fitted curve maps this signal {direction} the calibrated OD bound of {bound:.4g} "
-                            f"(fitted voltage at this bound: {calibration_data.x_to_y(bound):.4g} V)."
-                        )
-                    self.logger.warning(
-                        f"Observed {observed_voltage:.4g} V. {reason} Reporting OD {reported_od:.4g}."
-                    )
-                return reported_od
-
-        return HydratedCalibrationModel(
-            calibration_name=calibration_data.calibration_name,
-            calibrate_signal=_calibrate_signal,
-            verify_reading=_verify,
-        )
-
-    def _should_warn_about_bounds(self) -> bool:
-        now = time()
-        if self._last_bound_warning_at is None or (now - self._last_bound_warning_at) > 300:
-            self._last_bound_warning_at = now
-            return True
-        return False
-
-    def __call__(self, od_readings: structs.ODReadings) -> structs.ODReadings:
-        calibrated_od_readings = structs.ODReadings(ods={}, timestamp=od_readings.timestamp)
-        for channel in od_readings.ods:
-            if channel in self.models:  # calibration exists
-                raw_od = od_readings.ods[channel]
-
-                # check if everything is okay - blows up if not.
-                self.models[channel].verify(raw_od)
-
-                calibrated_od_readings.ods[channel] = structs.CalibratedODReading(
-                    channel=raw_od.channel,
-                    angle=raw_od.angle,
-                    timestamp=raw_od.timestamp,
-                    ir_led_intensity=raw_od.ir_led_intensity,
-                    od=self.models[channel](raw_od.od),
-                    calibration_name=self.models[channel].calibration_name,
-                )
-            else:
-                calibrated_od_readings.ods[channel] = od_readings.ods[channel]
-
-        return calibrated_od_readings
+        return structs.PhotodiodeODReadings(timestamp=od_readings.timestamp, ods=blank_corrected_ods)
 
 
 class NullEstimatorTransformer(LoggerMixin, EstimatorTransformerProtocol):
@@ -1138,7 +1239,7 @@ class NullEstimatorTransformer(LoggerMixin, EstimatorTransformerProtocol):
     def hydrate_estimator(self, estimator: structs.ODFusionEstimator | None) -> None:
         return
 
-    def __call__(self, raw_od_readings: structs.ODReadings) -> structs.ODFused | None:
+    def __call__(self, raw_od_readings: structs.PhotodiodeODReadings) -> structs.ODFused | None:
         return None
 
 
@@ -1156,7 +1257,7 @@ class CachedEstimatorTransformer(LoggerMixin, EstimatorTransformerProtocol):
             return
         self.estimator = estimator
 
-    def _verify(self, raw_od_readings: structs.ODReadings) -> None:
+    def _verify(self, raw_od_readings: structs.PhotodiodeODReadings) -> None:
         if self.estimator is None:
             return
 
@@ -1166,14 +1267,14 @@ class CachedEstimatorTransformer(LoggerMixin, EstimatorTransformerProtocol):
                     f"IR LED intensity {od_reading.ir_led_intensity} does not match estimator {self.estimator.ir_led_intensity} for channel {od_reading.channel}."
                 )
 
-    def __call__(self, raw_od_readings: structs.ODReadings) -> structs.ODFused | None:
+    def __call__(self, raw_od_readings: structs.PhotodiodeODReadings) -> structs.ODFused | None:
         if self.estimator is None:
             return None
 
         self._verify(raw_od_readings)
 
         fused_inputs: dict[pt.PdAngle, float] = {
-            reading.angle: reading.od for reading in raw_od_readings.ods.values()
+            cast(pt.PdAngle, reading.angle): reading.od for reading in raw_od_readings.ods.values()
         }
         try:
             od_fused_value = compute_fused_od(self.estimator, fused_inputs)
@@ -1221,83 +1322,19 @@ def resolve_ir_led_intensity(ir_led_intensity: float | None = None) -> float:
         ) from None
 
 
-class ODReader(BackgroundJob):
+class PhotodiodeODDevice(LoggerMixin):
+    """Host-controlled photodiode acquisition, illumination, blanking and fusion.
+
+    Implements `ODDevice`: one output per signal PD channel, named by its angle. The OD job
+    applies calibrations; fusion stays here because it combines this device's angles.
     """
-    Produce a stream of OD readings from the sensors.
 
-    Parameters
-    -----------
-    channel_angle_map: dict
-        dict of (channel: angle) pairs, ex: {1: "135", 2: "90"}
-    interval: float
-        seconds between readings. If None or 0, then don't periodically read.
-    adc_reader: ADCReader
-    ir_led_reference_tracker: IrLedReferenceTracker
-    calibration_transformer:
-    estimator_transformer:
-
-
-    Examples
-    ---------
-
-    Initializing this class will start reading in the background, if ``interval`` is not ``None``.
-
-    > od_reader = ODReader({'1': '45'}, 5)
-    > # readings will start to be published to MQTT, and the latest reading will be available as od_reader.ods
-
-    It can also be iterated over:
-
-    > od_reader = ODReader({'1': '45'}, 5)
-    > for od_reading in od_reader:
-    >    # do things...
-
-    If ``interval`` is ``None`` or 0, then users need to call ``record_from_adc`` manually.
-
-    >> od_reading = od_reader.record_from_adc()
-
-    """
+    # Borrowed from ODReader before start(); the job owns its lifecycle.
+    pub_client: Client
+    raw_readings: structs.PhotodiodeODReadings | None = None
+    od_fused: structs.ODFused | None = None
 
     job_name = "od_reading"
-    published_settings = {
-        "first_od_obs_time": {"datatype": "float", "settable": False},
-        "ir_led_intensity": {"datatype": "float", "settable": True, "unit": "%"},
-        "interval": {"datatype": "float", "settable": True, "unit": "s"},
-        "relative_intensity_of_ir_led": {"datatype": "json", "settable": False, "retain": False},
-        "ods": {"datatype": "ODReadings", "settable": False},
-        "od1": {"datatype": "ODReading", "settable": False, "retain": False},
-        "od2": {"datatype": "ODReading", "settable": False, "retain": False},
-        "od3": {"datatype": "ODReading", "settable": False, "retain": False},
-        "od4": {"datatype": "ODReading", "settable": False, "retain": False},
-        # below are only used if a calibration is used
-        "raw_od1": {"datatype": "RawODReading", "settable": False, "retain": False},
-        "raw_od2": {"datatype": "RawODReading", "settable": False, "retain": False},
-        "raw_od3": {"datatype": "RawODReading", "settable": False, "retain": False},
-        "raw_od4": {"datatype": "RawODReading", "settable": False, "retain": False},
-        "calibrated_od1": {"datatype": "CalibratedODReading", "settable": False, "retain": False},
-        "calibrated_od2": {"datatype": "CalibratedODReading", "settable": False, "retain": False},
-        "calibrated_od3": {"datatype": "CalibratedODReading", "settable": False, "retain": False},
-        "calibrated_od4": {"datatype": "CalibratedODReading", "settable": False, "retain": False},
-        # below are used if a sensor fusion is used
-        "od_fused": {"datatype": "ODFused", "settable": False},
-    }
-
-    _pre_read: list[Callable] = []
-    _post_read: list[Callable] = []
-    od1: structs.ODReading | None = None
-    od2: structs.ODReading | None = None
-    od3: structs.ODReading | None = None
-    od4: structs.ODReading | None = None
-    ods: structs.ODReadings | None = None
-    od_fused: structs.ODFused | None = None
-    raw_od1: structs.RawODReading | None = None
-    raw_od2: structs.RawODReading | None = None
-    raw_od3: structs.RawODReading | None = None
-    raw_od4: structs.RawODReading | None = None
-    calibrated_od1: structs.CalibratedODReading | None = None
-    calibrated_od2: structs.CalibratedODReading | None = None
-    calibrated_od3: structs.CalibratedODReading | None = None
-    calibrated_od4: structs.CalibratedODReading | None = None
-    record_from_adc_timer: timing.RepeatedTimer
 
     def __init__(
         self,
@@ -1308,17 +1345,19 @@ class ODReader(BackgroundJob):
         experiment: pt.Experiment,
         ir_led_reference_tracker: IrLedReferenceTracker | None = None,
         blank_transformer: BlankTransformerProtocol | None = None,
-        calibration_transformer: CalibrationTransformerProtocol | None = None,
         estimator_transformer: EstimatorTransformerProtocol | None = None,
         ir_led_intensity: float | None = None,
     ) -> None:
-        super(ODReader, self).__init__(unit=unit, experiment=experiment)
+        self.unit = unit
+        self.experiment = experiment
+        super().__init__()
+        self._logger = create_logger("od_reading", unit=unit, experiment=experiment)
+        self.initialized = False
 
         if len(channel_angle_map) == 0:
             self.logger.error(
                 "Need to supply a signal channel. Check `[od_config.photodiode_channel]` in your config."
             )
-            self.clean_up()
             raise ValueError(
                 "Need to supply a signal channel. Check `[od_config.photodiode_channel]` in your config."
             )
@@ -1337,12 +1376,6 @@ class ODReader(BackgroundJob):
         else:
             self.blank_transformer = blank_transformer  # type: ignore
 
-        if calibration_transformer is None:
-            self.logger.debug("Not using any calibration.")
-            self.calibration_transformer = NullCalibrationTransformer()
-        else:
-            self.calibration_transformer = calibration_transformer  # type: ignore
-
         if estimator_transformer is None:
             self.logger.debug("Not using any estimator.")
             self.estimator_transformer = NullEstimatorTransformer()
@@ -1351,37 +1384,18 @@ class ODReader(BackgroundJob):
 
         self.adc_reader.add_external_logger(self.logger)
         self.blank_transformer.add_external_logger(self.logger)
-        self.calibration_transformer.add_external_logger(self.logger)
         self.ir_led_reference_transformer.add_external_logger(self.logger)
         self.estimator_transformer.add_external_logger(self.logger)
 
         self.channel_angle_map = channel_angle_map
         self.blank_transformer.hydrate(experiment)
 
-        calibration_status = "none"
-        if isinstance(self.calibration_transformer, CachedCalibrationTransformer):
-            configured_channels = sorted(self.channel_angle_map.keys(), key=int)
-            used_calibrations: list[str] = []
-            for channel in configured_channels:
-                model = self.calibration_transformer.models.get(channel)
-                if model is None:
-                    continue
-                used_calibrations.append(
-                    f"{model.calibration_name} (pd{channel}@{self.channel_angle_map[channel]})"
-                )
-
-            if used_calibrations:
-                calibration_status = ", ".join(used_calibrations)
-
         estimator_status = "none"
         if isinstance(self.estimator_transformer, CachedEstimatorTransformer):
             if self.estimator_transformer.estimator is not None:
                 estimator_status = self.estimator_transformer.estimator.estimator_name
 
-        self.logger.debug(f"OD setup: calibrations={calibration_status}; estimator={estimator_status}.")
-
-        self.first_od_obs_time: float | None = None
-        self._set_for_iterating = threading.Event()
+        self.logger.debug(f"OD setup: estimator={estimator_status}.")
 
         self.ir_channel: pt.LedChannel = self._get_ir_led_channel_from_configuration()
 
@@ -1398,12 +1412,17 @@ class ODReader(BackgroundJob):
 
         if not hardware.is_HAT_present():
             self.logger.error("Pioreactor HAT must be present.")
-            self.clean_up()
             raise exc.HardwareNotFoundError("Pioreactor HAT must be present.")
 
-        self.pre_read_callbacks = self._prepare_pre_callbacks()
-        self.post_read_callbacks = self._prepare_post_callbacks()
+        self.set_interval(interval)
 
+    @property
+    def outputs(self) -> dict[pt.PdChannel, structs.ODSignal]:
+        return photodiode_outputs(self.channel_angle_map, self.ir_led_intensity)
+
+    def start(self) -> None:
+        if self.initialized:
+            return
         # Invariant: OD owns every LED before its first temporary write and keeps ownership until IR is off.
         with led_utils.lock_leds_temporarily([self.ir_channel, *self.non_ir_led_channels]) as lock_owner:
             try:
@@ -1435,46 +1454,343 @@ class ODReader(BackgroundJob):
                 # IR's only valid idle state is off. Keep ownership until this write is attempted.
                 self.stop_ir_led(lock_owner)
 
-        self.set_interval(interval)
+        self.initialized = True
 
-        self.logger.debug(
-            f"Starting od_reading with PD channels {channel_angle_map}, with IR LED intensity {self.ir_led_intensity}% from channel {self.ir_channel}"
-            + (f" every {self.interval} seconds." if self.interval else ".")
+    @property
+    def ir_led_on_and_rest_off_state(self) -> dict[pt.LedChannel, pt.LedIntensityValue]:
+        if config.getboolean("od_reading.config", "turn_off_leds_during_reading", fallback="True"):
+            return {
+                channel: (self.ir_led_intensity if channel == self.ir_channel else 0.0)
+                for channel in led_utils.ALL_LED_CHANNELS
+            }
+        else:
+            return {self.ir_channel: self.ir_led_intensity}
+
+    def start_ir_led(self, lock_owner: str | None = None) -> None:
+        r = led_utils.led_intensity(
+            {self.ir_channel: self.ir_led_intensity},
+            unit=self.unit,
+            experiment=self.experiment,
+            source_of_event=self.job_name,
+            pubsub_client=self.pub_client,
+            verbose=False,
+            lock_owner=lock_owner,
+        )
+        if not r:
+            raise exc.HardwareNotFoundError("IR LED could not be started. Stopping OD reading.")
+
+        return
+
+    def stop_ir_led(self, lock_owner: str | None = None) -> None:
+        led_utils.led_intensity(
+            {self.ir_channel: 0.0},
+            unit=self.unit,
+            experiment=self.experiment,
+            source_of_event=self.job_name,
+            pubsub_client=self.pub_client,
+            verbose=False,
+            lock_owner=lock_owner,
+        )
+
+    def _get_ir_led_channel_from_configuration(self) -> pt.LedChannel:
+        try:
+            return cast(pt.LedChannel, config.get("leds_reverse", IR_keyword))
+        except Exception:
+            self.logger.error(
+                """`leds` section must contain `IR` value. Ex:
+        [leds]
+        A=IR
+            """
+            )
+            raise KeyError("`IR` value not found in section.")
+
+    def _read_from_adc(self) -> structs.PhotodiodeODReadings:
+        """
+        Read from the ADC. This function normalizes by the IR ref.
+
+        Note
+        -----
+        The IR LED needs to be turned on for this function to report accurate OD signals.
+        """
+        raw_pd_readings = self.adc_reader.take_reading()
+
+        ref_reading, raw_pd_readings = self.ir_led_reference_transformer.pop_reference_reading(
+            raw_pd_readings
+        )
+        is_stable = self.ir_led_reference_transformer.update(ref_reading)
+        if not is_stable:
+            publish(
+                f"pioreactor/{self.unit}/{self.experiment}/dosing_automation/$state/set",
+                "sleeping",
+                qos=QOS.AT_LEAST_ONCE,
+            )
+
+        ts = timing.current_utc_datetime()
+        raw_od_readings = structs.PhotodiodeODReadings(
+            timestamp=ts,
+            ods={
+                pd: structs.RawODReading(
+                    od=self.ir_led_reference_transformer.transform(raw_pd_reading.reading),
+                    ir_led_intensity=self.ir_led_intensity,
+                    angle=self.channel_angle_map[pd],
+                    channel=pd,
+                    timestamp=ts,
+                )
+                for pd, raw_pd_reading in raw_pd_readings.items()
+            },
+        )
+
+        return raw_od_readings
+
+    def read(self) -> structs.ODDeviceReadings:
+        self.raw_readings = None
+        # OD owns all LED writes through measurement and restoration. Unlocking before IR-off would
+        # let a camera cleanup overwrite OD illumination or leave IR in a non-idle state.
+        with led_utils.lock_leds_temporarily([self.ir_channel, *self.non_ir_led_channels]) as lock_owner:
+            try:
+                with led_utils.change_leds_intensities_temporarily(
+                    desired_state=self.ir_led_on_and_rest_off_state,
+                    unit=self.unit,
+                    experiment=self.experiment,
+                    source_of_event=self.job_name,
+                    pubsub_client=self.pub_client,
+                    verbose=False,
+                    lock_owner=lock_owner,
+                ):
+                    if not (getattr(self.adc_reader, "fake_data", False) or whoami.is_testing_env()):
+                        sleep(
+                            config.getfloat(
+                                "od_reading.config", "duration_between_led_off_and_od_reading", fallback=0.125
+                            )
+                        )
+                    raw_od_readings = self._read_from_adc()
+                    raw_od_readings = self.blank_transformer(raw_od_readings)
+            finally:
+                # Release the lock only after OD has forced its illumination off.
+                self.stop_ir_led(lock_owner)
+
+        self.raw_readings = raw_od_readings
+        try:
+            self.od_fused = self.estimator_transformer(raw_od_readings)
+        except (exc.CalibrationError, exc.EstimatorError) as error:
+            self.logger.error(f"Error in estimator transformer: {error}")
+            self.od_fused = None
+        return structs.ODDeviceReadings(
+            timestamp=raw_od_readings.timestamp,
+            values={channel: reading.od for channel, reading in raw_od_readings.ods.items()},
         )
 
     def set_interval(self, interval: float | None) -> None:
-        if (interval is not None) and interval <= 0:
-            raise ValueError("interval must be positive or None")
-
-        self.interval = interval
         self.ir_led_reference_transformer.set_interval(interval)
 
-        if self.interval is not None:
-            if self.interval <= 1.0:
-                self.logger.warning(
-                    f"Recommended to have the interval between readings be larger than 1.0 sec. Currently {self.interval} sec."
-                )
+    def pause(self) -> None:
+        self.stop_ir_led()
 
-            if hasattr(self, "record_from_adc_timer"):
-                # cancel any existing one
-                self.record_from_adc_timer.cancel()
+    def close(self) -> None:
+        self.pause()
 
-            self.record_from_adc_timer = timing.RepeatedTimer(
-                self.interval,
-                self.record_from_adc,
-                job_name=self.job_name,
-                run_immediately=True,
-                logger=self.logger,
+
+class ODReader[DeviceT: ODDevice](BackgroundJob):
+    """Schedule a device, calibrate its outputs and publish them through the native OD activity.
+
+    calibration=True applies the active calibration of each output's signal, False publishes
+    the device's own values, and explicit calibrations are applied instead of the active ones.
+    """
+
+    job_name = "od_reading"
+    published_settings = {
+        "interval": {"datatype": "float", "settable": True, "unit": "s"},
+        "ods": {"datatype": "ODReadings", "settable": False},
+        # per-channel samples are live only; `ods` is the retained aggregate
+        "od1": {"datatype": "ODReading", "settable": False, "retain": False},
+        "od2": {"datatype": "ODReading", "settable": False, "retain": False},
+        "od3": {"datatype": "ODReading", "settable": False, "retain": False},
+        "od4": {"datatype": "ODReading", "settable": False, "retain": False},
+        # the uncalibrated signal of each calibrated channel
+        "raw_od1": {"datatype": "ODReading", "settable": False, "retain": False},
+        "raw_od2": {"datatype": "ODReading", "settable": False, "retain": False},
+        "raw_od3": {"datatype": "ODReading", "settable": False, "retain": False},
+        "raw_od4": {"datatype": "ODReading", "settable": False, "retain": False},
+        "source": {"datatype": "string", "settable": False},
+        "acquisition": {"datatype": "string", "settable": False},
+    }
+    ods: structs.ODReadings | None = None
+    record_timer: timing.RepeatedTimer
+
+    _pre_read: list[Callable] = []
+    _post_read: list[Callable] = []
+
+    def __init__(
+        self,
+        device_factory: Callable[[], DeviceT],
+        unit: str,
+        experiment: str,
+        interval: float | None,
+        driver: str,
+        calibration: CalibrationChoice = True,
+    ) -> None:
+        super().__init__(unit=unit, experiment=experiment)
+        self._lock = threading.RLock()
+        self._set_for_iterating = threading.Event()
+        for channel in ("1", "2", "3", "4"):
+            setattr(self, f"od{channel}", None)
+            setattr(self, f"raw_od{channel}", None)
+        self.source = driver
+        self.calibration_transformer = ODCalibrationTransformer(driver)
+        self.calibration_transformer.add_external_logger(self.logger)
+        self.device: DeviceT = device_factory()
+        self.pre_read_callbacks = self._prepare_pre_callbacks()
+        self.post_read_callbacks = self._prepare_post_callbacks()
+        # Outputs are declared at construction, so a calibration mismatch fails before acquisition starts.
+        self.hydrate_calibrations(calibration)
+        self.initialize_device()
+        self.set_interval(interval)
+
+    def initialize_device(self) -> None:
+        raise NotImplementedError
+
+    def hydrate_calibrations(self, calibration: CalibrationChoice) -> None:
+        outputs = self.device.outputs
+        for channel, signal in outputs.items():
+            artifact_path_component(od_calibration_device(self.source, signal.name), "signal name")
+            if channel not in ("1", "2", "3", "4"):
+                raise ValueError(f"OD device output channel {channel!r} must be one of 1, 2, 3, 4.")
+
+        try:
+            for item in resolve_od_calibrations(calibration, self.source, outputs):
+                self.calibration_transformer.hydrate(item, outputs)
+        except exc.CalibrationError as error:
+            self.logger.error(str(error))
+            raise
+
+        used = [
+            f"{model.calibration_name} (channel {channel}, {outputs[channel].name})"
+            for channel, model in sorted(self.calibration_transformer.models.items())
+        ]
+        self.logger.debug(f"OD setup: calibrations={', '.join(used) or 'none'}.")
+
+    def set_interval(self, interval: float | None) -> None:
+        if interval is not None and (not math.isfinite(interval) or interval <= 0):
+            raise ValueError("interval must be positive or None")
+        self.interval = interval
+        if hasattr(self, "record_timer"):
+            self.record_timer.cancel()
+        if interval is None:
+            return
+        if interval <= 1.0:
+            self.logger.warning(
+                f"Recommended to have the interval between readings be larger than 1.0 sec. Currently {interval} sec."
             )
-            # Preserve sleep before starting the thread, including its immediate first callback.
-            if self.state == self.SLEEPING:
-                self.record_from_adc_timer.pause()
-            self.record_from_adc_timer.start()
+        self.record_timer = timing.RepeatedTimer(
+            interval,
+            self.record,
+            job_name=self.job_name,
+            run_immediately=True,
+            logger=self.logger,
+        )
+        if self.state == self.SLEEPING:
+            self.record_timer.pause()
+        self.record_timer.start()
 
-        else:
-            if hasattr(self, "record_from_adc_timer"):
-                # cancel any existing one
-                self.record_from_adc_timer.cancel()
+    def record(self) -> structs.ODReadings | None:
+        """Acquire and publish a fresh batch from the selected device."""
+        with self._lock:
+            if self.device is None or self.state in (self.SLEEPING, self.DISCONNECTED, self.LOST):
+                return None
+            self.before_read()
+            readings = None
+            try:
+                readings = self._acquire_readings()
+                if readings is None:
+                    return None
+                self.ods = readings
+                for channel, observation in readings.ods.items():
+                    setattr(self, f"od{channel}", observation)
+                return readings
+            finally:
+                self.after_read(readings)
+                if readings is not None:
+                    self._unblock_internal_event()
+
+    def _acquire_readings(self) -> structs.ODReadings | None:
+        device_readings = self.device.read()
+        if device_readings is None:
+            return None
+        outputs = self.device.outputs
+        try:
+            published, raw = self.calibration_transformer(device_readings, outputs)
+        except exc.CalibrationError as error:
+            # Consumers must not keep observing the previous batch's calibrated values.
+            self.ods = None
+            for channel, value in device_readings.values.items():
+                setattr(self, f"od{channel}", None)
+                if channel in self.calibration_transformer.models:
+                    raw_reading = _od_reading(device_readings, channel, outputs[channel], value, False)
+                    setattr(self, f"raw_od{channel}", raw_reading)
+            self.logger.error(f"Error in calibration transformer: {error}")
+            raise
+        for channel, raw_reading in raw.items():
+            setattr(self, f"raw_od{channel}", raw_reading)
+        return structs.ODReadings(timestamp=device_readings.timestamp, ods=published)
+
+    def snapshot(self, timeout: float = 60.0) -> structs.ODReadings:
+        deadline = monotonic() + timeout
+        while self.state not in (self.DISCONNECTED, self.LOST) and monotonic() < deadline:
+            readings = self.record()
+            if readings is not None:
+                return readings
+            sleep(0.1)
+        raise TimeoutError("OD device did not produce a measurement within the snapshot timeout.")
+
+    def _unblock_internal_event(self) -> None:
+        if self.state == self.READY:
+            self._set_for_iterating.set()
+
+    def __iter__(self) -> Self:
+        return self
+
+    def __next__(self) -> structs.ODReadings:
+        while self._set_for_iterating.wait():
+            self._set_for_iterating.clear()
+            if self.ods is not None:
+                return self.ods
+        raise StopIteration
+
+    def on_sleeping(self) -> None:
+        if hasattr(self, "record_timer"):
+            self.record_timer.pause()
+        with self._lock:
+            if self.device is not None:
+                self.device.pause()
+
+    def on_sleeping_to_ready(self) -> None:
+        with self._lock:
+            if self.device is not None:
+                self.device.start()
+        if hasattr(self, "record_timer"):
+            self.record_timer.unpause()
+
+    def on_disconnected(self) -> None:
+        if hasattr(self, "record_timer"):
+            self.record_timer.cancel()
+        device = getattr(self, "device", None)
+        if device is not None:
+            with self._lock:
+                device.close()
+
+    def before_read(self) -> None:
+        for callback in self.pre_read_callbacks:
+            try:
+                callback()
+            except Exception:
+                self.logger.debug("Error in pre-read callback", exc_info=True)
+
+    def after_read(self, readings: structs.ODReadings | None) -> None:
+        for callback in self.post_read_callbacks:
+            try:
+                callback(readings)
+            except Exception:
+                self.logger.debug("Error in post-read callback", exc_info=True)
 
     def _prepare_post_callbacks(self) -> list[Callable]:
         callbacks: list[Callable] = []
@@ -1502,211 +1818,71 @@ class ODReader(BackgroundJob):
     def add_post_read_callback(cls, function: Callable) -> None:
         cls._post_read.append(function)
 
-    @property
-    def ir_led_on_and_rest_off_state(self) -> dict[pt.LedChannel, pt.LedIntensityValue]:
-        if config.getboolean("od_reading.config", "turn_off_leds_during_reading", fallback="True"):
-            return {
-                channel: (self.ir_led_intensity if channel == self.ir_channel else 0.0)
-                for channel in led_utils.ALL_LED_CHANNELS
-            }
-        else:
-            return {self.ir_channel: self.ir_led_intensity}
 
-    def _clear_od_fused_if_present(self) -> None:
-        if self.od_fused is None:
-            return
+class ExternalODReader(ODReader[ODDevice]):
+    """A plugin device that acquires on its own; the job polls for its latest reading."""
 
-        self.od_fused = None
+    def initialize_device(self) -> None:
+        self.acquisition = "continuous"
+        self.device.start()
 
-    def record_from_adc(self) -> structs.ODReadings | None:
-        """
-        Take a recording of the current OD of the culture.
 
-        """
+class PhotodiodeODReader(ODReader[PhotodiodeODDevice]):
+    """Photodiode settings and diagnostics around the shared OD job lifecycle."""
+
+    first_od_obs_time: float | None = None
+    od_fused: structs.ODFused | None = None
+
+    photodiode_settings: dict[str, pt.PublishableSetting] = {
+        "ir_led_intensity": {"datatype": "float", "settable": True, "unit": "%"},
+        "relative_intensity_of_ir_led": {"datatype": "json", "settable": False, "retain": False},
+        # below are used if a sensor fusion is used
+        "od_fused": {"datatype": "ODFused", "settable": False},
+    }
+
+    def initialize_device(self) -> None:
+        self.device.pub_client = self.pub_client
+        self.acquisition = "scheduled"
+        self.add_to_published_settings("first_od_obs_time", {"datatype": "float", "settable": False})
+        for name, settings in self.photodiode_settings.items():
+            self.add_to_published_settings(name, settings)
+        self.device.start()
+        self.ir_led_intensity = self.device.ir_led_intensity
+
+    def __init__(
+        self,
+        device_factory: Callable[[], PhotodiodeODDevice],
+        unit: str,
+        experiment: str,
+        interval: float | None,
+        calibration: CalibrationChoice = True,
+    ) -> None:
+        super().__init__(device_factory, unit, experiment, interval, PHOTODIODE_DRIVER, calibration)
+
+    def set_interval(self, interval: float | None) -> None:
+        if interval is not None and (not math.isfinite(interval) or interval <= 0):
+            raise ValueError("interval must be positive or None")
+        self.device.set_interval(interval)
+        super().set_interval(interval)
+
+    def before_read(self) -> None:
         if self.first_od_obs_time is None:
             self.first_od_obs_time = time()
+        super().before_read()
 
-        for pre_function in self.pre_read_callbacks:
-            try:
-                pre_function()
-            except Exception:
-                self.logger.debug(f"Error in pre_function={pre_function.__name__}.", exc_info=True)
+    def after_read(self, readings: structs.ODReadings | None) -> None:
+        super().after_read(readings)
+        self._log_relative_intensity_of_ir_led()
 
-        # OD owns all LED writes through measurement and restoration. Unlocking before IR-off would
-        # let a camera cleanup overwrite OD illumination or leave IR in a non-idle state.
-        with led_utils.lock_leds_temporarily([self.ir_channel, *self.non_ir_led_channels]) as lock_owner:
-            try:
-                with led_utils.change_leds_intensities_temporarily(
-                    desired_state=self.ir_led_on_and_rest_off_state,
-                    unit=self.unit,
-                    experiment=self.experiment,
-                    source_of_event=self.job_name,
-                    pubsub_client=self.pub_client,
-                    verbose=False,
-                    lock_owner=lock_owner,
-                ):
-                    if not (getattr(self.adc_reader, "fake_data", False) or whoami.is_testing_env()):
-                        sleep(
-                            config.getfloat(
-                                "od_reading.config", "duration_between_led_off_and_od_reading", fallback=0.125
-                            )
-                        )
-                    raw_od_readings = self._read_from_adc()
-                    raw_od_readings = self.blank_transformer(raw_od_readings)
-            finally:
-                # Release the lock only after OD has forced its illumination off.
-                self.stop_ir_led(lock_owner)
+    def _acquire_readings(self) -> structs.ODReadings | None:
+        readings = super()._acquire_readings()
+        if self.device.od_fused is not None or self.od_fused is not None:
+            self.od_fused = self.device.od_fused
+        return readings
 
-        try:
-            od_readings = self.calibration_transformer(raw_od_readings)
-        except (exc.NoSolutionsFoundError, exc.CalibrationError, ValueError) as e:
-            # some calibration error occurred
-            od_readings = None
-            self.ods = None
-
-            # Preserve the fresh raw readings, but clear the calibrated outputs so
-            # consumers do not keep observing the previous successful batch.
-            for channel, _ in self.channel_angle_map.items():
-                setattr(self, f"od{channel}", None)
-                setattr(self, f"calibrated_od{channel}", None)
-                setattr(self, f"raw_od{channel}", raw_od_readings.ods[channel])
-
-            self.logger.error(f"Error in calibration transformer: {e}")
-            raise e
-        else:
-            # happy path
-            assert od_readings is not None
-            self.ods = od_readings
-            for channel, _ in self.channel_angle_map.items():
-                setattr(self, f"od{channel}", od_readings.ods[channel])
-                if isinstance(od_readings.ods[channel], structs.CalibratedODReading):
-                    setattr(self, f"raw_od{channel}", raw_od_readings.ods[channel])
-                    setattr(self, f"calibrated_od{channel}", od_readings.ods[channel])
-
-            try:
-                fused_od = self.estimator_transformer(raw_od_readings)
-            except (exc.CalibrationError, exc.EstimatorError) as e:
-                self.logger.error(f"Error in estimator transformer: {e}")
-                self._clear_od_fused_if_present()
-            else:
-                if fused_od is not None:
-                    self.od_fused = fused_od
-                else:
-                    self._clear_od_fused_if_present()
-
-        finally:
-            for post_function in self.post_read_callbacks:
-                try:
-                    post_function(od_readings)
-                except Exception:
-                    self.logger.debug(f"Error in post_function={post_function.__name__}.", exc_info=True)
-
-            self._log_relative_intensity_of_ir_led()
-            self._unblock_internal_event()
-
-        return od_readings
-
-    def start_ir_led(self, lock_owner: str | None = None) -> None:
-        r = led_utils.led_intensity(
-            {self.ir_channel: self.ir_led_intensity},
-            unit=self.unit,
-            experiment=self.experiment,
-            source_of_event=self.job_name,
-            pubsub_client=self.pub_client,
-            verbose=False,
-            lock_owner=lock_owner,
-        )
-        if not r:
-            self.clean_up()
-            raise exc.HardwareNotFoundError("IR LED could not be started. Stopping OD reading.")
-
-        return
-
-    def stop_ir_led(self, lock_owner: str | None = None) -> None:
-        led_utils.led_intensity(
-            {self.ir_channel: 0.0},
-            unit=self.unit,
-            experiment=self.experiment,
-            source_of_event=self.job_name,
-            pubsub_client=self.pub_client,
-            verbose=False,
-            lock_owner=lock_owner,
-        )
-
-    ###########
-    # Private
-    ############
-
-    def on_sleeping(self) -> None:
-        if hasattr(self, "record_from_adc_timer"):
-            self.record_from_adc_timer.pause()
-
-    def on_sleeping_to_ready(self) -> None:
-        if hasattr(self, "record_from_adc_timer"):
-            self.record_from_adc_timer.unpause()
-
-    def on_disconnected(self) -> None:
-        try:
-            self.record_from_adc_timer.cancel()
-        except Exception:
-            pass
-
-        # turn off the LED after we have take our last ADC reading..
-        try:
-            self.stop_ir_led()
-        except Exception:
-            pass
-
-    def _get_ir_led_channel_from_configuration(self) -> pt.LedChannel:
-        try:
-            return cast(pt.LedChannel, config.get("leds_reverse", IR_keyword))
-        except Exception:
-            self.logger.error(
-                """`leds` section must contain `IR` value. Ex:
-        [leds]
-        A=IR
-            """
-            )
-            self.clean_up()
-            raise KeyError("`IR` value not found in section.")
-
-    def _read_from_adc(self) -> structs.ODReadings:
-        """
-        Read from the ADC. This function normalizes by the IR ref.
-
-        Note
-        -----
-        The IR LED needs to be turned on for this function to report accurate OD signals.
-        """
-        raw_pd_readings = self.adc_reader.take_reading()
-
-        ref_reading, raw_pd_readings = self.ir_led_reference_transformer.pop_reference_reading(
-            raw_pd_readings
-        )
-        is_stable = self.ir_led_reference_transformer.update(ref_reading)
-        if not is_stable:
-            self.publish(
-                f"pioreactor/{self.unit}/{self.experiment}/dosing_automation/$state/set",
-                self.SLEEPING,
-                qos=QOS.AT_LEAST_ONCE,
-            )
-
-        ts = timing.current_utc_datetime()
-        raw_od_readings = structs.ODReadings(
-            timestamp=ts,
-            ods={
-                pd: structs.RawODReading(
-                    od=self.ir_led_reference_transformer.transform(raw_pd_reading.reading),
-                    ir_led_intensity=self.ir_led_intensity,
-                    angle=self.channel_angle_map[pd],
-                    channel=pd,
-                    timestamp=ts,
-                )
-                for pd, raw_pd_reading in raw_pd_readings.items()
-            },
-        )
-
-        return raw_od_readings
+    def set_ir_led_intensity(self, value: float) -> None:
+        self.device.ir_led_intensity = value
+        self.ir_led_intensity = value
 
     def _log_relative_intensity_of_ir_led(self) -> None:
         if random.random() <= config.getfloat(
@@ -1714,25 +1890,9 @@ class ODReader(BackgroundJob):
         ):
             self.relative_intensity_of_ir_led = {
                 # represents the relative intensity of the LED.
-                "relative_intensity_of_ir_led": 1 / self.ir_led_reference_transformer.transform(1.0),
+                "relative_intensity_of_ir_led": 1 / self.device.ir_led_reference_transformer.transform(1.0),
                 "timestamp": timing.current_utc_datetime(),
             }
-
-    def _unblock_internal_event(self) -> None:
-        if self.state is not st.READY:
-            return
-
-        self._set_for_iterating.set()
-
-    def __iter__(self) -> "ODReader":
-        return self
-
-    def __next__(self) -> structs.ODReadings:
-        while self._set_for_iterating.wait():
-            self._set_for_iterating.clear()
-            if self.ods is not None:
-                return self.ods
-        assert False  # we never reach here - this is to silence mypy
 
 
 def find_ir_led_reference(channels: Mapping[str, str | None]) -> pt.PdChannel | None:
@@ -1767,32 +1927,87 @@ def create_channel_angle_map(
 
 
 def start_od_reading(
+    *,
+    interval: float | None = None,
+    unit: pt.Unit | None = None,
+    experiment: pt.Experiment | None = None,
+) -> ODReader:
+    """Start this unit's configured OD hardware with its normal processing defaults.
+
+    interval=None leaves acquisition unscheduled, for record() or snapshot().
+    """
+    unit = unit or whoami.get_unit_name()
+    experiment = experiment or whoami.get_assigned_experiment_name(unit)
+    od_hardware = hardware.get_od_hardware_config()
+    if od_hardware.driver == "photodiodes":
+        return start_photodiode_od_reading(
+            dict(config.items("od_config.photodiode_channel")),
+            interval=interval,
+            unit=unit,
+            experiment=experiment,
+            fake_data=whoami.is_testing_env(),
+            penalizer=(
+                config.getfloat("od_reading.config", "smoothing_penalizer", fallback=3.0) / interval
+                if interval is not None and interval > 0
+                else 0.0
+            ),
+        )
+
+    return start_external_od_reading(interval=interval, unit=unit, experiment=experiment)
+
+
+def start_external_od_reading(
+    *,
+    interval: float | None = None,
+    unit: pt.Unit | None = None,
+    experiment: pt.Experiment | None = None,
+    calibration: CalibrationChoice = True,
+) -> ExternalODReader:
+    """Start the external OD device selected in od.yaml.
+
+    calibration=False publishes the device's own values, which is what calibration protocols measure.
+    """
+    od_hardware = hardware.get_od_hardware_config()
+    if od_hardware.driver == PHOTODIODE_DRIVER:
+        raise exc.HardwareError("External OD acquisition requires an external driver in od.yaml.")
+
+    maybe_job_id = get_running_pio_job_id("od_reading")
+    if maybe_job_id is not None:
+        raise exc.JobPresentError(f"od_reading is already running (job_id={maybe_job_id}). Skipping.")
+
+    if interval is not None and interval <= 0:
+        raise ValueError("interval must be positive.")
+
+    unit = unit or whoami.get_unit_name()
+    experiment = experiment or whoami.get_assigned_experiment_name(unit)
+
+    return ExternalODReader(
+        lambda: create_od_device(od_hardware, create_logger("od_reading", unit=unit, experiment=experiment)),
+        unit=unit,
+        experiment=experiment,
+        interval=interval,
+        driver=od_hardware.driver,
+        calibration=calibration,
+    )
+
+
+def start_photodiode_od_reading(
     channels: Mapping[str, str | None],
+    *,
     interval: float | None = None,
     fake_data: bool = False,
     unit: pt.Unit | None = None,
     experiment: pt.Experiment | None = None,
-    calibration: bool | structs.ODCalibration | list[structs.ODCalibration] | None = True,
+    calibration: CalibrationChoice = True,
     estimator: bool | structs.ODFusionEstimator | None = True,
     ir_led_intensity: float | None = None,
     penalizer: float = 0.0,
-) -> "ODReader":
+) -> PhotodiodeODReader:
+    """Start host-controlled photodiode acquisition with explicit processing options.
+
+    channels maps physical inputs to angles or REF, e.g. {"1": "REF", "2": "90"}.
     """
-    This function prepares ODReader and other necessary transformation objects. It's a higher level API than using ODReader.
-
-    Note on channels
-    --------------------------
-
-    Provide a mapping between physical photodiode channels and the desired IR/angle configuration.
-    Keys should match whatever channels are declared in `adc.yaml`. For example, if your config looks like:
-
-        [od_config.photodiode_channel]
-        1=REF
-        2=90
-
-    then the correct syntax is `start_od_reading({"1": "REF", "2": "90"})`.
-
-    """
+    hardware.require_photodiodes("Photodiode OD acquisition")
     maybe_job_id = get_running_pio_job_id("od_reading")
     if maybe_job_id is not None:
         raise exc.JobPresentError(f"od_reading is already running (job_id={maybe_job_id}). Skipping.")
@@ -1843,51 +2058,18 @@ def start_od_reading(
     else:
         blank_transformer = NullBlankTransformer()
 
-    # Check calibrations and estimators against the IR LED intensity before hardware setup.
+    # Check calibrations and the estimator against the IR LED intensity before hardware setup.
     intensity = resolve_ir_led_intensity(ir_led_intensity)
 
-    # use an OD calibration?
-    calibrations_to_use: list[structs.ODCalibration | None]
-    if calibration is True:
-        from pioreactor.calibrations import load_active_calibration
-
-        # one lookup per angle: two channels at the same angle share a single active calibration.
-        calibrations_to_use = [load_active_calibration(f"od{angle}") for angle in dict.fromkeys(channel_angle_map.values())]  # type: ignore
-    elif isinstance(calibration, list):
-        calibrations_to_use = list(calibration)
-    elif isinstance(calibration, structs.CalibrationBase):
-        calibrations_to_use = [calibration]
-    else:
-        calibrations_to_use = []
-
-    calibration_transformer: CalibrationTransformerProtocol = (
-        CachedCalibrationTransformer() if calibration else NullCalibrationTransformer()
-    )
-
-    # Current invariant: a hydrated calibration model was created on the same PD channel, angle, and
-    # IR LED intensity that it is applied to.
-    for calibration_item in calibrations_to_use:
-        if calibration_item is None:
-            continue
-
-        configured_angle = channel_angle_map.get(calibration_item.pd_channel)
-        if configured_angle != calibration_item.angle:
-            message = (
-                f"OD calibration `{calibration_item.calibration_name}` was created at {calibration_item.angle}° on PD channel {calibration_item.pd_channel}, "
-                f"but that channel is now configured as {configured_angle or 'unused'} in [od_config.photodiode_channel]. "
-                "Recalibrate, restore the configuration, or clear the active calibration."
-            )
-            create_logger("od_reading", unit=unit, experiment=experiment).error(message)
-            raise exc.CalibrationError(message)
-
-        if calibration_item.ir_led_intensity != intensity:
-            message = (
-                f"OD calibration `{calibration_item.calibration_name}` for channel {calibration_item.pd_channel} "
-                f"requires IR LED intensity {calibration_item.ir_led_intensity}%, but IR LED intensity is {intensity}%."
-            )
-            create_logger("od_reading", unit=unit, experiment=experiment).error(message)
-            raise exc.CalibrationError(message)
-        calibration_transformer.hydate_models(calibration_item)
+    outputs = photodiode_outputs(channel_angle_map, intensity)
+    calibrations = resolve_od_calibrations(calibration, PHOTODIODE_DRIVER, outputs)
+    preflight = ODCalibrationTransformer(PHOTODIODE_DRIVER)
+    try:
+        for calibration_item in calibrations:
+            preflight.hydrate(calibration_item, outputs)
+    except exc.CalibrationError as error:
+        create_logger("od_reading", unit=unit, experiment=experiment).error(str(error))
+        raise
 
     # use an OD fusion estimator?
     estimator_to_use: structs.ODFusionEstimator | None = None
@@ -1923,12 +2105,9 @@ def start_od_reading(
     else:
         estimator_transformer = NullEstimatorTransformer()
 
-    calibration_is_active = bool(calibration_transformer.models)
-    estimator_is_active = estimator_transformer.estimator is not None
-
-    # Current invariant: per-experiment OD blank correction is a raw-signal
-    # mode and is never combined with calibrations or fused estimators.
-    if blank_transformer.od_blank is not None and (calibration_is_active or estimator_is_active):
+    # Invariant: per-experiment OD blank correction is a raw-signal mode and is never
+    # combined with calibrations or fused estimators.
+    if blank_transformer.od_blank is not None and (preflight.models or estimator_transformer.estimator):
         message = f"Per-experiment OD blank correction exists for experiment {experiment!r} and is incompatible with OD calibrations and fused estimators."
         create_logger("od_reading", unit=unit, experiment=experiment).error(message)
         raise ValueError(message)
@@ -1936,24 +2115,29 @@ def start_od_reading(
     if interval is None:
         penalizer = 0.0
 
-    return ODReader(
-        channel_angle_map,
-        interval=interval,
-        unit=unit,
-        experiment=experiment,
-        adc_reader=ADCReader(
-            channels=active_pd_channels,
-            fake_data=fake_data,
-            dynamic_gain=not fake_data,
-            penalizer=penalizer,
+    return PhotodiodeODReader(
+        lambda: PhotodiodeODDevice(
+            channel_angle_map,
+            interval=interval,
             unit=unit,
             experiment=experiment,
+            adc_reader=ADCReader(
+                channels=active_pd_channels,
+                fake_data=fake_data,
+                dynamic_gain=not fake_data,
+                penalizer=penalizer,
+                unit=unit,
+                experiment=experiment,
+            ),
+            ir_led_reference_tracker=ir_led_reference_tracker,
+            blank_transformer=blank_transformer,
+            estimator_transformer=estimator_transformer,
+            ir_led_intensity=intensity,
         ),
-        ir_led_reference_tracker=ir_led_reference_tracker,
-        blank_transformer=blank_transformer,
-        calibration_transformer=calibration_transformer,
-        estimator_transformer=estimator_transformer,
-        ir_led_intensity=intensity,
+        unit=unit,
+        experiment=experiment,
+        interval=interval,
+        calibration=calibrations,
     )
 
 
@@ -1996,20 +2180,25 @@ def click_od_reading(
             f"Invalid [od_reading.config] seconds_between_readings={default_interval}. Expected a value > 0."
         )
     run_interval = interval if interval is not None else (None if snapshot else default_interval)
-    penalizer = (
-        config.getfloat("od_reading.config", "smoothing_penalizer", fallback=3.0) / run_interval
-        if (run_interval is not None)
-        else 0
-    )
-    with start_od_reading(
-        config["od_config.photodiode_channel"],
-        fake_data=fake_data or whoami.is_testing_env(),
-        interval=run_interval,
-        ir_led_intensity=ir_led_intensity,
-        penalizer=penalizer,
-    ) as od:
+    od: ODReader
+    if fake_data or ir_led_intensity is not None:
+        hardware.require_photodiodes("Photodiode OD acquisition")
+        od = start_photodiode_od_reading(
+            dict(config.items("od_config.photodiode_channel")),
+            fake_data=fake_data or whoami.is_testing_env(),
+            interval=run_interval,
+            ir_led_intensity=ir_led_intensity,
+            penalizer=(
+                config.getfloat("od_reading.config", "smoothing_penalizer", fallback=3.0) / run_interval
+                if run_interval is not None and run_interval > 0
+                else 0.0
+            ),
+        )
+    else:
+        od = start_od_reading(interval=run_interval)
+    with od:
         if snapshot:
-            od_snapshot = od.record_from_adc()
+            od_snapshot = od.snapshot()
             # send the reading to stdout so it can be captured / piped elsewhere
             click.echo(str(od_snapshot), err=False)
         else:

@@ -1,3 +1,4 @@
+import { formatChartValue } from "../utils/chartValues.js";
 import { cloneChartSvg } from "../utils/chartExport";
 import useChartTheme from "../theme/useChartTheme";
 import { uiColors } from "../theme/colors";
@@ -39,7 +40,7 @@ import { Box } from "@mui/material";
 // Activate the UTC plugin
 dayjs.extend(utc);
 
-const sensorRe = /^(.*)-(\d+)$/;
+const sensorRe = /^(.*)-((?:ch)?\d+)$/;
 const MS_PER_HOUR = 60 * 60 * 1000;
 const DOWNSAMPLED_TARGET_POINTS = 1400;
 const EMPTY_SERIES = {};
@@ -150,7 +151,6 @@ function Chart(props) {
     byDuration,
     chartKey,
     client,
-    config,
     dataSource,
     dataSourceColumn,
     downSample,
@@ -210,14 +210,6 @@ function Chart(props) {
     [allowZoom]
   );
 
-  const channelAngleMap = useMemo(() => {
-    const rawMap = config?.["od_config.photodiode_channel"] || {};
-    const entries = Object.entries(rawMap)
-      .filter(([, angle]) => angle && angle !== "REF")
-      .map(([channel, angle]) => [String(channel), String(angle)]);
-    return Object.fromEntries(entries);
-  }, [config]);
-
   const yTransformation = useMemo(
     () => yTransformationProp || ((y) => y),
     [yTransformationProp]
@@ -246,7 +238,8 @@ function Chart(props) {
         ? splitPartitionedName(name)
         : { base: name, suffix: null };
       const display = suffix ? relabel(base) : relabel(name);
-      const tail = display.slice(-2) + (suffix ? `-${suffix}°` : "");
+      const sensorLabel = suffix?.startsWith("ch") ? `channel ${suffix.slice(2)}` : `${suffix}°`;
+      const tail = display.slice(-2) + (suffix ? `-${sensorLabel}` : "");
       return { head: display.slice(0, -2), tail };
     },
     [isPartitionedBySensor, relabelMap]
@@ -290,15 +283,14 @@ function Chart(props) {
         xValue = d.datum.x;
       }
 
-      const rounded =
-        Math.round(yTransformation(d.datum.y) * 10 ** fixedDecimals) / 10 ** fixedDecimals;
+      const rounded = formatChartValue(yTransformation(d.datum.y), fixedDecimals);
       return `${xValue}\n${label}: ${rounded}`;
     },
     [byDuration, fixedDecimals, seriesLabel, yTransformation]
   );
 
   const mapPartitionedSeriesName = useCallback(
-    (seriesName) => {
+    (seriesName, angle) => {
       if (!isPartitionedBySensor) {
         return seriesName;
       }
@@ -306,13 +298,9 @@ function Chart(props) {
       if (!suffix) {
         return seriesName;
       }
-      const angle = channelAngleMap[suffix];
-      if (!angle) {
-        return null;
-      }
-      return `${base}-${angle}`;
+      return angle == null ? `${base}-ch${suffix}` : `${base}-${angle}`;
     },
-    [channelAngleMap, isPartitionedBySensor]
+    [isPartitionedBySensor]
   );
 
   const shouldIncludeUnit = useCallback(
@@ -720,9 +708,11 @@ function Chart(props) {
 
     let timestampMs;
     let yValue;
+    let angle;
     try {
       if (payloadKey) {
         const payload = JSON.parse(payloadString);
+        angle = payload.angle;
         if (!Object.prototype.hasOwnProperty.call(payload, payloadKey)) {
           throw new Error(`Payload key '${payloadKey}' not found in the message.`);
         }
@@ -746,7 +736,7 @@ function Chart(props) {
       .replace("raw_od", "")
       .replace("od", "");
     const parsedUnit = isPartitionedBySensor
-      ? mapPartitionedSeriesName(`${baseUnit}-${channel}`)
+      ? mapPartitionedSeriesName(`${baseUnit}-${channel}`, angle)
       : baseUnit;
 
     if (!parsedUnit) {
@@ -828,23 +818,19 @@ function Chart(props) {
         }
         const initialSeriesMap = {};
         for (const [index, unitName] of data["series"].entries()) {
-          const mappedUnitName = mapPartitionedSeriesName(unitName);
-          if (!mappedUnitName) {
-            continue;
+          for (const item of data["data"][index]) {
+            const name = mapPartitionedSeriesName(unitName, item.angle);
+            if (!shouldIncludeUnit(name)) {
+              continue;
+            }
+            if (!initialSeriesMap[name]) {
+              initialSeriesMap[name] = { data: [], name, color: getUnitColor(name) };
+            }
+            initialSeriesMap[name].data.push({ y: item.y, x: transformX(item.x) });
           }
-          if (!shouldIncludeUnit(mappedUnitName)) {
-            continue;
-          }
-          if (data["data"][index].length > 0) {
-            initialSeriesMap[mappedUnitName] = {
-              data: data["data"][index].map((item) => ({
-                y: item.y,
-                x: transformX(item.x),
-              })),
-              name: mappedUnitName,
-              color: getUnitColor(mappedUnitName),
-            };
-          }
+        }
+        for (const series of Object.values(initialSeriesMap)) {
+          series.data.sort((a, b) => a.x - b.x);
         }
         pendingPointsRef.current = new Map();
         setSeriesMap(initialSeriesMap);
@@ -969,8 +955,8 @@ function Chart(props) {
         <VictoryAxis
           crossAxis={false}
           dependentAxis
-          domain={allowZoom ? null : yAxisDomain}
-          tickFormat={(t) => `${t.toFixed(fixedDecimals)}`}
+          domain={allowZoom || isPartitionedBySensor ? null : yAxisDomain}
+          tickFormat={(t) => formatChartValue(t, fixedDecimals)}
           label={yAxisLabel}
           axisLabelComponent={
             <VictoryLabel

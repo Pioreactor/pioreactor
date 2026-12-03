@@ -10,12 +10,18 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 """
 import uuid
+from collections.abc import Callable
+from collections.abc import Mapping
+from collections.abc import Sequence
 from time import sleep
 from typing import Any
 from typing import cast
 from typing import ClassVar
 
 from msgspec import to_builtins
+from msgspec import ValidationError
+from pioreactor import exc
+from pioreactor import hardware
 from pioreactor import structs
 from pioreactor import types as pt
 from pioreactor.calibrations import list_of_calibrations_by_device
@@ -35,6 +41,9 @@ from pioreactor.calibrations.structured_session import CalibrationStep
 from pioreactor.calibrations.structured_session import utc_iso_timestamp
 from pioreactor.calibrations.utils import stop_calibration_jobs
 from pioreactor.config import config
+from pioreactor.od_devices import od_calibration_device
+from pioreactor.od_devices import od_calibration_protocol_device
+from pioreactor.od_devices import PHOTODIODE_DRIVER
 from pioreactor.utils import is_pio_job_running
 from pioreactor.utils.timing import current_utc_datestamp
 from pioreactor.utils.timing import current_utc_datetime
@@ -43,6 +52,8 @@ from pioreactor.whoami import get_unit_name
 from pioreactor.whoami import is_testing_env
 
 REF_keyword = "REF"
+PHOTODIODE_SIGNAL_LABEL = "Voltage (V)"
+EXTERNAL_SIGNAL_LABEL = "Signal"
 
 
 def to_struct(
@@ -98,16 +109,58 @@ def _channel_angle_map_from_config(
     return channel_angle_map
 
 
+def _external_od_driver() -> str | None:
+    """This unit's external OD driver, or None when it measures with photodiodes.
+
+    Also evaluated at import to register the protocol's devices, so absent or
+    malformed hardware selection must not raise here; starting OD reports it.
+    """
+    try:
+        driver = hardware.get_od_hardware_config().driver
+    except (exc.HardwareNotFoundError, ValidationError):
+        return None
+    return None if driver == PHOTODIODE_DRIVER else driver
+
+
+def _measure_external_signals(experiment: str) -> dict[str, dict[str, Any]]:
+    """Average each uncalibrated output of the external device, keyed by signal name, with its scale."""
+    from pioreactor.background_jobs.od_reading import average_over_od_readings
+    from pioreactor.background_jobs.od_reading import start_external_od_reading
+
+    with start_external_od_reading(
+        interval=None,
+        unit=get_unit_name(),
+        experiment=experiment,
+        calibration=False,
+    ) as od_reader:
+        # Discard the first measurement after start-up, then average three fresh ones.
+        od_reader.snapshot()
+        readings = [od_reader.snapshot() for _ in range(3)]
+        outputs = dict(od_reader.device.outputs)
+
+    # Invariant: a Pioreactor calibration is only ever fit on an output the device leaves uncalibrated.
+    uncalibrated = {channel: signal for channel, signal in outputs.items() if not signal.calibrated}
+    if not uncalibrated:
+        raise ValueError(
+            "The OD device calibrates all of its outputs itself, so there is nothing to calibrate."
+        )
+    averaged_readings = average_over_od_readings(*readings)
+    return {
+        signal.name: {"value": averaged_readings.ods[channel].od, "scale": signal.scale}
+        for channel, signal in uncalibrated.items()
+    }
+
+
 def _read_voltages_from_adc(
-    channel_angle_map: dict[pt.PdChannel, pt.PdAngle],
+    channel_angle_map: dict[pt.PdChannel, pt.ObservationAngle],
     experiment: str,
 ) -> dict[pt.PdChannel, pt.Voltage]:
     from pioreactor.background_jobs.od_reading import average_over_od_readings
-    from pioreactor.background_jobs.od_reading import start_od_reading
+    from pioreactor.background_jobs.od_reading import start_photodiode_od_reading
 
     signal_channels = sorted(channel_angle_map.keys(), key=int)
 
-    with start_od_reading(
+    with start_photodiode_od_reading(
         config["od_config.photodiode_channel"],
         interval=None,
         unit=get_unit_name(),
@@ -118,13 +171,13 @@ def _read_voltages_from_adc(
     ) as od_reader:
 
         for _ in range(3):
-            od_reader.record_from_adc()
+            od_reader.record()
             if not is_testing_env():
                 sleep(1.0)
 
-        od_readings1 = od_reader.record_from_adc()
-        od_readings2 = od_reader.record_from_adc()
-        od_readings3 = od_reader.record_from_adc()
+        od_readings1 = od_reader.record()
+        od_readings2 = od_reader.record()
+        od_readings3 = od_reader.record()
         assert od_readings1 is not None
         assert od_readings2 is not None
         assert od_readings3 is not None
@@ -132,13 +185,9 @@ def _read_voltages_from_adc(
         return {channel: averaged_readings.ods[channel].od for channel in signal_channels}
 
 
-def _measure_standard(
-    rpm: float,
-    channel_angle_map: dict[pt.PdChannel, pt.PdAngle],
-    experiment: str,
-) -> dict[pt.PdChannel, pt.Voltage]:
+def _with_stirring[T](rpm: float, experiment: str, measure: Callable[[], T]) -> T:
     if rpm == 0:
-        return _read_voltages_from_adc(channel_angle_map, experiment)
+        return measure()
 
     from pioreactor.background_jobs.stirring import start_stirring as stirring
 
@@ -150,15 +199,57 @@ def _measure_standard(
         st.block_until_rpm_is_close_to_target(abs_tolerance=120)
         if not is_testing_env():
             sleep(1.0)
-        return _read_voltages_from_adc(channel_angle_map, experiment)
+        return measure()
+
+
+def _measure_standard(
+    rpm: float,
+    channel_angle_map: dict[pt.PdChannel, pt.ObservationAngle],
+    experiment: str,
+) -> dict[pt.PdChannel, pt.Voltage]:
+    return _with_stirring(rpm, experiment, lambda: _read_voltages_from_adc(channel_angle_map, experiment))
+
+
+def _measure_external_standard(rpm: float, experiment: str) -> dict[str, dict[str, Any]]:
+    return _with_stirring(rpm, experiment, lambda: _measure_external_signals(experiment))
+
+
+def _record_external_scales(
+    ctx: SessionContext, signals: Mapping[str, Mapping[str, Any]]
+) -> dict[str, float]:
+    """The first measurement fixes the signals and scales every later measurement must match."""
+    scales = {name: str(measurement["scale"]) for name, measurement in signals.items()}
+    if not ctx.data["signal_scales"]:
+        ctx.data["signal_scales"] = scales
+        ctx.data["voltages_by_channel"] = {name: [] for name in scales}
+    elif ctx.data["signal_scales"] != scales:
+        raise ValueError("The OD device's outputs changed during this calibration. Start a new calibration.")
+    return {name: float(measurement["value"]) for name, measurement in signals.items()}
 
 
 def _measure_standard_for_session(
     ctx: SessionContext,
     rpm: float,
-    channel_angle_map: dict[pt.PdChannel, pt.PdAngle],
-) -> dict[pt.PdChannel, pt.Voltage]:
-    if ctx.executor and ctx.mode == "ui":
+    channel_angle_map: dict[pt.PdChannel, pt.ObservationAngle],
+) -> dict[str, float]:
+    """Values keyed by series: PD channel for photodiodes, signal name for external devices."""
+    ui = bool(ctx.executor and ctx.mode == "ui")
+    if _session_external_od_driver(ctx) is not None:
+        signals: Mapping[str, Mapping[str, Any]]
+        if ui:
+            assert ctx.executor is not None
+            payload = ctx.executor(
+                "od_standards_measure_external", {"rpm": rpm, "experiment": ctx.data["experiment"]}
+            )
+            payload_signals = payload["signals"]
+            assert isinstance(payload_signals, dict)
+            signals = payload_signals
+        else:
+            signals = _measure_external_standard(rpm, ctx.data["experiment"])
+        return _record_external_scales(ctx, signals)
+
+    if ui:
+        assert ctx.executor is not None
         payload = ctx.executor(
             "od_standards_measure",
             {
@@ -169,15 +260,16 @@ def _measure_standard_for_session(
         )
         raw = payload["voltages"]
         assert isinstance(raw, dict)
-        return {cast(pt.PdChannel, channel): float(voltage) for channel, voltage in raw.items()}
-    return _measure_standard(rpm, channel_angle_map, ctx.data["experiment"])
+        return {str(channel): float(voltage) for channel, voltage in raw.items()}
+    voltages = _measure_standard(rpm, channel_angle_map, ctx.data["experiment"])
+    return {str(channel): voltage for channel, voltage in voltages.items()}
 
 
 def _default_calibration_name() -> str:
     return f"od-cal-{current_utc_datestamp()}"
 
 
-def _devices_for_angles(channel_angle_map: dict[pt.PdChannel, pt.PdAngle]) -> list[str]:
+def _devices_for_angles(channel_angle_map: Mapping[pt.PdChannel, pt.ObservationAngle]) -> list[str]:
     return [f"od{angle}" for angle in sorted(channel_angle_map.values(), key=int)]
 
 
@@ -192,12 +284,13 @@ def _calculate_curve_data(
 
 def _build_standards_chart_metadata(
     od600_values: list[float],
-    voltages_by_channel: dict[pt.PdChannel, list[float]],
-    channel_angle_map: dict[pt.PdChannel, pt.PdAngle],
+    voltages_by_channel: Mapping[str, list[float]],
+    series_labels: Sequence[tuple[str, str]],
+    signal_label: str = PHOTODIODE_SIGNAL_LABEL,
 ) -> dict[str, object] | None:
     series = []
-    for channel, angle in sorted(channel_angle_map.items(), key=lambda item: int(item[0])):
-        voltages = voltages_by_channel[channel]
+    for key, label in series_labels:
+        voltages = voltages_by_channel[key]
         count = min(len(od600_values), len(voltages))
         if count <= 0:
             continue
@@ -205,8 +298,8 @@ def _build_standards_chart_metadata(
 
         series.append(
             {
-                "id": str(channel),
-                "label": f"{channel} ({angle}°)",
+                "id": key,
+                "label": label,
                 "points": points,
                 "curve": None,  # later we could add a curve to the UI
             }
@@ -218,25 +311,41 @@ def _build_standards_chart_metadata(
     return {
         "title": "Calibration progress",
         "x_label": "OD600",
-        "y_label": "Voltage (V)",
+        "y_label": signal_label,
         "series": series,
     }
 
 
-def start_standards_session(target_device: pt.ODCalibrationDevices) -> CalibrationSession:
+def start_standards_session(target_device: str) -> CalibrationSession:
     if any(is_pio_job_running(["stirring", "od_reading"])):
         raise ValueError("Both stirring and OD reading must be off before starting.")
 
-    from pioreactor.background_jobs.od_reading import PhotodiodeIrLedReferenceTrackerUnitInit
-
-    # Recorded voltages are scaled by the persisted IR REF anchor; re-anchor so a session never
-    # inherits one from an earlier session or IR intensity.
     experiment = get_testing_experiment_name()
-    PhotodiodeIrLedReferenceTrackerUnitInit.clear_initial_ref(experiment)
+    external_od_driver = _external_od_driver()
+    channel_angle_map: dict[pt.PdChannel, pt.ObservationAngle]
+    if external_od_driver is None:
+        from pioreactor.background_jobs.od_reading import PhotodiodeIrLedReferenceTrackerUnitInit
 
-    channel_angle_map = _channel_angle_map_from_config(target_device)
+        # Recorded voltages are scaled by the persisted IR REF anchor; re-anchor so a session never
+        # inherits one from an earlier session or IR intensity.
+        PhotodiodeIrLedReferenceTrackerUnitInit.clear_initial_ref(experiment)
+
+        channel_angle_map = dict(_channel_angle_map_from_config(cast(pt.ODCalibrationDevices, target_device)))
+        devices_for_name_check = _devices_for_angles(channel_angle_map)
+    else:
+        expected_device = od_calibration_protocol_device(external_od_driver)
+        if target_device != expected_device:
+            raise ValueError(
+                f"This unit's OD hardware is calibrated as {expected_device}, not {target_device}."
+            )
+        # Outputs are discovered at the first measurement, so starting a session needs no hardware.
+        channel_angle_map = {}
+        from pioreactor.calibrations import list_devices
+
+        devices_for_name_check = [
+            device for device in list_devices() if device.startswith(f"{expected_device}_")
+        ]
     channel_summary = ", ".join(f"{channel}={angle}°" for channel, angle in channel_angle_map.items())
-    devices_for_name_check = _devices_for_angles(channel_angle_map)
 
     session_id = str(uuid.uuid4())
     now = utc_iso_timestamp()
@@ -252,6 +361,10 @@ def start_standards_session(target_device: pt.ODCalibrationDevices) -> Calibrati
             "channel_angle_map": to_builtins(channel_angle_map),
             "channel_summary": channel_summary,
             "devices_for_name_check": devices_for_name_check,
+            # None for photodiodes. Decides the saved calibration's type, device and signal label.
+            "external_od_driver": external_od_driver,
+            # External devices only: signal name -> scale, fixed by the first measurement.
+            "signal_scales": {},
             # Row 0 is the blank; later rows keep their collection order through review.
             "od600_values": [],
             "voltages_by_channel": {channel: [] for channel in channel_angle_map},
@@ -262,9 +375,28 @@ def start_standards_session(target_device: pt.ODCalibrationDevices) -> Calibrati
     )
 
 
-def _get_channel_angle_map(ctx: SessionContext) -> dict[pt.PdChannel, pt.PdAngle]:
+def _session_external_od_driver(ctx: SessionContext) -> str | None:
+    # Sessions persisted before external devices existed are photodiode sessions.
+    return ctx.data.get("external_od_driver")
+
+
+def _signal_label(ctx: SessionContext) -> str:
+    return EXTERNAL_SIGNAL_LABEL if _session_external_od_driver(ctx) else PHOTODIODE_SIGNAL_LABEL
+
+
+def _series(ctx: SessionContext) -> list[tuple[str, str]]:
+    """(key, label) of each measured series: PD channels for photodiodes, signal names otherwise."""
+    if _session_external_od_driver(ctx) is None:
+        return [
+            (channel, f"{channel} ({angle}°)")
+            for channel, angle in sorted(_get_channel_angle_map(ctx).items(), key=lambda item: int(item[0]))
+        ]
+    return [(name, name) for name in ctx.data.get("signal_scales", {})]
+
+
+def _get_channel_angle_map(ctx: SessionContext) -> dict[pt.PdChannel, pt.ObservationAngle]:
     return {
-        cast(pt.PdChannel, channel): cast(pt.PdAngle, angle)
+        cast(pt.PdChannel, channel): cast(pt.ObservationAngle, angle)
         for channel, angle in ctx.data["channel_angle_map"].items()
     }
 
@@ -319,10 +451,7 @@ class NameInput(SessionStep):
             return NameOverwriteConfirm()
         ctx.data["calibration_name"] = name
 
-        if len(ctx.data["channel_angle_map"]) == 1:
-            return Setup()
-        else:
-            return ChannelConfirm()
+        return ChannelConfirm() if len(ctx.data["channel_angle_map"]) > 1 else Setup()
 
 
 class NameOverwriteConfirm(SessionStep):
@@ -343,10 +472,7 @@ class NameOverwriteConfirm(SessionStep):
             ctx.data["calibration_name"] = pending_name
             ctx.data.pop("pending_name", None)
 
-            if len(ctx.data["channel_angle_map"]) == 1:
-                return Setup()
-            else:
-                return ChannelConfirm()
+            return ChannelConfirm() if len(ctx.data["channel_angle_map"]) > 1 else Setup()
 
         ctx.data.pop("pending_name", None)
         return NameInput()
@@ -427,8 +553,7 @@ class MeasureStandard(SessionStep):
     def render(self, ctx: SessionContext) -> CalibrationStep:
         n_frames = 12 if ctx.data["rpm"] > 0 else 0
         standard_index = len(ctx.data["od600_values"])
-        channel_angle_map = _get_channel_angle_map(ctx)
-        channels = sorted(channel_angle_map, key=int)
+        series = _series(ctx)
         step = steps.form(
             f"Record standard {standard_index} of {ctx.data['sample_count'] - 1}",
             f"Enter the OD600 measurement for standard vial {standard_index}. Then, press Measure standard "
@@ -451,13 +576,13 @@ class MeasureStandard(SessionStep):
             "columns": [
                 "Standard",
                 "OD600",
-                *[f"Voltage (V), {channel} ({channel_angle_map[channel]}°)" for channel in channels],
+                *[f"{_signal_label(ctx)}, {label}" for _, label in series],
             ],
             "rows": [
                 [
                     "Blank" if index == 0 else str(index),
                     value,
-                    *[ctx.data["voltages_by_channel"][channel][index] for channel in channels],
+                    *[ctx.data["voltages_by_channel"][key][index] for key, _ in series],
                 ]
                 for index, value in enumerate(ctx.data["od600_values"])
             ],
@@ -469,8 +594,8 @@ class MeasureStandard(SessionStep):
         od600_value = ctx.inputs.float("od600_value")
         voltages = _measure_standard_for_session(ctx, ctx.data["rpm"], channel_angle_map)
         ctx.data["od600_values"].append(od600_value)
-        for channel, voltage in voltages.items():
-            ctx.data["voltages_by_channel"][channel].append(voltage)
+        for key, voltage in voltages.items():
+            ctx.data["voltages_by_channel"][key].append(voltage)
         if len(ctx.data["od600_values"]) == ctx.data["sample_count"]:
             return ReviewStandards()
         return PlaceStandard()
@@ -528,16 +653,15 @@ class MeasureBlank(SessionStep):
         od600_blank = ctx.inputs.float("od600_blank")
         voltages = _measure_standard_for_session(ctx, ctx.data["rpm"], channel_angle_map)
         ctx.data["od600_values"].append(od600_blank)
-        for channel, voltage in voltages.items():
-            ctx.data["voltages_by_channel"][channel].append(voltage)
+        for key, voltage in voltages.items():
+            ctx.data["voltages_by_channel"][key].append(voltage)
         return PlaceStandard()
 
 
 class ReviewStandards(ReviewDataStep):
     def columns(self, ctx: SessionContext) -> list[dict[str, Any]]:
         voltage_columns = [
-            column(f"voltage_{channel}", f"Voltage (V), {channel} ({angle}°)")
-            for channel, angle in sorted(_get_channel_angle_map(ctx).items(), key=lambda item: int(item[0]))
+            column(f"voltage_{key}", f"{_signal_label(ctx)}, {label}") for key, label in _series(ctx)
         ]
         return [
             column("standard", "Standard"),
@@ -554,8 +678,8 @@ class ReviewStandards(ReviewDataStep):
                 "standard": "Blank" if index == 0 else str(index),
                 "od600": od600,
             }
-            for channel in _get_channel_angle_map(ctx):
-                row[f"voltage_{channel}"] = voltages_by_channel[channel][index]
+            for key, _ in _series(ctx):
+                row[f"voltage_{key}"] = voltages_by_channel[key][index]
             rows.append(row)
         return rows
 
@@ -563,13 +687,14 @@ class ReviewStandards(ReviewDataStep):
         ctx.data["od600_values"][index] = row["od600"]
 
     def chart(self, ctx: SessionContext, included: list[int]) -> dict[str, Any] | None:
-        channel_angle_map = _get_channel_angle_map(ctx)
+        series_labels = _series(ctx)
         od600_values = select_rows(ctx.data["od600_values"], included)
         voltages_by_channel = {
-            channel: select_rows(ctx.data["voltages_by_channel"][channel], included)
-            for channel in channel_angle_map
+            key: select_rows(ctx.data["voltages_by_channel"][key], included) for key, _ in series_labels
         }
-        chart = _build_standards_chart_metadata(od600_values, voltages_by_channel, channel_angle_map)
+        chart = _build_standards_chart_metadata(
+            od600_values, voltages_by_channel, series_labels, _signal_label(ctx)
+        )
         if chart is None:
             return None
         for series in cast(list[dict[str, Any]], chart["series"]):
@@ -587,23 +712,39 @@ class ReviewStandards(ReviewDataStep):
     def save(self, ctx: SessionContext, included: list[int]) -> None:
         od600_values = select_rows(ctx.data["od600_values"], included)
         calibration_links: list[dict[str, str | None]] = []
-        for pd_channel, angle in sorted(_get_channel_angle_map(ctx).items(), key=lambda item: int(item[0])):
-            voltages_list = select_rows(ctx.data["voltages_by_channel"][pd_channel], included)
+        external_od_driver = _session_external_od_driver(ctx)
+        for key, _ in _series(ctx):
             curve_data_ = _calculate_curve_data(
                 od600_values,
-                voltages_list,
+                select_rows(ctx.data["voltages_by_channel"][key], included),
             )
-            cal = to_struct(
-                curve_data_,
-                ctx.data["voltages_by_channel"][pd_channel],
-                ctx.data["od600_values"],
-                angle,
-                ctx.data["calibration_name"],
-                pd_channel,
-                get_unit_name(),
-            )
+            cal: structs.OD600Calibration | structs.ExternalODCalibration
+            if external_od_driver is None:
+                pd_channel = cast(pt.PdChannel, key)
+                angle = cast(pt.PdAngle, _get_channel_angle_map(ctx)[pd_channel])
+                cal = to_struct(
+                    curve_data_,
+                    ctx.data["voltages_by_channel"][key],
+                    ctx.data["od600_values"],
+                    angle,
+                    ctx.data["calibration_name"],
+                    pd_channel,
+                    get_unit_name(),
+                )
+                device = od_calibration_device(PHOTODIODE_DRIVER, angle)
+            else:
+                cal = structs.ExternalODCalibration(
+                    created_at=current_utc_datetime(),
+                    calibrated_on_pioreactor_unit=get_unit_name(),
+                    calibration_name=ctx.data["calibration_name"],
+                    curve_data_=curve_data_,
+                    recorded_data={"x": ctx.data["od600_values"], "y": ctx.data["voltages_by_channel"][key]},
+                    driver=external_od_driver,
+                    signal=key,
+                    signal_scale=ctx.data["signal_scales"][key],
+                )
+                device = od_calibration_device(external_od_driver, key)
             cal.included = [index in included for index in range(len(ctx.data["od600_values"]))]
-            device = f"od{angle}"
             calibration_links.append(ctx.store_calibration(cal, device))
 
         ctx.complete({"calibrations": calibration_links})
@@ -623,10 +764,13 @@ _OD_STANDARDS_STEPS: StepRegistry = {
 }
 
 
-def get_valid_od_devices_for_this_unit() -> list[pt.ODCalibrationDevices]:
+def get_valid_od_devices_for_this_unit() -> list[str]:
+    external_od_driver = _external_od_driver()
+    if external_od_driver is not None:
+        return [od_calibration_protocol_device(external_od_driver)]
 
     pd_channels = config["od_config.photodiode_channel"]
-    valid_devices: list[pt.ODCalibrationDevices] = []
+    valid_devices: list[str] = []
 
     for _, angle in pd_channels.items():
         if angle in (None, "", REF_keyword):
@@ -644,7 +788,7 @@ def get_valid_od_devices_for_this_unit() -> list[pt.ODCalibrationDevices]:
     return valid_devices
 
 
-class StandardsODProtocol(CalibrationProtocol[pt.ODCalibrationDevices]):
+class StandardsODProtocol(CalibrationProtocol[str]):
     target_device = get_valid_od_devices_for_this_unit()
     protocol_name = "standards"
     title = "OD600 calibration using standards"
@@ -657,7 +801,7 @@ class StandardsODProtocol(CalibrationProtocol[pt.ODCalibrationDevices]):
     step_registry: ClassVar[StepRegistry] = _OD_STANDARDS_STEPS
 
     @classmethod
-    def start_session(cls, target_device: pt.ODCalibrationDevices) -> CalibrationSession:
+    def start_session(cls, target_device: str) -> CalibrationSession:
         return start_standards_session(target_device)
 
     @classmethod
@@ -669,7 +813,7 @@ class StandardsODProtocol(CalibrationProtocol[pt.ODCalibrationDevices]):
         stop_calibration_jobs(session.data["experiment"], "od_reading", "stirring")
 
     def run(  # type: ignore
-        self, target_device: pt.ODCalibrationDevices, *args, **kwargs
-    ) -> structs.OD600Calibration | list[structs.OD600Calibration]:
+        self, target_device: str, *args, **kwargs
+    ) -> structs.CalibrationBase | list[structs.CalibrationBase]:
         session = start_standards_session(target_device)
         return run_session_in_cli(_OD_STANDARDS_STEPS, session)

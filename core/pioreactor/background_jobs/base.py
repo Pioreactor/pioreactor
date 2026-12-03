@@ -1228,7 +1228,7 @@ class BackgroundJobWithDodging(_BackgroundJob):
             def action_to_do_after_od_reading(self):
                 self.logger.debug("Unpausing")
 
-        start_od_reading({"1": "90", "2": "REF"}, interval=5, fake_data=True)
+        start_od_reading(interval=5)
 
         job = JustPause("test", "test")
         job.block_until_disconnected()
@@ -1286,7 +1286,14 @@ class BackgroundJobWithDodging(_BackgroundJob):
 
     def _desired_dodging_mode(self, enable_dodging_od: bool, od_state: JobState | None) -> bool:
         """Return True if we should dodge based on enable flag and OD state."""
-        return enable_dodging_od and od_state in {JobState.INIT, JobState.READY, JobState.SLEEPING}
+        from pioreactor.hardware import uses_photodiodes
+
+        # Poll times for autonomous sensors are not acquisition windows.
+        return (
+            enable_dodging_od
+            and uses_photodiodes()
+            and od_state in {JobState.INIT, JobState.READY, JobState.SLEEPING}
+        )
 
     def set_currently_dodging_od(self, value: bool) -> None:
         """

@@ -3,6 +3,7 @@
 These define structs for internal data structures including MQTT messages, and are type-checkable + runtime-checked.
 
 """
+import math
 import typing as t
 from datetime import datetime
 from pathlib import Path
@@ -175,16 +176,37 @@ class RawPDReading(JSONPrintedStruct):
     channel: pt.PdChannel
 
 
-class CalibratedODReading(JSONPrintedStruct, tag=1, tag_field="calibrated"):
-    timestamp: t.Annotated[datetime, Meta(tz=True)]
-    angle: pt.PdAngle
-    od: pt.CalibratedOD
-    channel: pt.PdChannel
-    ir_led_intensity: float
-    calibration_name: str
+class ODSignal(Struct, frozen=True, forbid_unknown_fields=True):
+    """What one output channel of an OD device measures, and on what scale.
+
+    `name` identifies the quantity, e.g. "90" for a photodiode angle or "reflectance".
+    Pioreactor calibrations are stored per (driver, name).
+    `scale` changes whenever the numbers for the same `name` change meaning: gain,
+    LED intensity, firmware, units. A calibration only applies on the scale it was fit on.
+    `calibrated` marks outputs the device converts itself. Pioreactor never calibrates those.
+    """
+
+    name: str
+    angle: pt.ObservationAngle
+    scale: str
+    calibrated: bool = False
 
 
-class RawODReading(JSONPrintedStruct, tag=0, tag_field="calibrated"):
+class ODDeviceReadings(Struct):
+    """One acquisition: a value for each declared output channel, at its acquisition time."""
+
+    timestamp: datetime
+    values: dict[pt.PdChannel, float]
+
+    def __post_init__(self) -> None:
+        if self.timestamp.tzinfo is None:
+            raise ValueError(f"OD timestamps must include a timezone. Saw {self.timestamp}.")
+        for channel, value in self.values.items():
+            if not math.isfinite(value):
+                raise ValueError(f"OD device returned an invalid observation on channel {channel}: {value}.")
+
+
+class RawODReading(JSONPrintedStruct):
     timestamp: t.Annotated[datetime, Meta(tz=True)]
     angle: pt.PdAngle
     od: pt.RawOD
@@ -192,12 +214,26 @@ class RawODReading(JSONPrintedStruct, tag=0, tag_field="calibrated"):
     ir_led_intensity: float
 
 
-ODReading = RawODReading | CalibratedODReading
+class ODReading(JSONPrintedStruct):
+    """A published observation, independent of its acquisition hardware."""
+
+    timestamp: t.Annotated[datetime, Meta(tz=True)]
+    od: float
+    channel: pt.PdChannel
+    angle: pt.ObservationAngle
+    calibrated: t.Literal[0, 1]
 
 
 class ODReadings(JSONPrintedStruct):
     timestamp: t.Annotated[datetime, Meta(tz=True)]
     ods: dict[pt.PdChannel, ODReading]
+
+
+class PhotodiodeODReadings(Struct):
+    """Internal Eye-spy batch of blank-corrected signals, used by blanking and fusion."""
+
+    timestamp: datetime
+    ods: dict[pt.PdChannel, RawODReading]
 
 
 class Temperature(JSONPrintedStruct):
@@ -508,6 +544,20 @@ class OD600Calibration(ODCalibration, kw_only=True, tag="od600"):
     x: str = "OD600"
 
 
+class ExternalODCalibration(CalibrationBase, kw_only=True, tag="external_od"):
+    """Maps one uncalibrated output of an external OD device to OD600.
+
+    Stored under `od_<driver>_<signal>`. Applied only to that driver's output named `signal`,
+    and only while the output reports `signal_scale`.
+    """
+
+    driver: str
+    signal: str
+    signal_scale: str
+    x: str = "OD600"
+    y: str = "Signal"
+
+
 class ODFusionEstimator(EstimatorBase, kw_only=True, tag="od_fused_estimator"):
     ir_led_intensity: float
     angles: list[pt.PdAngle]
@@ -547,6 +597,7 @@ AnyCalibration = (
     | SimplePeristalticPumpCalibration
     | ODCalibration
     | OD600Calibration
+    | ExternalODCalibration
     | CalibrationBase
 )
 

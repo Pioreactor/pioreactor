@@ -131,7 +131,7 @@ TIME_SERIES_SOURCE_CONFIG: dict[TimeSeriesDataSource, tuple[str, int, bool]] = {
     "growth_rates": ("rate", 5, False),
     "temperature_readings": ("temperature_c", 2, False),
     "od_readings_filtered": ("normalized_od_reading", 7, False),
-    "od_readings": ("od_reading", 7, True),
+    "od_readings": ("od_reading", 12, True),
     "od_readings_fused": ("od_reading", 7, False),
     "raw_od_readings": ("od_reading", 7, True),
 }
@@ -223,12 +223,15 @@ def query_time_series_from_database(
     response_series: list[str] = []
     response_data: list[list[dict[str, t.Any]]] = []
 
+    # Geometry comes from the observation, never the unit's current configuration.
+    geometry_column = ", t.angle" if partition_by_channel else ""
+
     # Table, column, and index names above come only from TIME_SERIES_SOURCE_CONFIG.
     for unit, channel in series:
         channel_filter = "AND channel=?" if partition_by_channel else ""
         channel_args: tuple[t.Any, ...] = (channel,) if partition_by_channel else ()
         series_filter = f"""
-            FROM {data_source} INDEXED BY {index}
+            FROM {data_source} AS t INDEXED BY {index}
             WHERE experiment=?
               AND pioreactor_unit=?
               {channel_filter}
@@ -256,7 +259,7 @@ def query_time_series_from_database(
             all_rows = query_app_db(
                 f"""
                 SELECT timestamp AS x,
-                       round({value_column}, ?) AS y
+                       round({value_column}, ?) AS y {geometry_column}
                 {series_filter}
                 LIMIT ?
                 """,
@@ -268,8 +271,8 @@ def query_time_series_from_database(
             last_row = query_app_db(
                 f"""
                 SELECT timestamp AS x,
-                       round({value_column}, ?) AS y
-                FROM {data_source} INDEXED BY {index}
+                       round({value_column}, ?) AS y {geometry_column}
+                FROM {data_source} AS t INDEXED BY {index}
                 WHERE experiment=?
                   AND pioreactor_unit=?
                   {channel_filter}
@@ -332,7 +335,7 @@ def query_time_series_from_database(
                         GROUP BY selected_rowid
                     )
                     SELECT t.timestamp AS x,
-                           round(t.{value_column}, ?) AS y
+                           round(t.{value_column}, ?) AS y {geometry_column}
                     FROM unique_chosen
                     JOIN {data_source} AS t ON t.rowid=unique_chosen.selected_rowid
                     ORDER BY unique_chosen.i

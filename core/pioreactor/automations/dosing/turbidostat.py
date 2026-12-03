@@ -4,6 +4,7 @@ from datetime import timedelta
 from typing import Any
 from typing import cast
 
+from pioreactor import hardware
 from pioreactor import types as pt
 from pioreactor.automations import events
 from pioreactor.automations.dosing.base import DosingAutomationJob
@@ -11,9 +12,11 @@ from pioreactor.background_jobs.dosing_automation import (
     check_pump_calibrations_and_pwm_channels_are_configured,
 )
 from pioreactor.background_jobs.od_reading import REF_keyword
+from pioreactor.calibrations import list_devices
 from pioreactor.calibrations import load_active_calibration
 from pioreactor.config import config
 from pioreactor.estimators import load_active_estimator
+from pioreactor.od_devices import od_calibration_protocol_device
 from pioreactor.utils.timing import current_utc_datetime
 
 SETTLING_TIME_SECONDS = 30.0
@@ -69,6 +72,10 @@ class Turbidostat(DosingAutomationJob):
         return self._resolved_od_channel
 
     def _resolve_od_channel(self, *, warn_on_multiple: bool = True) -> pt.PdChannel:
+        if not hardware.uses_photodiodes():
+            # Channel 1 is an OD device's primary biomass signal.
+            return "1"
+
         channels = config["od_config.photodiode_channel"]
         signal_channels: list[pt.PdChannel] = []
         for channel, angle in channels.items():
@@ -110,13 +117,19 @@ class Turbidostat(DosingAutomationJob):
             return False
 
     def _has_active_od_calibration_for_resolved_angle(self) -> bool:
-        od_device = cast(pt.ODCalibrationDevices, f"od{self._od_angle}")
+        od_hardware = hardware.get_od_hardware_config()
+        if od_hardware.driver == "photodiodes":
+            od_devices = [f"od{self._od_angle}"]
+        else:
+            # External outputs are only known while the device runs; any calibrated signal counts.
+            prefix = f"{od_calibration_protocol_device(od_hardware.driver)}_"
+            od_devices = [device for device in list_devices() if device.startswith(prefix)]
         try:
-            return load_active_calibration(od_device) is not None
+            return any(load_active_calibration(od_device) is not None for od_device in od_devices)
         except Exception as e:
             self.logger.warning(
-                "Unable to load active OD calibration for device %s for auto biomass signal selection: %s",
-                od_device,
+                "Unable to load active OD calibration for %s for auto biomass signal selection: %s",
+                ", ".join(od_devices),
                 e,
             )
             return False
@@ -180,7 +193,8 @@ class Turbidostat(DosingAutomationJob):
         if biomass_signal != "auto":
             return biomass_signal
 
-        if self._has_active_od_fused_estimator():
+        # od_fused is only published from photodiode readings.
+        if hardware.uses_photodiodes() and self._has_active_od_fused_estimator():
             return "od_fused"
 
         if self._has_active_od_calibration_for_resolved_angle():

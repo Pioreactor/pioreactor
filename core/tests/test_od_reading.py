@@ -12,6 +12,7 @@ import numpy as np
 import pioreactor.background_jobs.od_reading as od_reading_module
 import pytest
 from msgspec.json import decode
+from msgspec.json import encode
 from pioreactor import exc
 from pioreactor import structs
 from pioreactor import types as pt
@@ -21,15 +22,17 @@ from pioreactor.background_jobs.od_reading import ADCReader
 from pioreactor.background_jobs.od_reading import average_over_od_readings
 from pioreactor.background_jobs.od_reading import average_over_raw_pd_readings
 from pioreactor.background_jobs.od_reading import CachedBlankTransformer
-from pioreactor.background_jobs.od_reading import CachedCalibrationTransformer
 from pioreactor.background_jobs.od_reading import CachedEstimatorTransformer
 from pioreactor.background_jobs.od_reading import click_od_reading
-from pioreactor.background_jobs.od_reading import NullCalibrationTransformer
 from pioreactor.background_jobs.od_reading import NullEstimatorTransformer
+from pioreactor.background_jobs.od_reading import ODCalibrationTransformer
 from pioreactor.background_jobs.od_reading import ODReader
+from pioreactor.background_jobs.od_reading import photodiode_signal_scale
 from pioreactor.background_jobs.od_reading import PhotodiodeIrLedReferenceTrackerStaticInit
 from pioreactor.background_jobs.od_reading import PhotodiodeIrLedReferenceTrackerUnitInit
-from pioreactor.background_jobs.od_reading import start_od_reading
+from pioreactor.background_jobs.od_reading import PhotodiodeODDevice
+from pioreactor.background_jobs.od_reading import PhotodiodeODReader
+from pioreactor.background_jobs.od_reading import start_photodiode_od_reading
 from pioreactor.calibrations import load_active_calibration
 from pioreactor.config import config
 from pioreactor.config import temporary_config_change
@@ -50,8 +53,39 @@ from pioreactor.utils.timing import catchtime
 from pioreactor.utils.timing import current_utc_datetime
 from pioreactor.whoami import get_unit_name
 
-from .utils import FakeMQTTClient
 from .utils import wait_for
+
+
+def _photodiode_outputs(readings: structs.PhotodiodeODReadings) -> dict[pt.PdChannel, structs.ODSignal]:
+    return {
+        channel: structs.ODSignal(
+            name=reading.angle, angle=reading.angle, scale=photodiode_signal_scale(reading.ir_led_intensity)
+        )
+        for channel, reading in readings.ods.items()
+    }
+
+
+class _PhotodiodeCalibration:
+    """Apply the OD job's calibration transformer to photodiode readings, as the job does."""
+
+    def __init__(self, calibration: structs.ODCalibration) -> None:
+        self.transformer = ODCalibrationTransformer("photodiodes")
+        outputs = {
+            calibration.pd_channel: structs.ODSignal(
+                name=calibration.angle,
+                angle=calibration.angle,
+                scale=photodiode_signal_scale(calibration.ir_led_intensity),
+            )
+        }
+        self.transformer.hydrate(calibration, outputs)
+
+    def __call__(self, readings: structs.PhotodiodeODReadings) -> structs.ODReadings:
+        device_readings = structs.ODDeviceReadings(
+            timestamp=readings.timestamp,
+            values={channel: reading.od for channel, reading in readings.ods.items()},
+        )
+        published, _ = self.transformer(device_readings, _photodiode_outputs(readings))
+        return structs.ODReadings(timestamp=readings.timestamp, ods=published)
 
 
 def make_channels(channel1: str | None, channel2: str | None) -> dict[str, str | None]:
@@ -101,14 +135,14 @@ def _build_readings_for_concentration(concentration: float) -> dict[pt.PdAngle, 
     return readings
 
 
-def _build_od_readings(readings_by_angle: dict[pt.PdAngle, float]) -> structs.ODReadings:
+def _build_od_readings(readings_by_angle: dict[pt.PdAngle, float]) -> structs.PhotodiodeODReadings:
     timestamp = current_utc_datetime()
     channel_map: dict[pt.PdAngle, pt.PdChannel] = {
         "45": "1",
         "90": "2",
         "135": "3",
     }
-    ods: dict[pt.PdChannel, structs.ODReading] = {}
+    ods: dict[pt.PdChannel, structs.RawODReading] = {}
     for angle, reading in readings_by_angle.items():
         channel = channel_map[angle]
         ods[channel] = structs.RawODReading(
@@ -118,7 +152,7 @@ def _build_od_readings(readings_by_angle: dict[pt.PdAngle, float]) -> structs.OD
             channel=channel,
             ir_led_intensity=80.0,
         )
-    return structs.ODReadings(timestamp=timestamp, ods=ods)
+    return structs.PhotodiodeODReadings(timestamp=timestamp, ods=ods)
 
 
 def test_sin_regression_exactly_60hz() -> None:
@@ -139,12 +173,12 @@ def test_sin_regression_exactly_60hz() -> None:
     assert phi_ == pytest.approx(phi, abs=0.15)
 
 
-def test_duplicate_start_od_reading_fails_before_adc_reader_construction(
+def test_duplicate_start_photodiode_od_reading_fails_before_adc_reader_construction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    experiment = "test_duplicate_start_od_reading_fails_before_adc_reader_construction"
+    experiment = "test_duplicate_start_photodiode_od_reading_fails_before_adc_reader_construction"
 
-    with start_od_reading({"1": "90"}, interval=10.0, fake_data=True, experiment=experiment):
+    with start_photodiode_od_reading({"1": "90"}, interval=10.0, fake_data=True, experiment=experiment):
 
         def fail_if_constructed(*args: object, **kwargs: object) -> object:
             raise AssertionError("ADCReader should not be constructed on duplicate od_reading start.")
@@ -152,7 +186,7 @@ def test_duplicate_start_od_reading_fails_before_adc_reader_construction(
         monkeypatch.setattr(od_reading_module, "ADCReader", fail_if_constructed)
 
         with pytest.raises(JobPresentError):
-            start_od_reading({"1": "90"}, interval=10.0, fake_data=True, experiment=experiment)
+            start_photodiode_od_reading({"1": "90"}, interval=10.0, fake_data=True, experiment=experiment)
 
 
 def test_fake_data_sampling_does_not_wait_for_hardware_timing(
@@ -163,14 +197,14 @@ def test_fake_data_sampling_does_not_wait_for_hardware_timing(
 
     monkeypatch.setattr(od_reading_module, "sleep", fail_sleep)
 
-    with start_od_reading(
+    with start_photodiode_od_reading(
         make_channels("90", "REF"),
         interval=None,
         fake_data=True,
         calibration=False,
         estimator=False,
     ) as od:
-        assert od.record_from_adc() is not None
+        assert od.record() is not None
 
 
 def test_sin_regression_exactly_50hz() -> None:
@@ -244,16 +278,20 @@ def test_fused_od_updates_with_estimator() -> None:
     estimator_transformer.hydrate_estimator(estimator)
     channel_angle_map: dict[pt.PdChannel, pt.PdAngle] = {"1": "45", "2": "90", "3": "135"}
 
-    with ODReader(
-        channel_angle_map,
-        interval=None,
+    with PhotodiodeODReader(
+        lambda: PhotodiodeODDevice(
+            channel_angle_map,
+            interval=None,
+            unit=get_unit_name(),
+            experiment="test_fused_od_updates_with_estimator",
+            adc_reader=ADCReader(channels=list(channel_angle_map.keys()), fake_data=True, dynamic_gain=False),
+            estimator_transformer=estimator_transformer,
+        ),
         unit=get_unit_name(),
         experiment="test_fused_od_updates_with_estimator",
-        adc_reader=ADCReader(channels=list(channel_angle_map.keys()), fake_data=True, dynamic_gain=False),
-        calibration_transformer=NullCalibrationTransformer(),
-        estimator_transformer=estimator_transformer,
+        interval=None,
     ) as reader:
-        fused_od = reader.estimator_transformer(raw_readings)
+        fused_od = reader.device.estimator_transformer(raw_readings)
         if fused_od is not None:
             reader.od_fused = fused_od
         assert reader.od_fused is not None
@@ -269,16 +307,20 @@ def test_fused_od_skips_when_angle_missing() -> None:
     estimator_transformer.hydrate_estimator(estimator)
     channel_angle_map: dict[pt.PdChannel, pt.PdAngle] = {"1": "45", "2": "90", "3": "135"}
 
-    with ODReader(
-        channel_angle_map,
-        interval=None,
+    with PhotodiodeODReader(
+        lambda: PhotodiodeODDevice(
+            channel_angle_map,
+            interval=None,
+            unit=get_unit_name(),
+            experiment="test_fused_od_skips_when_angle_missing",
+            adc_reader=ADCReader(channels=list(channel_angle_map.keys()), fake_data=True, dynamic_gain=False),
+            estimator_transformer=estimator_transformer,
+        ),
         unit=get_unit_name(),
         experiment="test_fused_od_skips_when_angle_missing",
-        adc_reader=ADCReader(channels=list(channel_angle_map.keys()), fake_data=True, dynamic_gain=False),
-        calibration_transformer=NullCalibrationTransformer(),
-        estimator_transformer=estimator_transformer,
+        interval=None,
     ) as reader:
-        fused_od = reader.estimator_transformer(raw_readings)
+        fused_od = reader.device.estimator_transformer(raw_readings)
         if fused_od is not None:
             reader.od_fused = fused_od
         assert reader.od_fused is None
@@ -298,23 +340,27 @@ def test_fused_od_errors_when_ir_led_intensity_differs_from_estimator() -> None:
         estimator_transformer(raw_readings)
 
 
-def test_record_from_adc_handles_estimator_ir_led_intensity_mismatch() -> None:
+def test_record_handles_estimator_ir_led_intensity_mismatch() -> None:
     estimator = _build_fusion_estimator()
     estimator_transformer = CachedEstimatorTransformer()
     estimator_transformer.hydrate_estimator(estimator)
     channel_angle_map: dict[pt.PdChannel, pt.PdAngle] = {"1": "45", "2": "90", "3": "135"}
 
-    with ODReader(
-        channel_angle_map,
-        interval=None,
+    with PhotodiodeODReader(
+        lambda: PhotodiodeODDevice(
+            channel_angle_map,
+            interval=None,
+            unit=get_unit_name(),
+            experiment="test_record_handles_estimator_ir_led_intensity_mismatch",
+            adc_reader=ADCReader(channels=list(channel_angle_map.keys()), fake_data=True, dynamic_gain=False),
+            estimator_transformer=estimator_transformer,
+        ),
         unit=get_unit_name(),
-        experiment="test_record_from_adc_handles_estimator_ir_led_intensity_mismatch",
-        adc_reader=ADCReader(channels=list(channel_angle_map.keys()), fake_data=True, dynamic_gain=False),
-        calibration_transformer=NullCalibrationTransformer(),
-        estimator_transformer=estimator_transformer,
+        experiment="test_record_handles_estimator_ir_led_intensity_mismatch",
+        interval=None,
     ) as reader:
-        reader.ir_led_intensity = estimator.ir_led_intensity - 10.0
-        od_readings = reader.record_from_adc()
+        reader.set_ir_led_intensity(estimator.ir_led_intensity - 10.0)
+        od_readings = reader.record()
         assert od_readings is not None
         assert reader.od_fused is None
 
@@ -902,18 +948,18 @@ def test_ADC_picks_exact_frequency_for_perfect_signal() -> None:
 
 def test_error_thrown_if_wrong_angle() -> None:
     with pytest.raises(ValueError):
-        start_od_reading(make_channels("100", "135"), fake_data=True, experiment="test_error_thrown_if_wrong_angle")  # type: ignore
+        start_photodiode_od_reading(make_channels("100", "135"), fake_data=True, experiment="test_error_thrown_if_wrong_angle")  # type: ignore
 
     with pytest.raises(ValueError):
-        start_od_reading(make_channels("100", None), fake_data=True, experiment="test_error_thrown_if_wrong_angle")  # type: ignore
+        start_photodiode_od_reading(make_channels("100", None), fake_data=True, experiment="test_error_thrown_if_wrong_angle")  # type: ignore
 
     with pytest.raises(ValueError):
-        start_od_reading(make_channels("135", "99"), fake_data=True, experiment="test_error_thrown_if_wrong_angle")  # type: ignore
+        start_photodiode_od_reading(make_channels("135", "99"), fake_data=True, experiment="test_error_thrown_if_wrong_angle")  # type: ignore
 
     with pytest.raises(ValueError):
-        start_od_reading(make_channels("100", "REF"), fake_data=True, experiment="test_error_thrown_if_wrong_angle")  # type: ignore
+        start_photodiode_od_reading(make_channels("100", "REF"), fake_data=True, experiment="test_error_thrown_if_wrong_angle")  # type: ignore
 
-    st = start_od_reading(
+    st = start_photodiode_od_reading(
         make_channels("135", "90"), fake_data=True, experiment="test_error_thrown_if_wrong_angle"
     )
     st.clean_up()
@@ -956,14 +1002,16 @@ def test_sin_regression_all_negative() -> None:
 
 @pytest.mark.slow
 def test_simple_API() -> None:
-    od_job = start_od_reading(make_channels("90", "REF"), interval=100_000, fake_data=True, calibration=False)
+    od_job = start_photodiode_od_reading(
+        make_channels("90", "REF"), interval=100_000, fake_data=True, calibration=False
+    )
 
     for led_int in range(5, 70, 15):
         time.sleep(2)
-        od_job.ir_led_intensity = led_int
-        od_job.start_ir_led()
+        od_job.set_ir_led_intensity(led_int)
+        od_job.device.start_ir_led()
         assert od_job.ir_led_intensity == led_int
-        results = od_job.record_from_adc()
+        results = od_job.record()
         assert results is not None
         assert list(results.ods.keys()) == ["1"]
 
@@ -971,7 +1019,7 @@ def test_simple_API() -> None:
 
 
 def test_ability_to_be_iterated() -> None:
-    od_stream = start_od_reading(
+    od_stream = start_photodiode_od_reading(
         make_channels("90", "REF"),
         interval=0.01,
         fake_data=True,
@@ -995,11 +1043,11 @@ def test_ability_to_be_iterated() -> None:
 
 def test_add_pre_read_callback() -> None:
     def cb(od_job):
-        od_job.ir_led_intensity = 15
+        od_job.set_ir_led_intensity(15)
 
     ODReader.add_pre_read_callback(cb)
 
-    od = start_od_reading(make_channels("45", "REF"), interval=0.01, fake_data=True)
+    od = start_photodiode_od_reading(make_channels("45", "REF"), interval=0.01, fake_data=True)
     assert wait_for(lambda: od.ir_led_intensity == 15, timeout=1.0)
     od.clean_up()
 
@@ -1017,7 +1065,7 @@ def test_add_post_read_callback() -> None:
     with collect_all_logs_of_level(
         "CRITICAL", experiment="test_add_post_read_callback", unit="test"
     ) as bucket:
-        od = start_od_reading(
+        od = start_photodiode_od_reading(
             make_channels("45", "REF"),
             interval=1,
             fake_data=True,
@@ -1125,39 +1173,33 @@ def test_outliers_are_removed_in_sin_regression() -> None:
 
 
 def test_interval_is_empty() -> None:
-    with start_od_reading(make_channels("90", "REF"), interval=None, fake_data=True) as od:
-        assert not hasattr(od, "record_from_adc_timer")
+    with start_photodiode_od_reading(make_channels("90", "REF"), interval=None, fake_data=True) as od:
+        assert not hasattr(od, "record_timer")
         od.on_sleeping()
         od.on_sleeping_to_ready()
 
 
 def test_calibration_not_requested() -> None:
-    with start_od_reading(make_channels("90", "REF"), interval=None, fake_data=True, calibration=False) as od:
-        assert isinstance(od.calibration_transformer, NullCalibrationTransformer)
+    with start_photodiode_od_reading(
+        make_channels("90", "REF"), interval=None, fake_data=True, calibration=False
+    ) as od:
+        assert od.calibration_transformer.models == {}
         ts = current_utc_datetime()
-        x = structs.ODReadings(
-            timestamp=ts,
-            ods={
-                "2": structs.RawODReading(ir_led_intensity=80, od=0.1, angle="90", channel="2", timestamp=ts)
-            },
+        outputs = {
+            "1": structs.ODSignal(name="90", angle="90", scale=photodiode_signal_scale(80)),
+            "2": structs.ODSignal(name="90", angle="90", scale=photodiode_signal_scale(80)),
+        }
+        published, raw = od.calibration_transformer(
+            structs.ODDeviceReadings(timestamp=ts, values={"1": 0.5, "2": 0.23}), outputs
         )
-        assert od.calibration_transformer(x) == x
-
-        y = structs.ODReadings(
-            timestamp=ts,
-            ods={
-                "1": structs.RawODReading(ir_led_intensity=80, od=0.5, angle="90", channel="1", timestamp=ts),
-                "2": structs.RawODReading(
-                    ir_led_intensity=80, od=0.23, angle="90", channel="2", timestamp=ts
-                ),
-            },
-        )
-        assert od.calibration_transformer(y) == y
+        assert {channel: reading.od for channel, reading in published.items()} == {"1": 0.5, "2": 0.23}
+        assert all(reading.calibrated == 0 for reading in published.values())
+        assert raw == {}
 
 
 def test_cached_blank_transformer_subtracts_blank_from_od_readings() -> None:
     timestamp = current_utc_datetime()
-    od_readings = structs.ODReadings(
+    od_readings = structs.PhotodiodeODReadings(
         timestamp=timestamp,
         ods={
             "1": structs.RawODReading(
@@ -1187,7 +1229,7 @@ def test_cached_blank_transformer_subtracts_blank_from_od_readings() -> None:
 
 def test_cached_blank_transformer_rejects_od_reading_below_blank() -> None:
     timestamp = current_utc_datetime()
-    od_readings = structs.ODReadings(
+    od_readings = structs.PhotodiodeODReadings(
         timestamp=timestamp,
         ods={
             "1": structs.RawODReading(
@@ -1219,18 +1261,20 @@ def test_calibration_not_present() -> None:
     cal = load_active_calibration("od90")
     assert cal is None
 
-    with start_od_reading(make_channels("90", "REF"), interval=None, fake_data=True, calibration=cal) as od:
-        assert isinstance(od.calibration_transformer, NullCalibrationTransformer)
+    with start_photodiode_od_reading(
+        make_channels("90", "REF"), interval=None, fake_data=True, calibration=cal
+    ) as od:
+        assert od.calibration_transformer.models == {}
         assert len(od.calibration_transformer.models) == 0, od.calibration_transformer.models
 
 
-def test_start_od_reading_allows_blank_without_calibration_or_estimator() -> None:
-    experiment = "test_start_od_reading_allows_blank_without_calibration_or_estimator"
+def test_start_photodiode_od_reading_allows_blank_without_calibration_or_estimator() -> None:
+    experiment = "test_start_photodiode_od_reading_allows_blank_without_calibration_or_estimator"
 
     with local_persistent_storage("od_blank") as cache:
         cache[experiment] = '{"2": 0.15}'
 
-    with start_od_reading(
+    with start_photodiode_od_reading(
         make_channels("REF", "90"),
         interval=None,
         fake_data=True,
@@ -1239,11 +1283,11 @@ def test_start_od_reading_allows_blank_without_calibration_or_estimator() -> Non
         calibration=False,
         estimator=False,
     ) as od:
-        assert od.blank_transformer.od_blank == {"2": 0.15}
+        assert od.device.blank_transformer.od_blank == {"2": 0.15}
 
 
-def test_start_od_reading_rejects_blank_with_calibration() -> None:
-    experiment = "test_start_od_reading_rejects_blank_with_calibration"
+def test_start_photodiode_od_reading_rejects_blank_with_calibration() -> None:
+    experiment = "test_start_photodiode_od_reading_rejects_blank_with_calibration"
     calibration = structs.OD600Calibration(
         created_at=current_utc_datetime(),
         curve_data_=_poly_curve([2.0, 0.0]),
@@ -1259,7 +1303,7 @@ def test_start_od_reading_rejects_blank_with_calibration() -> None:
         cache[experiment] = '{"2": 0.15}'
 
     with pytest.raises(ValueError, match="incompatible with OD calibrations and fused estimators"):
-        start_od_reading(
+        start_photodiode_od_reading(
             make_channels("REF", "90"),
             interval=None,
             fake_data=True,
@@ -1271,8 +1315,10 @@ def test_start_od_reading_rejects_blank_with_calibration() -> None:
         )
 
 
-def test_start_od_reading_logs_blank_with_calibration_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    experiment = "test_start_od_reading_logs_blank_with_calibration_error"
+def test_start_photodiode_od_reading_logs_blank_with_calibration_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    experiment = "test_start_photodiode_od_reading_logs_blank_with_calibration_error"
     logged_errors: list[str] = []
 
     class FakeLogger:
@@ -1296,7 +1342,7 @@ def test_start_od_reading_logs_blank_with_calibration_error(monkeypatch: pytest.
     monkeypatch.setattr(od_reading_module, "create_logger", lambda *args, **kwargs: FakeLogger())
 
     with pytest.raises(ValueError, match="incompatible with OD calibrations and fused estimators"):
-        start_od_reading(
+        start_photodiode_od_reading(
             make_channels("REF", "90"),
             interval=None,
             fake_data=True,
@@ -1312,14 +1358,14 @@ def test_start_od_reading_logs_blank_with_calibration_error(monkeypatch: pytest.
     ]
 
 
-def test_start_od_reading_rejects_blank_with_estimator() -> None:
-    experiment = "test_start_od_reading_rejects_blank_with_estimator"
+def test_start_photodiode_od_reading_rejects_blank_with_estimator() -> None:
+    experiment = "test_start_photodiode_od_reading_rejects_blank_with_estimator"
 
     with local_persistent_storage("od_blank") as cache:
         cache[experiment] = '{"1": 0.05, "2": 0.15, "3": 0.2}'
 
     with pytest.raises(ValueError, match="incompatible with OD calibrations and fused estimators"):
-        start_od_reading(
+        start_photodiode_od_reading(
             {"1": "45", "2": "90", "3": "135"},
             interval=None,
             fake_data=True,
@@ -1354,7 +1400,7 @@ def test_calibration_duplicate_channel_raises_value_error() -> None:
     )
 
     with pytest.raises(ValueError, match="already hydrated"):
-        start_od_reading(
+        start_photodiode_od_reading(
             make_channels("REF", "90"),
             interval=None,
             fake_data=True,
@@ -1404,7 +1450,7 @@ def test_calibration_multi_angle_active_calibrations() -> None:
     cal_135.set_as_active_calibration_for_device("od135")
 
     channels = {"1": "REF", "2": "90", "3": "45", "4": "135"}
-    with start_od_reading(
+    with start_photodiode_od_reading(
         channels,
         interval=None,
         fake_data=True,
@@ -1413,7 +1459,7 @@ def test_calibration_multi_angle_active_calibrations() -> None:
         calibration=True,
         ir_led_intensity=90.0,
     ) as od:
-        assert isinstance(od.calibration_transformer, CachedCalibrationTransformer)
+        assert od.calibration_transformer.models
         assert set(od.calibration_transformer.models.keys()) == {"2", "3", "4"}
 
         voltage = 1.0
@@ -1438,7 +1484,7 @@ def test_calibration_simple_linear_calibration_positive_slope() -> None:
 
     cal.set_as_active_calibration_for_device("od90")
 
-    with start_od_reading(
+    with start_photodiode_od_reading(
         make_channels("REF", "90"),
         interval=None,
         fake_data=True,
@@ -1447,7 +1493,7 @@ def test_calibration_simple_linear_calibration_positive_slope() -> None:
         calibration=cal,
         ir_led_intensity=90.0,
     ) as od:
-        assert isinstance(od.calibration_transformer, CachedCalibrationTransformer)
+        assert od.calibration_transformer.models
 
         voltage = 0.0
         assert od.calibration_transformer.models["2"](voltage) == (voltage - 0) / 2
@@ -1479,7 +1525,7 @@ def test_calibration_simple_linear_calibration_negative_slope() -> None:
 
     cal.set_as_active_calibration_for_device("od90")
 
-    with start_od_reading(
+    with start_photodiode_od_reading(
         make_channels("REF", "90"),
         interval=None,
         fake_data=True,
@@ -1488,7 +1534,7 @@ def test_calibration_simple_linear_calibration_negative_slope() -> None:
         calibration=cal,
         ir_led_intensity=90.0,
     ) as od:
-        assert isinstance(od.calibration_transformer, CachedCalibrationTransformer)
+        assert od.calibration_transformer.models
 
         voltage = 0.0
         assert od.calibration_transformer.models["2"](voltage) == (voltage - 2) / (-0.1)
@@ -1527,7 +1573,7 @@ def test_calibration_simple_quadratic_calibration() -> None:
 
     cal.set_as_active_calibration_for_device("od90")
 
-    with start_od_reading(
+    with start_photodiode_od_reading(
         make_channels("REF", "90"),
         interval=None,
         fake_data=True,
@@ -1536,7 +1582,7 @@ def test_calibration_simple_quadratic_calibration() -> None:
         calibration=cal,
         ir_led_intensity=90.0,
     ) as od:
-        assert isinstance(od.calibration_transformer, CachedCalibrationTransformer)
+        assert od.calibration_transformer.models
         x = 0.5
         assert abs(od.calibration_transformer.models["2"](x) - np.sqrt(3 / 5)) < 0.001
 
@@ -1559,7 +1605,7 @@ def test_calibration_multi_modal() -> None:
 
     cal.set_as_active_calibration_for_device("od90")
 
-    with start_od_reading(
+    with start_photodiode_od_reading(
         make_channels("REF", "90"),
         interval=None,
         fake_data=True,
@@ -1567,7 +1613,7 @@ def test_calibration_multi_modal() -> None:
         calibration=cal,
         ir_led_intensity=90.0,
     ) as od:
-        assert isinstance(od.calibration_transformer, CachedCalibrationTransformer)
+        assert od.calibration_transformer.models
         for i in range(0, 1000):
             voltage = np.polyval(poly, i / 1000)
             print(voltage)
@@ -1609,7 +1655,7 @@ def test_calibration_errors_when_ir_led_differs(
             exc.CalibrationError,
             match=r"calibration `startup_intensity_mismatch`.*50\.0.*90\.0",
         ):
-            start_od_reading(
+            start_photodiode_od_reading(
                 make_channels("REF", "90"),
                 interval=1,
                 fake_data=True,
@@ -1633,7 +1679,7 @@ def test_estimator_intensity_mismatch_skips_od_fused_but_starts(
         estimator.set_as_active_calibration_for_device(pt.OD_FUSED_DEVICE)
 
     with temporary_config_change(config, "od_reading.config", "ir_led_intensity", configured_intensity):
-        with start_od_reading(
+        with start_photodiode_od_reading(
             {"1": "45", "2": "90", "3": "135"},
             interval=None,
             fake_data=True,
@@ -1642,8 +1688,8 @@ def test_estimator_intensity_mismatch_skips_od_fused_but_starts(
             estimator=True if active else estimator,
             ir_led_intensity=intensity_override,
         ) as od:
-            assert od.estimator_transformer.estimator is None
-            assert od.record_from_adc() is not None
+            assert od.device.estimator_transformer.estimator is None
+            assert od.record() is not None
 
 
 @pytest.mark.parametrize("contents", [None, "estimator_name: [\n"])
@@ -1661,7 +1707,7 @@ def test_unreadable_active_estimator_skips_od_fused_but_starts(
         previous = c.get(pt.OD_FUSED_DEVICE)
         c[pt.OD_FUSED_DEVICE] = "broken"
     try:
-        with start_od_reading(
+        with start_photodiode_od_reading(
             {"1": "45", "2": "90", "3": "135"},
             interval=None,
             fake_data=True,
@@ -1669,8 +1715,8 @@ def test_unreadable_active_estimator_skips_od_fused_but_starts(
             calibration=False,
             estimator=True,
         ) as od:
-            assert od.estimator_transformer.estimator is None
-            assert od.record_from_adc() is not None
+            assert od.device.estimator_transformer.estimator is None
+            assert od.record() is not None
     finally:
         with local_persistent_storage("active_estimators") as c:
             if previous is None:
@@ -1686,7 +1732,9 @@ def test_non_numeric_ir_led_intensity_errors_before_hardware_setup(monkeypatch: 
     monkeypatch.setattr(od_reading_module, "ADCReader", fail_if_constructed)
     with temporary_config_change(config, "od_reading.config", "ir_led_intensity", "auto"):
         with pytest.raises(ValueError, match=r"ir_led_intensity must be a number.*`auto`"):
-            start_od_reading(make_channels("REF", "90"), interval=None, fake_data=True, calibration=False)
+            start_photodiode_od_reading(
+                make_channels("REF", "90"), interval=None, fake_data=True, calibration=False
+            )
 
 
 @pytest.mark.parametrize("use_estimator", [False, True])
@@ -1705,7 +1753,7 @@ def test_matching_intensity_override_allows_od_startup(
         calibrated_on_pioreactor_unit=get_unit_name(),
     )
     with temporary_config_change(config, "od_reading.config", "ir_led_intensity", configured_intensity):
-        with start_od_reading(
+        with start_photodiode_od_reading(
             {"1": "45", "2": "90", "3": "135"},
             interval=None,
             fake_data=True,
@@ -1751,11 +1799,10 @@ def test_calibration_with_irl_data1() -> None:
 
     cal.set_as_active_calibration_for_device("od90")
 
-    cc = CachedCalibrationTransformer()
-    cc.hydate_models(cal)
+    cc = _PhotodiodeCalibration(cal)
 
-    def float_to_od_readings_struct(ch: pt.PdChannel, v: float) -> structs.ODReadings:
-        return structs.ODReadings(
+    def float_to_od_readings_struct(ch: pt.PdChannel, v: float) -> structs.PhotodiodeODReadings:
+        return structs.PhotodiodeODReadings(
             timestamp=current_utc_datetime(),
             ods={
                 ch: structs.RawODReading(
@@ -1860,10 +1907,11 @@ def test_od_reader_pauses_local_dosing_automation_when_ir_reference_is_noisy(moc
         "2": structs.RawPDReading(reading=0.5, channel="2"),
     }
 
-    od = ODReader.__new__(ODReader)
+    od = PhotodiodeODDevice.__new__(PhotodiodeODDevice)
     object.__setattr__(od, "unit", get_unit_name())
     object.__setattr__(od, "experiment", experiment)
-    object.__setattr__(od, "pub_client", FakeMQTTClient(on_publish=record_publish))
+    object.__setattr__(od, "_logger", None)
+    mocker.patch("pioreactor.background_jobs.od_reading.publish", side_effect=record_publish)
     object.__setattr__(od, "channel_angle_map", {"2": "90"})
     object.__setattr__(od, "ir_led_intensity", 80.0)
     od.adc_reader = mocker.Mock()
@@ -1945,10 +1993,10 @@ def test_unit_reference_recovers_from_invalid_cached_baseline(invalid_ref: float
 
 def test_ref_normalization_unity_uses_unit_init() -> None:
     with temporary_config_change(config, "od_reading.config", "ref_normalization", "unity"):
-        with start_od_reading(
+        with start_photodiode_od_reading(
             make_channels("90", "REF"), interval=None, fake_data=True, calibration=False
         ) as od:
-            assert isinstance(od.ir_led_reference_transformer, PhotodiodeIrLedReferenceTrackerUnitInit)
+            assert isinstance(od.device.ir_led_reference_transformer, PhotodiodeIrLedReferenceTrackerUnitInit)
 
 
 def test_dark_offset_turns_off_all_leds(mocker) -> None:
@@ -1972,13 +2020,17 @@ def test_dark_offset_turns_off_all_leds(mocker) -> None:
 
     mocker.patch.object(adc_reader, "set_offsets", side_effect=capture_led_state_during_offset)
 
-    with ODReader(
-        {"1": "90"},
-        interval=None,
+    with PhotodiodeODReader(
+        lambda: PhotodiodeODDevice(
+            {"1": "90"},
+            interval=None,
+            unit=unit,
+            experiment=experiment,
+            adc_reader=adc_reader,
+        ),
         unit=unit,
         experiment=experiment,
-        adc_reader=adc_reader,
-        calibration_transformer=NullCalibrationTransformer(),
+        interval=None,
     ):
         pass
 
@@ -2003,14 +2055,18 @@ def test_ODReader_with_multiple_angles_and_a_ref() -> None:
         ir_led_reference_channel,  # type: ignore
     )
 
-    with ODReader(
-        channel_angle_map,  # type: ignore
-        interval=3,
+    with PhotodiodeODReader(
+        lambda: PhotodiodeODDevice(
+            channel_angle_map,  # type: ignore
+            interval=3,
+            unit=get_unit_name(),
+            experiment=experiment,
+            adc_reader=ADCReader(channels=channels, fake_data=True, dynamic_gain=False),  # type: ignore
+            ir_led_reference_tracker=ir_led_reference_tracker,
+        ),
         unit=get_unit_name(),
         experiment=experiment,
-        adc_reader=ADCReader(channels=channels, fake_data=True, dynamic_gain=False),  # type: ignore
-        ir_led_reference_tracker=ir_led_reference_tracker,
-        calibration_transformer=NullCalibrationTransformer(),
+        interval=3,
     ) as odr:
         for i, signal in enumerate(odr):
             print(signal)
@@ -2036,7 +2092,7 @@ def test_calibration_data_from_user1() -> None:
 
     calibration.set_as_active_calibration_for_device("od90")
 
-    with start_od_reading(
+    with start_photodiode_od_reading(
         make_channels("REF", "90"),
         interval=None,
         fake_data=True,
@@ -2044,7 +2100,7 @@ def test_calibration_data_from_user1() -> None:
         calibration=calibration,
         ir_led_intensity=90.0,
     ) as od:
-        assert isinstance(od.calibration_transformer, CachedCalibrationTransformer)
+        assert od.calibration_transformer.models
         infer = od.calibration_transformer.models["2"]
 
         # try varying voltage up over and across the lower bound, and assert we are always non-decreasing.
@@ -2080,7 +2136,7 @@ def test_calibration_data_from_user2() -> None:
 
     cal.set_as_active_calibration_for_device("od90")
 
-    with start_od_reading(
+    with start_photodiode_od_reading(
         make_channels("REF", "90"),
         interval=None,
         fake_data=True,
@@ -2088,7 +2144,7 @@ def test_calibration_data_from_user2() -> None:
         calibration=cal,
         ir_led_intensity=90.0,
     ) as od:
-        assert isinstance(od.calibration_transformer, CachedCalibrationTransformer)
+        assert od.calibration_transformer.models
         infer = od.calibration_transformer.models["2"]
 
         # try varying voltage up over and across the lower bound, and assert we are always non-decreasing.
@@ -2104,7 +2160,7 @@ def test_at_least_one_channel() -> None:
     experiment = "test_at_least_one_channel"
 
     with pytest.raises(ValueError):
-        with start_od_reading(
+        with start_photodiode_od_reading(
             make_channels(None, None), interval=None, fake_data=True, experiment=experiment
         ):
             pass
@@ -2114,7 +2170,7 @@ def test_at_least_one_signal_channel() -> None:
     experiment = "test_at_least_one_signal_channel"
 
     with pytest.raises(ValueError):
-        with start_od_reading(
+        with start_photodiode_od_reading(
             make_channels("REF", None), interval=None, fake_data=True, experiment=experiment
         ):
             pass
@@ -2124,7 +2180,9 @@ def test_only_one_ref_channel_allowed() -> None:
     experiment = "test_only_one_ref_channel_allowed"
 
     with pytest.raises(ValueError):
-        with start_od_reading({"1": "REF", "2": "REF"}, interval=None, fake_data=True, experiment=experiment):
+        with start_photodiode_od_reading(
+            {"1": "REF", "2": "REF"}, interval=None, fake_data=True, experiment=experiment
+        ):
             pass
 
 
@@ -2142,13 +2200,13 @@ def test_click_od_reading_errors_cleanly_when_seconds_between_readings_is_zero()
 def test_supports_more_photodiode_channels() -> None:
     experiment = "test_supports_more_photodiode_channels"
 
-    with start_od_reading(
+    with start_photodiode_od_reading(
         {"1": "90", "2": "REF", "3": "135", "4": "45"},
         interval=None,
         fake_data=True,
         experiment=experiment,
     ) as od:
-        assert set(od.channel_angle_map.keys()) == {"1", "3", "4"}
+        assert set(od.device.channel_angle_map.keys()) == {"1", "3", "4"}
 
 
 def test_can_pass_config_section_directly() -> None:
@@ -2163,7 +2221,7 @@ def test_can_pass_config_section_directly() -> None:
         ],
     ):
         section = config["od_config.photodiode_channel"]
-        with start_od_reading(
+        with start_photodiode_od_reading(
             section,
             interval=None,
             fake_data=True,
@@ -2171,7 +2229,7 @@ def test_can_pass_config_section_directly() -> None:
             calibration=False,
             estimator=False,
         ) as od:
-            assert set(od.channel_angle_map.keys()) == {"1"}
+            assert set(od.device.channel_angle_map.keys()) == {"1"}
 
 
 def test_config_section_omits_empty_photodiode_channels() -> None:
@@ -2186,7 +2244,7 @@ def test_config_section_omits_empty_photodiode_channels() -> None:
         ],
     ):
         section = config["od_config.photodiode_channel"]
-        with start_od_reading(
+        with start_photodiode_od_reading(
             section,
             interval=None,
             fake_data=True,
@@ -2194,11 +2252,11 @@ def test_config_section_omits_empty_photodiode_channels() -> None:
             calibration=False,
             estimator=False,
         ) as od:
-            assert set(od.channel_angle_map.keys()) == {"2"}
-            assert set(od.adc_reader.channels) == {"1", "2"}
+            assert set(od.device.channel_angle_map.keys()) == {"2"}
+            assert set(od.device.adc_reader.channels) == {"1", "2"}
 
 
-def test_CachedCalibrationTransformer_with_real_calibration() -> None:
+def test_calibration_transformer_with_real_calibration() -> None:
     calibration = structs.OD600Calibration(
         angle="90",
         curve_data_=_poly_curve(
@@ -2306,11 +2364,10 @@ def test_CachedCalibrationTransformer_with_real_calibration() -> None:
 
     calibration.set_as_active_calibration_for_device("od90")
 
-    cal_transformer = CachedCalibrationTransformer()
-    cal_transformer.hydate_models(calibration)
+    cal_transformer = _PhotodiodeCalibration(calibration)
 
-    def float_to_od_readings_struct(ch: pt.PdChannel, v: float) -> structs.ODReadings:
-        return structs.ODReadings(
+    def float_to_od_readings_struct(ch: pt.PdChannel, v: float) -> structs.PhotodiodeODReadings:
+        return structs.PhotodiodeODReadings(
             timestamp=current_utc_datetime(),
             ods={
                 ch: structs.RawODReading(
@@ -2333,8 +2390,7 @@ def test_calibration_warning_reports_fitted_voltage_at_od_bound(monkeypatch: pyt
         angle="90",
         pd_channel="2",
     )
-    transformer = CachedCalibrationTransformer()
-    transformer.hydate_models(calibration)
+    transformer = _PhotodiodeCalibration(calibration).transformer
     warnings: list[str] = []
     monkeypatch.setattr(transformer.logger, "warning", warnings.append)
 
@@ -2355,11 +2411,10 @@ def test_calibration_trims_to_voltage_extrema() -> None:
         calibration_name="trim_extrema",
     )
 
-    transformer = CachedCalibrationTransformer()
-    transformer.hydate_models(calibration)
+    transformer = _PhotodiodeCalibration(calibration)
 
-    def to_od_readings(voltage: float) -> structs.ODReadings:
-        return structs.ODReadings(
+    def to_od_readings(voltage: float) -> structs.PhotodiodeODReadings:
+        return structs.PhotodiodeODReadings(
             timestamp=current_utc_datetime(),
             ods={
                 "2": structs.RawODReading(
@@ -2397,11 +2452,10 @@ def test_calibration_with_misaligned_voltage_and_od_extrema() -> None:
         pd_channel="1",
     )
 
-    transformer = CachedCalibrationTransformer()
-    transformer.hydate_models(calibration)
+    transformer = _PhotodiodeCalibration(calibration)
 
-    def to_od_readings(voltage: float) -> structs.ODReadings:
-        return structs.ODReadings(
+    def to_od_readings(voltage: float) -> structs.PhotodiodeODReadings:
+        return structs.PhotodiodeODReadings(
             timestamp=current_utc_datetime(),
             ods={
                 "1": structs.RawODReading(
@@ -2452,11 +2506,11 @@ def test_mandys_calibration() -> None:
 
 @pytest.mark.slow
 def test_setting_interval_while_sleeping_preserves_pause(monkeypatch: pytest.MonkeyPatch) -> None:
-    with start_od_reading(
+    with start_photodiode_od_reading(
         make_channels("90", "REF"), interval=None, fake_data=True, calibration=False, estimator=False
     ) as od:
         sampled = Event()
-        monkeypatch.setattr(od, "record_from_adc", sampled.set)
+        monkeypatch.setattr(od, "record", sampled.set)
         od.set_state(od.SLEEPING)
         od.set_interval(0.02)
         assert not sampled.wait(0.1)
@@ -2472,7 +2526,7 @@ def test_setting_interval_while_sleeping_preserves_pause(monkeypatch: pytest.Mon
 @pytest.mark.slow
 def test_setting_interval_after_starting() -> None:
     initial_interval = 2
-    with start_od_reading(
+    with start_photodiode_od_reading(
         make_channels("90", "REF"), interval=initial_interval, fake_data=True, calibration=False
     ) as od:
         next(od)
@@ -2514,7 +2568,7 @@ def test_raw_and_calibrated_data_is_published_if_calibration_is_used() -> None:
         recorded_data={"y": [0, 1, 2], "x": [0, 1, 2]},
     )
 
-    with start_od_reading(
+    with start_photodiode_od_reading(
         make_channels("REF", "90"),
         interval=None,
         fake_data=True,
@@ -2522,27 +2576,32 @@ def test_raw_and_calibrated_data_is_published_if_calibration_is_used() -> None:
         calibration=calibration,
         ir_led_intensity=70,
     ) as od_job:
-        od_job.record_from_adc()
-        assert isinstance(od_job.calibration_transformer, CachedCalibrationTransformer)
+        od_job.record()
+        assert od_job.calibration_transformer.models
         assert od_job.ods is not None
         assert od_job.od2 is not None
-        assert od_job.calibrated_od2 is not None
         assert od_job.raw_od2 is not None
+        assert od_job.od2.calibrated == 1
+        assert od_job.raw_od2.calibrated == 0
+        assert od_job.raw_od2.angle == "90"
+        assert od_job.raw_od2.od != od_job.od2.od
+        assert set(decode(encode(od_job.od2))) == {"timestamp", "od", "channel", "angle", "calibrated"}
+        assert set(decode(encode(od_job.raw_od2))) == {"timestamp", "od", "channel", "angle", "calibrated"}
 
     # if no calibration is used:
-    with start_od_reading(
+    with start_photodiode_od_reading(
         make_channels("REF", "90"),
         interval=None,
         fake_data=True,
         experiment=experiment,
         calibration=False,
     ) as od_job:
-        od_job.record_from_adc()
-        assert isinstance(od_job.calibration_transformer, NullCalibrationTransformer)
+        od_job.record()
+        assert od_job.calibration_transformer.models == {}
         assert od_job.ods is not None
         assert od_job.od2 is not None
-        assert od_job.calibrated_od2 is None
         assert od_job.raw_od2 is None
+        assert od_job.od2.calibrated == 0
 
 
 def test_raw_published_even_if_calibration_is_bad() -> None:
@@ -2559,7 +2618,7 @@ def test_raw_published_even_if_calibration_is_bad() -> None:
         recorded_data={"y": [0, 1], "x": [0, 1]},
     )
 
-    with start_od_reading(
+    with start_photodiode_od_reading(
         make_channels("REF", "90"),
         interval=None,
         fake_data=True,
@@ -2567,24 +2626,24 @@ def test_raw_published_even_if_calibration_is_bad() -> None:
         calibration=calibration,
         ir_led_intensity=50,
     ) as od_job:
-        od_job.record_from_adc()
-        assert isinstance(od_job.calibration_transformer, CachedCalibrationTransformer)
+        od_job.record()
+        assert od_job.calibration_transformer.models
         assert od_job.raw_od2 is not None  # here!
 
 
 def test_ir_led_on_and_rest_off_state_turns_off_other_leds_by_default() -> None:
     # By default, turn_off_leds_during_reading is True: only IR channel should be on
     with temporary_config_change(config, "od_reading.config", "turn_off_leds_during_reading", "True"):
-        with start_od_reading(
+        with start_photodiode_od_reading(
             make_channels("90", "REF"), interval=None, fake_data=True, calibration=False
         ) as od:
             # set a custom IR intensity and verify desired state
-            od.ir_led_intensity = 42.0
-            state = od.ir_led_on_and_rest_off_state
+            od.set_ir_led_intensity(42.0)
+            state = od.device.ir_led_on_and_rest_off_state
             # All LED channels should be present; only IR channel has intensity
             assert set(state) == set(ALL_LED_CHANNELS)
             for ch in ALL_LED_CHANNELS:
-                expected = od.ir_led_intensity if ch == od.ir_channel else 0.0
+                expected = od.ir_led_intensity if ch == od.device.ir_channel else 0.0
                 assert state[ch] == expected
 
 
@@ -2598,16 +2657,16 @@ def test_ir_led_on_and_rest_off_state_leaves_other_leds_intact_when_disabled() -
             for ch, val in init_states.items():
                 cache[ch] = val
 
-        with start_od_reading(
+        with start_photodiode_od_reading(
             make_channels("REF", "90"), interval=None, fake_data=True, calibration=False, estimator=False
         ) as od:
             # set IR intensity and perform a single reading to exercise the LED context
-            _ = od.record_from_adc()
+            _ = od.record()
 
             # after reading, non-IR LEDs should retain their original intensities
             with local_intermittent_storage("leds") as cache_after:
                 for ch, val in init_states.items():
-                    if ch == od.ir_channel:
+                    if ch == od.device.ir_channel:
                         assert cache_after[ch] == 0.0
                     else:
                         assert cache_after[ch] == val, f"LED {ch} was modified during read"
@@ -2641,7 +2700,7 @@ def test_od_initialization_owns_led_locks_until_ir_is_off(monkeypatch: pytest.Mo
     monkeypatch.setattr(od_reading_module.led_utils, "lock_leds_temporarily", tracked_lock_leds_temporarily)
     monkeypatch.setattr(od_reading_module.led_utils, "led_intensity", tracked_led_intensity)
 
-    od = start_od_reading(
+    od = start_photodiode_od_reading(
         make_channels("90", "REF"), interval=None, fake_data=True, calibration=False, estimator=False
     )
     try:
@@ -2693,7 +2752,7 @@ def test_od_initialization_exception_forces_ir_off_before_unlock(
     )
 
     with pytest.raises(RuntimeError, match="synthetic tuning failure"):
-        start_od_reading(
+        start_photodiode_od_reading(
             make_channels("90", "REF"),
             interval=None,
             fake_data=True,
@@ -2712,7 +2771,7 @@ def test_od_initialization_exception_forces_ir_off_before_unlock(
 def test_od_reading_forces_ir_off_before_unlock_on_success_and_exception(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    od = start_od_reading(
+    od = start_photodiode_od_reading(
         make_channels("90", "REF"), interval=None, fake_data=True, calibration=False, estimator=False
     )
     original_lock_leds_temporarily = od_reading_module.led_utils.lock_leds_temporarily
@@ -2751,17 +2810,17 @@ def test_od_reading_forces_ir_off_before_unlock_on_success_and_exception(
     monkeypatch.setattr(od_reading_module.led_utils, "led_intensity", tracked_led_intensity)
 
     try:
-        assert od.record_from_adc() is not None
+        assert od.record() is not None
         assert_ir_off_precedes_unlock()
 
         events.clear()
         monkeypatch.setattr(
-            od,
+            od.device,
             "_read_from_adc",
             lambda: (_ for _ in ()).throw(RuntimeError("synthetic reading failure")),
         )
         with pytest.raises(RuntimeError, match="synthetic reading failure"):
-            od.record_from_adc()
+            od.record()
         assert_ir_off_precedes_unlock()
     finally:
         od.clean_up()
@@ -2772,18 +2831,18 @@ def test_calibration_failure_clears_previous_od_state(monkeypatch) -> None:
     raw_reading = _build_od_readings({"45": 0.5})
     monkeypatch.setattr("pioreactor.background_jobs.od_reading.random.random", lambda: 1.0)
 
-    class FlakyCalibrationTransformer(NullCalibrationTransformer):
+    class FlakyCalibrationTransformer(ODCalibrationTransformer):
         def __init__(self) -> None:
-            super().__init__()
+            super().__init__("photodiodes")
             self.calls = 0
 
-        def __call__(self, batched_readings: structs.ODReadings) -> structs.ODReadings:
+        def __call__(self, readings, outputs):  # type: ignore[no-untyped-def]
             self.calls += 1
             if self.calls == 1:
-                return batched_readings
+                return super().__call__(readings, outputs)
             raise exc.CalibrationError("synthetic calibration failure")
 
-    with start_od_reading(
+    with start_photodiode_od_reading(
         make_channels("45", "REF"),
         interval=None,
         fake_data=True,
@@ -2791,16 +2850,16 @@ def test_calibration_failure_clears_previous_od_state(monkeypatch) -> None:
         calibration=False,
         estimator=False,
     ) as od_job:
-        monkeypatch.setattr(od_job, "_read_from_adc", lambda: raw_reading)
+        monkeypatch.setattr(od_job.device, "_read_from_adc", lambda: raw_reading)
         od_job.calibration_transformer = FlakyCalibrationTransformer()
 
-        first = od_job.record_from_adc()
+        first = od_job.record()
         assert first is not None
         assert od_job.ods is not None
         assert od_job.od1 is not None
 
         with pytest.raises(exc.CalibrationError, match="synthetic calibration failure"):
-            od_job.record_from_adc()
+            od_job.record()
 
         assert od_job.ods is None
         assert od_job.od1 is None
@@ -2816,13 +2875,13 @@ def test_fused_od_is_cleared_when_estimator_returns_none(monkeypatch) -> None:
             super().__init__()
             self.calls = 0
 
-        def __call__(self, raw_od_readings: structs.ODReadings) -> structs.ODFused | None:
+        def __call__(self, raw_od_readings: structs.PhotodiodeODReadings) -> structs.ODFused | None:
             self.calls += 1
             if self.calls == 1:
                 return structs.ODFused(od_fused=0.5, timestamp=raw_od_readings.timestamp)
             return None
 
-    with start_od_reading(
+    with start_photodiode_od_reading(
         make_channels("45", "REF"),
         interval=None,
         fake_data=True,
@@ -2830,8 +2889,8 @@ def test_fused_od_is_cleared_when_estimator_returns_none(monkeypatch) -> None:
         calibration=False,
         estimator=False,
     ) as od_job:
-        monkeypatch.setattr(od_job, "_read_from_adc", lambda: raw_reading)
-        od_job.estimator_transformer = FlakyEstimatorTransformer()
+        monkeypatch.setattr(od_job.device, "_read_from_adc", lambda: raw_reading)
+        od_job.device.estimator_transformer = FlakyEstimatorTransformer()
         published_od_fused_values: list[structs.ODFused | None] = []
         original_publish_setting = od_job._publish_setting
 
@@ -2842,13 +2901,13 @@ def test_fused_od_is_cleared_when_estimator_returns_none(monkeypatch) -> None:
 
         monkeypatch.setattr(od_job, "_publish_setting", capture_od_fused_publish)
 
-        od_job.record_from_adc()
+        od_job.record()
         assert od_job.od_fused is not None
 
-        od_job.record_from_adc()
+        od_job.record()
         assert od_job.od_fused is None
 
-        od_job.record_from_adc()
+        od_job.record()
         assert od_job.od_fused is None
         assert published_od_fused_values == [
             structs.ODFused(od_fused=0.5, timestamp=raw_reading.timestamp),
@@ -2861,11 +2920,11 @@ def test_od_samples_are_live_only_and_aggregate_is_retained(monkeypatch: pytest.
     root = f"pioreactor/{get_unit_name()}/{experiment}/od_reading"
     diagnostic = "relative_intensity_of_ir_led"
     live_settings = {diagnostic} | {
-        f"{prefix}{channel}" for prefix in ("od", "raw_od", "calibrated_od") for channel in range(1, 5)
+        f"{prefix}{channel}" for prefix in ("od", "raw_od") for channel in range(1, 5)
     }
     monkeypatch.setattr("pioreactor.background_jobs.od_reading.random.random", lambda: 0.0)
 
-    with start_od_reading(
+    with start_photodiode_od_reading(
         make_channels("90", "REF"),
         interval=None,
         fake_data=True,
@@ -2883,16 +2942,14 @@ def test_od_samples_are_live_only_and_aggregate_is_retained(monkeypatch: pytest.
         ) as listener:
             listener.subscribe([(f"{root}/{name}", 2) for name in live_settings])
             assert subscribed.wait(2)
-            sample = od_job.record_from_adc()
+            sample = od_job.record()
             assert sample is not None
-            readings = [messages.get(timeout=2) for _ in range(4)]
+            readings = [messages.get(timeout=2) for _ in range(3)]
             by_topic = {msg.topic: msg.payload for msg in readings}
-            assert (
-                decode(by_topic[f"{root}/calibrated_od1"], type=structs.CalibratedODReading)
-                == sample.ods["1"]
-            )
-            assert by_topic[f"{root}/od1"] == by_topic[f"{root}/calibrated_od1"]
-            assert decode(by_topic[f"{root}/raw_od1"], type=structs.RawODReading) == od_job.raw_od1
+            assert decode(by_topic[f"{root}/od1"], type=structs.ODReading) == sample.ods["1"]
+            assert sample.ods["1"].calibrated == 1
+            raw = decode(by_topic[f"{root}/raw_od1"], type=structs.ODReading)
+            assert raw == od_job.raw_od1 and raw.calibrated == 0
             payload = decode(by_topic[f"{root}/{diagnostic}"])
             assert diagnostic in payload and "timestamp" in payload
             with JobManager() as jm:
@@ -2937,31 +2994,31 @@ def test_average_over_od_readings_uses_per_channel_counts() -> None:
         structs.ODReadings(
             timestamp=timestamp,
             ods={
-                "1": structs.RawODReading(
+                "1": structs.ODReading(
                     timestamp=timestamp,
                     angle="45",
                     od=1.0,
                     channel="1",
-                    ir_led_intensity=70.0,
+                    calibrated=0,
                 ),
-                "2": structs.RawODReading(
+                "2": structs.ODReading(
                     timestamp=timestamp,
                     angle="90",
                     od=3.0,
                     channel="2",
-                    ir_led_intensity=70.0,
+                    calibrated=0,
                 ),
             },
         ),
         structs.ODReadings(
             timestamp=timestamp,
             ods={
-                "1": structs.RawODReading(
+                "1": structs.ODReading(
                     timestamp=timestamp,
                     angle="45",
                     od=5.0,
                     channel="1",
-                    ir_led_intensity=70.0,
+                    calibrated=0,
                 ),
             },
         ),
@@ -2987,7 +3044,7 @@ def _linear_od90_calibration(pd_channel: pt.PdChannel) -> structs.OD600Calibrati
 def test_start_od_reading_rejects_calibration_for_a_channel_now_at_another_angle() -> None:
     # calibrated at 90° on channel 2, but channel 2 has since been configured as 45°.
     with pytest.raises(exc.CalibrationError, match="now configured as 45"):
-        start_od_reading(
+        start_photodiode_od_reading(
             make_channels("REF", "45"),
             interval=None,
             fake_data=True,
@@ -3010,7 +3067,7 @@ def test_start_od_reading_with_two_channels_at_the_same_angle_loads_calibration_
 
     monkeypatch.setattr("pioreactor.calibrations.load_active_calibration", fake_load_active_calibration)
 
-    with start_od_reading(
+    with start_photodiode_od_reading(
         make_channels("90", "90"),
         interval=None,
         fake_data=True,
@@ -3022,3 +3079,66 @@ def test_start_od_reading_with_two_channels_at_the_same_angle_loads_calibration_
     ) as od:
         assert loaded_devices == ["od90"]
         assert list(od.calibration_transformer.models) == ["1"]
+
+
+def test_photodiode_led_operations_reuse_job_mqtt_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    clients: list[Any] = []
+    original_led_intensity = od_reading_module.led_utils.led_intensity
+
+    def tracked_led_intensity(
+        desired_state: dict[pt.LedChannel, pt.LedIntensityValue], **kwargs: Any
+    ) -> bool:
+        clients.append(kwargs.get("pubsub_client"))
+        return original_led_intensity(desired_state, **kwargs)
+
+    monkeypatch.setattr(od_reading_module.led_utils, "led_intensity", tracked_led_intensity)
+    with start_photodiode_od_reading(
+        make_channels("90", "REF"), interval=None, fake_data=True, calibration=False, estimator=False
+    ) as job:
+        assert clients  # Startup also reuses the client.
+        assert all(client is job.pub_client for client in clients)
+        clients.clear()
+        job.record()
+        assert clients
+        assert all(client is job.pub_client for client in clients)
+        clients.clear()
+    assert clients  # Cleanup switches IR off before the job disconnects.
+    assert all(client is job.pub_client for client in clients)
+
+
+@pytest.mark.parametrize("fail_acquisition", [False, True])
+def test_photodiode_reader_preserves_callback_order(
+    monkeypatch: pytest.MonkeyPatch, fail_acquisition: bool
+) -> None:
+    events: list[str] = []
+    with start_photodiode_od_reading(
+        make_channels("90", "REF"), interval=None, fake_data=True, calibration=False, estimator=False
+    ) as job:
+        assert isinstance(job, PhotodiodeODReader)
+        original_read = job.device.read
+
+        def before() -> None:
+            assert job.first_od_obs_time is not None
+            events.append("before")
+
+        def read() -> structs.PhotodiodeODReadings:
+            events.append("read")
+            if fail_acquisition:
+                raise exc.CalibrationError("test failure")
+            return original_read()
+
+        def after(readings: structs.ODReadings | None) -> None:
+            assert (readings is None) == fail_acquisition
+            events.append("after")
+
+        job.pre_read_callbacks = [before]
+        job.post_read_callbacks = [after]
+        monkeypatch.setattr(job.device, "read", read)
+        monkeypatch.setattr(job, "_log_relative_intensity_of_ir_led", lambda: events.append("reference"))
+        monkeypatch.setattr(job, "_unblock_internal_event", lambda: events.append("notify"))
+        if fail_acquisition:
+            with pytest.raises(exc.CalibrationError):
+                job.record()
+        else:
+            job.record()
+        assert events == ["before", "read", "after", "reference"] + ([] if fail_acquisition else ["notify"])

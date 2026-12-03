@@ -6,7 +6,7 @@ from threading import RLock
 import pioreactor.background_jobs.stirring as stirring_mod
 import pytest
 from click.testing import CliRunner
-from pioreactor.background_jobs.od_reading import start_od_reading
+from pioreactor.background_jobs.od_reading import start_photodiode_od_reading
 from pioreactor.background_jobs.stirring import start_stirring
 from pioreactor.background_jobs.stirring import Stirrer
 from pioreactor.exc import JobPresentError
@@ -365,7 +365,7 @@ def test_stirring_wont_fire_last_100dc_on_od_reading_end() -> None:
         enable_dodging_od=True,
         target_rpm_during_od_reading=500,
     ) as st:
-        with start_od_reading(
+        with start_photodiode_od_reading(
             {"1": "90"}, interval=10.0, unit=unit, experiment=exp, fake_data=True, calibration=False
         ):
             assert st._estimate_duty_cycle > 0
@@ -382,7 +382,7 @@ def test_stirring_wont_fire_last_100dc_on_od_reading_end() -> None:
 def test_stirring_will_try_to_restart_and_dodge_od_reading() -> None:
     exp = "test_stirring_will_try_to_restart_and_dodge_od_reading"
 
-    with start_od_reading({"1": "90"}, interval=10.0, unit=unit, experiment=exp, fake_data=True):
+    with start_photodiode_od_reading({"1": "90"}, interval=10.0, unit=unit, experiment=exp, fake_data=True):
         with start_stirring(500, unit, exp, use_rpm=True, enable_dodging_od=True) as st:
             assert st.duty_cycle == 0
             assert st._estimate_duty_cycle > 0

@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import json
+from types import SimpleNamespace
 from types import TracebackType
 
 import pytest
@@ -46,8 +47,8 @@ def test_clears_temporary_ir_led_reference_normalization_cache(monkeypatch: pyte
         cache[testing_experiment] = "999.0"
 
     class FakeODStream:
-        calibration_transformer = od_reading_module.NullCalibrationTransformer()
-        estimator_transformer = od_reading_module.NullEstimatorTransformer()
+        calibration_transformer = od_reading_module.ODCalibrationTransformer("photodiodes")
+        device = SimpleNamespace(estimator_transformer=od_reading_module.NullEstimatorTransformer())
 
         def __init__(self) -> None:
             self._count = 0
@@ -78,21 +79,21 @@ def test_clears_temporary_ir_led_reference_normalization_cache(monkeypatch: pyte
             return structs.ODReadings(
                 timestamp=timestamp,
                 ods={
-                    "2": structs.RawODReading(
+                    "2": structs.ODReading(
                         timestamp=timestamp,
                         angle="90",
                         od=0.2,
                         channel="2",
-                        ir_led_intensity=80.0,
+                        calibrated=0,
                     )
                 },
             )
 
-    def fake_start_od_reading(*args: object, **kwargs: object) -> FakeODStream:
+    def fake_start_photodiode_od_reading(*args: object, **kwargs: object) -> FakeODStream:
         assert kwargs["experiment"] == testing_experiment
         return FakeODStream()
 
-    monkeypatch.setattr(od_reading_module, "start_od_reading", fake_start_od_reading)
+    monkeypatch.setattr(od_reading_module, "start_photodiode_od_reading", fake_start_photodiode_od_reading)
 
     output = od_blank(n_samples=7, experiment=experiment)
 
@@ -107,8 +108,8 @@ def test_od_blank_refuses_when_an_od_calibration_is_active(monkeypatch: pytest.M
     experiment = "test_od_blank_refuses_when_an_od_calibration_is_active"
 
     class FakeCalibratedODStream:
-        calibration_transformer = od_reading_module.CachedCalibrationTransformer()
-        estimator_transformer = od_reading_module.NullEstimatorTransformer()
+        calibration_transformer = od_reading_module.ODCalibrationTransformer("photodiodes")
+        device = SimpleNamespace(estimator_transformer=od_reading_module.NullEstimatorTransformer())
 
         def __enter__(self) -> "FakeCalibratedODStream":
             return self
@@ -118,7 +119,7 @@ def test_od_blank_refuses_when_an_od_calibration_is_active(monkeypatch: pytest.M
 
     FakeCalibratedODStream.calibration_transformer.models["2"] = object()  # type: ignore[assignment]
     monkeypatch.setattr(
-        od_reading_module, "start_od_reading", lambda *args, **kwargs: FakeCalibratedODStream()
+        od_reading_module, "start_photodiode_od_reading", lambda *args, **kwargs: FakeCalibratedODStream()
     )
 
     with pytest.raises(ValueError, match="incompatible with an active OD calibration"):

@@ -109,7 +109,7 @@ def test_build_standards_chart_metadata_handles_mismatched_lengths() -> None:
     metadata = od_standards._build_standards_chart_metadata(
         od600_values=[0.1, 0.2],
         voltages_by_channel={"1": [1.1], "2": [2.2, 2.3]},
-        channel_angle_map={"1": "45", "2": "90"},
+        series_labels=[("1", "1 (45°)"), ("2", "2 (90°)")],
     )
 
     assert metadata is not None
@@ -246,7 +246,7 @@ def test_snapshot_keeps_warmup_waits_and_averages_three_consecutive_readings(
         def __init__(self) -> None:
             self.read_count = 0
 
-        def record_from_adc(self) -> structs.ODReadings:
+        def record(self) -> structs.ODReadings:
             self.read_count += 1
             events.append(f"read {self.read_count}")
             if self.read_count == fail_on_read:
@@ -255,17 +255,17 @@ def test_snapshot_keeps_warmup_waits_and_averages_three_consecutive_readings(
             return structs.ODReadings(
                 timestamp=timestamp,
                 ods={
-                    "2": structs.RawODReading(
-                        timestamp=timestamp, od=value, angle="90", channel="2", ir_led_intensity=80
+                    "2": structs.ODReading(
+                        timestamp=timestamp, od=value, angle="90", channel="2", calibrated=0
                     ),
-                    "3": structs.RawODReading(
-                        timestamp=timestamp, od=value * 2, angle="135", channel="3", ir_led_intensity=80
+                    "3": structs.ODReading(
+                        timestamp=timestamp, od=value * 2, angle="135", channel="3", calibrated=0
                     ),
                 },
             )
 
     @contextmanager
-    def start_od_reading(channels: Any, **kwargs: Any) -> Iterator[FakeODReader]:
+    def start_photodiode_od_reading(channels: Any, **kwargs: Any) -> Iterator[FakeODReader]:
         assert kwargs["interval"] is None
         assert kwargs["experiment"] == "_testing_snapshot"
         assert kwargs["calibration"] is False
@@ -276,7 +276,7 @@ def test_snapshot_keeps_warmup_waits_and_averages_three_consecutive_readings(
         finally:
             events.append("close")
 
-    monkeypatch.setattr(od_reading, "start_od_reading", start_od_reading)
+    monkeypatch.setattr(od_reading, "start_photodiode_od_reading", start_photodiode_od_reading)
     monkeypatch.setattr(od_standards, "is_testing_env", lambda: False)
     monkeypatch.setattr(od_standards, "sleep", events.append)
 

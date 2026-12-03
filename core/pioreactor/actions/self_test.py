@@ -28,7 +28,7 @@ from pioreactor.background_jobs.od_reading import ADCReader
 from pioreactor.background_jobs.od_reading import average_over_raw_pd_readings
 from pioreactor.background_jobs.od_reading import IR_keyword
 from pioreactor.background_jobs.od_reading import REF_keyword
-from pioreactor.background_jobs.od_reading import start_od_reading
+from pioreactor.background_jobs.od_reading import start_photodiode_od_reading
 from pioreactor.camera import camera_captured_image
 from pioreactor.camera import get_camera_detection_status
 from pioreactor.config import config
@@ -133,7 +133,7 @@ def test_REF_is_in_correct_position(
             enable_dodging_od=False,
             calibration=False,
         ) as st,
-        start_od_reading(
+        start_photodiode_od_reading(
             channels=test_channels,
             interval=None,
             unit=unit,
@@ -151,7 +151,7 @@ def test_REF_is_in_correct_position(
 
         # Warm-up: discard a few initial readings to allow signals to stabilize.
         for _ in range(warmup_samples):
-            reading = od_reader.record_from_adc()
+            reading = od_reader.record()
             assert reading is not None, "Unable to capture OD reading during warmup."
 
         def collect_phase_medians(target_state: JobState) -> dict[PdChannel, float]:
@@ -160,7 +160,7 @@ def test_REF_is_in_correct_position(
             per_channel_window: dict[PdChannel, list[float]] = {channel: [] for channel in all_channels}
 
             for sample_i in range(settle_samples + window_samples):
-                reading = od_reader.record_from_adc()
+                reading = od_reader.record()
                 assert reading is not None, "Unable to capture OD reading while collecting phase medians."
                 if sample_i < settle_samples:
                     continue
@@ -551,7 +551,7 @@ def test_PD_is_near_0_volts_for_blank(
 
         signals = []
 
-        with start_od_reading(
+        with start_photodiode_od_reading(
             channels={channel: angle},
             interval=1.15,
             unit=unit,
@@ -681,7 +681,19 @@ BUILTIN_SELF_TESTS: tuple[SelfTest, ...] = (
 
 
 def get_builtin_self_tests() -> list[SelfTest]:
+    from pioreactor.hardware import uses_photodiodes
+
     tests = list(BUILTIN_SELF_TESTS)
+    if not uses_photodiodes():
+        photodiode_tests = {
+            test_all_positive_correlations_between_pds_and_leds,
+            test_ambient_light_interference,
+            test_dark_offset_correction_is_effective,
+            test_REF_is_lower_than_0_dot_256_volts,
+            test_REF_is_in_correct_position,
+            test_PD_is_near_0_volts_for_blank,
+        }
+        tests = [test for test in tests if test not in photodiode_tests]
     if get_camera_detection_status() == "detected":
         tests.append(test_camera_capture)
     return tests

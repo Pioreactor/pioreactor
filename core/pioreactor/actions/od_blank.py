@@ -123,8 +123,11 @@ def od_blank(
     experiment: pt.Experiment | None = None,
 ) -> dict[pt.PdChannel, pt.OD]:
     from pioreactor.background_jobs.od_reading import PhotodiodeIrLedReferenceTrackerUnitInit
-    from pioreactor.background_jobs.od_reading import start_od_reading
+    from pioreactor.background_jobs.od_reading import start_photodiode_od_reading
 
+    from pioreactor.hardware import require_photodiodes
+
+    require_photodiodes("OD blanking")
     action_name = "od_blank"
     unit = unit or whoami.get_unit_name()
     experiment = experiment or whoami.get_assigned_experiment_name(unit)
@@ -141,7 +144,7 @@ def od_blank(
         PhotodiodeIrLedReferenceTrackerUnitInit.clear_initial_ref(testing_experiment)
 
         try:
-            with start_od_reading(
+            with start_photodiode_od_reading(
                 config["od_config.photodiode_channel"],
                 unit=unit,
                 interval=0.01 if whoami.is_testing_env() else 1.5,
@@ -151,7 +154,10 @@ def od_blank(
             ) as od_stream:
                 # Current invariant: a stored OD blank never coexists with an OD calibration or fused
                 # estimator, since od_reading refuses to start with both. Refuse here, where the blank is created.
-                if od_stream.calibration_transformer.models or od_stream.estimator_transformer.estimator:
+                if (
+                    od_stream.calibration_transformer.models
+                    or od_stream.device.estimator_transformer.estimator
+                ):
                     raise ValueError(
                         "OD blank is incompatible with an active OD calibration or fused estimator. Clear the active calibration or estimator first."
                     )
