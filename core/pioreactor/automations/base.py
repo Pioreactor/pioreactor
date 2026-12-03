@@ -11,6 +11,8 @@ from typing import Callable
 
 from msgspec.json import decode
 from msgspec.json import encode
+from paho.mqtt.client import error_string
+from paho.mqtt.client import MQTT_ERR_SUCCESS
 from pioreactor import exc
 from pioreactor import structs
 from pioreactor import types as pt
@@ -31,6 +33,7 @@ FIRST_READING_TIMEOUT_SECONDS = 10.0
 
 class AutomationJob(BackgroundJob):
     automation_name = "automation_job"
+    latest_event: structs.AutomationEvent | None = None
     _latest_settings_ended_at = None
 
     previous_normalized_od: None | float = None
@@ -65,13 +68,7 @@ class AutomationJob(BackgroundJob):
                 "settable": False,
             },
         )
-        self.add_to_published_settings(
-            "latest_event",
-            {
-                "datatype": "AutomationEvent",
-                "settable": False,
-            },
-        )
+        self.add_to_published_settings("latest_event", {"datatype": "AutomationEvent", "settable": False})
         self._publish_setting("automation_name")
 
         self._latest_settings_started_at = current_utc_datetime()
@@ -142,13 +139,25 @@ class AutomationJob(BackgroundJob):
                 event = events.ErrorOccurred(str(e))
 
             if not self._is_cleaned_up:
-                self.latest_event = event
+                self.record_event(event)
                 self._latest_run_at = current_utc_datetime()
             return event
         finally:
             self._automation_execution_thread = None
             self._automation_execution_done.set()
             self._automation_execution_lock.release()
+
+    def record_event(self, event: structs.AutomationEvent | None) -> None:
+        self.latest_event = event
+        if event is not None:
+            msg = self.publish(
+                f"pioreactor/{self.unit}/{self.experiment}/events/{self.job_name}",
+                encode(event),
+                qos=QOS.EXACTLY_ONCE,
+                retain=False,
+            )
+            if msg.rc != MQTT_ERR_SUCCESS:
+                raise RuntimeError(f"Automation event publish failed: {error_string(msg.rc)}")
 
     def run_every(
         self,
@@ -434,7 +443,7 @@ class AutomationJob(BackgroundJob):
 
     def _send_details_to_mqtt(self) -> None:
         self.publish(
-            f"pioreactor/{self.unit}/{self.experiment}/{self.job_name}/{self.job_name}_settings",
+            f"pioreactor/{self.unit}/{self.experiment}/events/{self.job_name}_settings_changed",
             encode(
                 structs.AutomationSettings(
                     pioreactor_unit=self.unit,
@@ -452,6 +461,7 @@ class AutomationJob(BackgroundJob):
                 )
             ),
             qos=QOS.EXACTLY_ONCE,
+            retain=False,
         )
 
     def __setattr__(self, name: str, value: Any) -> None:

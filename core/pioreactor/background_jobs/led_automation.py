@@ -23,8 +23,6 @@ class LEDAutomationJob(AutomationJob):
 
     published_settings: dict[str, pt.PublishableSetting] = {}
 
-    latest_event: structs.AutomationEvent | None = None
-
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
         # this registers all subclasses of LEDAutomationJob

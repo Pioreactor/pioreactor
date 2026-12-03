@@ -113,7 +113,7 @@ def dosing_events_to_bioreactor_projector(unit: str, experiment: str):
     """
     Test-only helper that mirrors dosing events into shared bioreactor state.
 
-    This replicates the monitor job's dosing_events -> bioreactor projection without
+    This replicates the monitor job's events/dosing -> bioreactor projection without
     bringing up the full monitor background job and its unrelated side effects.
     """
 
@@ -134,7 +134,7 @@ def dosing_events_to_bioreactor_projector(unit: str, experiment: str):
 
     listener_client = pubsub.subscribe_and_callback(
         on_message,
-        f"pioreactor/{unit}/{experiment}/dosing_events",
+        f"pioreactor/{unit}/{experiment}/events/dosing",
         allow_retained=False,
         client_id=f"{unit}_{experiment}_bioreactor_projector",
     )

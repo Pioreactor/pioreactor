@@ -393,7 +393,7 @@ def _pump_action(
                 if delta == 0:
                     return
                 mqtt_client.publish(
-                    f"pioreactor/{unit}/{experiment}/dosing_events",
+                    f"pioreactor/{unit}/{experiment}/events/dosing",
                     encode(
                         replace(empty_dosing_event, timestamp=current_utc_datetime(), volume_change=delta)
                     ),

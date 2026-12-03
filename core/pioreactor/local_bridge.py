@@ -12,10 +12,8 @@ from pathlib import Path
 
 
 def bridge_topic_rules(unit: str) -> str:
-    # Job settings have one fewer topic level than the corresponding /set command.
+    # Job settings (<job>/<setting>) and events (events/<type>) share the same depth.
     up_topics = (
-        "+/dosing_events",
-        "+/led_change_events",
         "+/+/+",
         "+/logs/+/+/#",
     )

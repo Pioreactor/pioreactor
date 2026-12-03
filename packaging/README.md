@@ -85,11 +85,11 @@ fragment in `/etc/mosquitto/pioreactor.d/` for its upstream connection and
 enables persistence. The queue uses the broker’s configured persistence directory
 (`/var/lib/mosquitto/` on the Pioreactor image).
 
-The bridge forwards dosing and LED events, job settings, and logs. The job
-settings filter also covers plugin settings and the retained `od_blank/means`
-used by the UI. A plugin that publishes data outside these topic patterns needs
-a matching upstream filter. The worker can queue up to 10,000 messages beyond
-those in flight.
+The bridge forwards `events/dosing` and `events/led_change` with the same
+filter as job settings, including plugin settings and the retained `od_blank/means`
+used by the UI. It also forwards logs. A plugin that publishes data outside
+these topic patterns needs a matching upstream filter. The worker can queue up
+to 10,000 messages beyond those in flight.
 The leader sends targeted and broadcast setting changes and monitor identify
 requests while connected. Error blink requests stay on the worker broker.
 Reconnecting starts a fresh command session on the leader and resumes the

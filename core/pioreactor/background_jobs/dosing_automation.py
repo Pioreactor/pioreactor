@@ -77,7 +77,6 @@ class DosingAutomationJob(AutomationJob):
     job_name = "dosing_automation"
     published_settings: dict[str, pt.PublishableSetting] = {}
 
-    latest_event: structs.AutomationEvent | None = None
     _last_vial_volume_warning_at: float | None = None
 
     # overwrite to use your own dosing programs.
@@ -148,9 +147,9 @@ class DosingAutomationJob(AutomationJob):
         waste_ml: float = 0.0,
         **all_pumps_ml: float,
     ) -> SummableDict:
-        self.latest_event = events.DosingStarted(data={"waste_ml": waste_ml, **all_pumps_ml})
+        self.record_event(events.DosingStarted(data={"waste_ml": waste_ml, **all_pumps_ml}))
         result = self._execute_io_action(waste_ml, **all_pumps_ml)
-        self.latest_event = events.DosingStopped(data=result)
+        self.record_event(events.DosingStopped(data=result))
         return result
 
     def _may_pump(self) -> bool:

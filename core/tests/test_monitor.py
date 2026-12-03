@@ -191,7 +191,7 @@ def test_monitor_projects_dosing_events_into_bioreactor() -> None:
     monitor.pub_client = cast(Any, None)
     monitor.update_bioreactor_state_from_dosing_event(
         SimpleNamespace(
-            topic=f"pioreactor/{unit}/{experiment}/dosing_events",
+            topic=f"pioreactor/{unit}/{experiment}/events/dosing",
             payload=encode(
                 structs.DosingEvent(
                     volume_change=1.5,
@@ -218,7 +218,7 @@ def test_monitor_projects_custom_add_dosing_events_into_bioreactor() -> None:
     monitor.pub_client = cast(Any, None)
     monitor.update_bioreactor_state_from_dosing_event(
         SimpleNamespace(
-            topic=f"pioreactor/{unit}/{experiment}/dosing_events",
+            topic=f"pioreactor/{unit}/{experiment}/events/dosing",
             payload=encode(
                 structs.DosingEvent(
                     volume_change=1.0,
@@ -256,7 +256,7 @@ def test_monitor_ignores_pump_calibration_dosing_events_for_bioreactor_projectio
         cast(
             MQTTMessage,
             SimpleNamespace(
-                topic=f"pioreactor/{unit}/{experiment}/dosing_events",
+                topic=f"pioreactor/{unit}/{experiment}/events/dosing",
                 payload=encode(
                     structs.DosingEvent(
                         volume_change=0.4,
@@ -294,7 +294,7 @@ def test_monitor_projects_non_calibration_dosing_events_into_bioreactor(monkeypa
         cast(
             MQTTMessage,
             SimpleNamespace(
-                topic=f"pioreactor/{unit}/{experiment}/dosing_events",
+                topic=f"pioreactor/{unit}/{experiment}/events/dosing",
                 payload=encode(
                     structs.DosingEvent(
                         volume_change=0.4,
@@ -355,7 +355,7 @@ def test_monitor_logs_bioreactor_projection_failures_under_message_experiment(mo
         cast(
             MQTTMessage,
             SimpleNamespace(
-                topic=f"pioreactor/{unit}/{experiment}/dosing_events",
+                topic=f"pioreactor/{unit}/{experiment}/events/dosing",
                 payload=encode(
                     structs.DosingEvent(
                         volume_change=0.4,
@@ -399,18 +399,18 @@ def test_monitor_queues_dosing_events_instead_of_processing_them_in_the_mqtt_cal
     dosing_callback, dosing_topic = next(
         (callback, topics)
         for callback, topics in subscriptions
-        if isinstance(topics, str) and topics.endswith("/dosing_events")
+        if isinstance(topics, str) and topics.endswith("/events/dosing")
     )
     message = cast(
         MQTTMessage,
         SimpleNamespace(
-            topic=f"pioreactor/{monitor.unit}/experiment/dosing_events",
+            topic=f"pioreactor/{monitor.unit}/experiment/events/dosing",
             payload=b"payload",
         ),
     )
     dosing_callback(message)
 
-    assert dosing_topic == f"pioreactor/{monitor.unit}/+/dosing_events"
+    assert dosing_topic == f"pioreactor/{monitor.unit}/+/events/dosing"
     assert monitor._dosing_event_messages.get_nowait() is message
 
 

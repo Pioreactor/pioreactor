@@ -11,7 +11,7 @@ display_name: LED automation events
 column_descriptions:
   experiment: Experiment name.
   pioreactor_unit: Pioreactor unit name.
-  timestamp: UTC timestamp when the leader stored the automation latest_event message.
+  timestamp: UTC timestamp when the automation created the event.
   timestamp_localtime: Local-time rendering of timestamp.
   hours_since_experiment_started: Hours from experiment start to timestamp.
   event_name: Automation event class or name.

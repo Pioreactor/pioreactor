@@ -462,5 +462,5 @@ def test_continuous_inflow_is_bounded_even_without_volume_updates(monkeypatch: p
     assert all(
         call["kwargs"]["qos"] == 2
         for call in client.publish_calls
-        if call["topic"].endswith("/dosing_events")
+        if call["topic"].endswith("/events/dosing")
     )

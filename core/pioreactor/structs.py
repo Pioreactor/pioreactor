@@ -104,8 +104,8 @@ class AutomationSettings(JSONPrintedStruct):
 
 class AutomationEvent(JSONPrintedStruct, tag=True, tag_field="event_name"):
     """
-    Automations can return an AutomationEvent from their `execute` method, and it
-    will get published to MQTT under /latest_event
+    An automation publishes each event returned by `execute` to
+    `events/<family>_automation` without retention.
     """
 
     message: str | None = None

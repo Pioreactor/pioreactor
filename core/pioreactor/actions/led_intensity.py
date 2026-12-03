@@ -233,9 +233,9 @@ def led_intensity(
                 )
 
                 mqtt_publish(
-                    f"pioreactor/{unit}/{experiment}/led_change_events",
+                    f"pioreactor/{unit}/{experiment}/events/led_change",
                     encode(event),
-                    qos=QOS.AT_MOST_ONCE,
+                    qos=QOS.AT_LEAST_ONCE,
                     retain=False,
                 )
 

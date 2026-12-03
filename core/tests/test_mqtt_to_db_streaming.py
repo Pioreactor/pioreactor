@@ -13,6 +13,7 @@ import pytest
 from msgspec.json import encode
 from pioreactor import structs
 from pioreactor.automations import temperature  # noqa: F401
+from pioreactor.automations.base import AutomationJob
 from pioreactor.background_jobs.base import BackgroundJob
 from pioreactor.config import config
 from pioreactor.config import temporary_config_change
@@ -125,19 +126,20 @@ def test_testing_data_is_filtered() -> None:
         assert len(bucket) == 0
 
 
-def test_dosing_events_land_in_db(streaming_database: tuple[sqlite3.Cursor, str]) -> None:
+def test_dosing_and_led_change_events_land_in_db(
+    streaming_database: tuple[sqlite3.Cursor, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pioreactor.actions.led_intensity import led_intensity
     from pioreactor.actions.pump import add_media
 
     unit = get_unit_name()
     cursor, exp = streaming_database
 
-    parsers = [
-        m2db.TopicToParserToTable("pioreactor/+/+/dosing_events", m2db.parse_dosing_events, "dosing_events"),
-    ]
-
-    with m2db.MqttToDBStreamer(unit, exp, parsers) as job:
+    monkeypatch.setattr(m2db, "source_to_sinks", [])
+    with m2db.start_mqtt_to_db_streaming() as job:
 
         sleep(1)
+        assert led_intensity({"A": 25.0}, unit=unit, experiment=exp, source_of_event="test_suite")
         add_media(
             unit,
             exp,
@@ -171,6 +173,36 @@ def test_dosing_events_land_in_db(streaming_database: tuple[sqlite3.Cursor, str]
     cursor.execute("SELECT event FROM dosing_events WHERE pioreactor_unit=? AND experiment=?", (unit, exp))
     results = cursor.fetchall()
     assert results and all(event == "add_media" for (event,) in results)
+    assert cursor.execute(
+        "SELECT channel, intensity, source_of_event FROM led_change_events WHERE pioreactor_unit=? AND experiment=?",
+        (unit, exp),
+    ).fetchall() == [("A", 25.0, "test_suite")]
+
+
+@pytest.mark.parametrize("family", ["dosing", "led", "temperature"])
+def test_automation_events_and_settings_changes_land_in_family_history(
+    family: str, streaming_database: tuple[sqlite3.Cursor, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class DemoAutomation(AutomationJob):
+        job_name = f"{family}_automation"
+        automation_name = "demo"
+        published_settings = {"target": {"datatype": "float", "settable": True}}
+
+    cursor, experiment = streaming_database
+    monkeypatch.setattr(m2db, "source_to_sinks", [])
+    with (
+        m2db.start_mqtt_to_db_streaming(),
+        DemoAutomation(unit=get_unit_name(), experiment=experiment) as job,
+    ):
+        job.target = 1.5
+        job.run_once()
+        assert wait_for(
+            lambda: cursor.execute(f"SELECT event_name FROM {family}_automation_events").fetchall()
+            == [("NoEvent",)]
+        )
+        assert cursor.execute(f"SELECT automation_name FROM {family}_automation_settings").fetchall() == [
+            ("demo",)
+        ]
 
 
 def test_parse_dosing_events_normalizes_timestamp_for_text_comparison() -> None:
@@ -192,7 +224,7 @@ def test_parse_dosing_events_normalizes_timestamp_for_text_comparison() -> None:
         )
     )
 
-    row = m2db.parse_dosing_events("pioreactor/unit/experiment/dosing_events", payload)
+    row = m2db.parse_dosing_events("pioreactor/unit/experiment/events/dosing", payload)
 
     assert row["timestamp"] == "2026-01-01T17:00:00.123Z"
 

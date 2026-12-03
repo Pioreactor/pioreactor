@@ -690,12 +690,12 @@ class Monitor(LongRunningBackgroundJob):
                 )
 
     def update_bioreactor_state_from_dosing_event(self, message: MQTTMessage) -> None:
+        _, unit, experiment, _ = message.topic.split("/", 3)
         try:
-            _, unit, experiment, _ = message.topic.split("/")
             dosing_event = decode(message.payload, type=structs.DosingEvent)
             if dosing_event.source_of_event == "pump_calibration":
                 return
-            # Monitor owns the dosing_events -> bioreactor projection so pump actions can stay
+            # Monitor owns the events/dosing -> bioreactor projection so pump actions can stay
             # hardware-focused and jobs do not need to coordinate who persists retained vial state.
             # This is an expedient home because monitor is always on; if more experiment-domain
             # projections accumulate, move this into a dedicated worker-state owner.
@@ -744,7 +744,7 @@ class Monitor(LongRunningBackgroundJob):
 
         self.subscribe_and_callback(
             self._dosing_event_messages.put,
-            f"pioreactor/{self.unit}/+/dosing_events",
+            f"pioreactor/{self.unit}/+/events/dosing",
             allow_retained=False,
             qos=QOS.AT_LEAST_ONCE,
         )

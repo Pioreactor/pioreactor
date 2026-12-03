@@ -19,8 +19,10 @@ from pioreactor.utils.sqlite_worker import Sqlite3Worker
     ("topic", "directions"),
     [
         ("worker/run/od_reading/od1", ["out"]),
-        ("worker/run/dosing_events", ["out"]),
-        ("worker/run/led_change_events", ["out"]),
+        ("worker/run/events/dosing", ["out"]),
+        ("worker/run/events/led_change", ["out"]),
+        ("worker/run/dosing_events", []),
+        ("worker/run/led_change_events", []),
         ("worker/run/logs/app/info", ["out"]),
         ("worker/run/od_blank/means", ["out"]),
         ("worker/run/od_blank/mean/2", []),

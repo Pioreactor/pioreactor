@@ -152,7 +152,7 @@ class GrowthRateCalculator(BackgroundJob):
             if self._use_fused_od
             else f"pioreactor/{unit}/{experiment}/od_reading/ods"
         )
-        self._dosing_topic = f"pioreactor/{unit}/{experiment}/dosing_events"
+        self._dosing_topic = f"pioreactor/{unit}/{experiment}/events/dosing"
         self._growth_rate_event_messages: Queue[pt.MQTTMessage] = Queue()
 
     def start_passive_listeners(self) -> None:

@@ -3,6 +3,7 @@ import time
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+from queue import Queue
 from threading import Event
 from threading import RLock
 from threading import Timer
@@ -31,6 +32,7 @@ from pioreactor.background_jobs.dosing_automation import start_dosing_automation
 from pioreactor.config import config
 from pioreactor.config import temporary_config_change
 from pioreactor.config import temporary_config_changes
+from pioreactor.types import MQTTMessage
 from pioreactor.utils import local_intermittent_storage
 from pioreactor.utils import local_persistent_storage
 from pioreactor.utils import SummableDict
@@ -1903,45 +1905,37 @@ def test_turbidostat_returns_error_event_when_required_readings_are_missing() ->
         assert isinstance(event, events.ErrorOccurred)
 
 
-@pytest.mark.usefixtures("fast_dosing_timers")
-def test_run_publishes_latest_event_to_mqtt() -> None:
-    experiment = "test_latest_event_goes_to_mqtt"
+def test_automation_event_publishes_once_across_reconnect() -> None:
+    experiment = "test_automation_event_publishes_once_across_reconnect"
+    root = f"pioreactor/{unit}/{experiment}"
+    topic = f"{root}/events/dosing_automation"
+    messages: Queue[MQTTMessage] = Queue()
+    snapshots: Queue[MQTTMessage] = Queue()
 
     class FakeAutomation(DosingAutomationJob):
-        """
-        Do nothing, ever. Just pass.
-        """
-
         automation_name = "_test_fake_automation"
-        published_settings = {"duration": {"datatype": "float", "settable": True, "unit": "min"}}
 
-        def __init__(self, **kwargs) -> None:
-            super(FakeAutomation, self).__init__(**kwargs)
-
-        def execute(self):
+        def execute(self) -> events.NoEvent:
             return events.NoEvent(message="demo", data={"d": 1.0, "s": "test"})
 
-    with FakeAutomation(
-        unit=get_unit_name(),
-        experiment=experiment,
-        duration=None,
-    ) as dc:
-        assert "latest_event" in dc.published_settings
-        assert "media_throughput" not in dc.published_settings
-        assert "alt_media_throughput" not in dc.published_settings
-        dc.run()
-        msg = pubsub.subscribe(
-            f"pioreactor/{unit}/{experiment}/dosing_automation/latest_event",
-            timeout=1.0,
-        )
-        assert msg is not None
-        assert msg.payload is not None
+    with FakeAutomation(unit=unit, experiment=experiment) as job:
+        assert job.published_settings["latest_event"]["settable"] is False
+        with pubsub.subscribe_and_callback(messages.put, topic):
+            event = job.run()
+            msg = messages.get(timeout=2)
+            assert decode(msg.payload, type=events.NoEvent) == event
+            assert pubsub.subscribe(topic, timeout=0.3) is None
 
-        latest_event_from_mqtt = decode(msg.payload)
-        assert latest_event_from_mqtt["event_name"] == "NoEvent"
-        assert latest_event_from_mqtt["message"] == "demo"
-        assert latest_event_from_mqtt["data"]["d"] == 1.0
-        assert latest_event_from_mqtt["data"]["s"] == "test"
+            with pubsub.subscribe_and_callback(snapshots.put, f"{root}/dosing_automation/latest_event"):
+                snapshot = snapshots.get(timeout=2)
+                assert snapshot.retain and snapshot.payload == msg.payload
+                job.sub_client.disconnect()
+                job.sub_client.loop_stop()
+                job.sub_client.reconnect()
+                job.sub_client.loop_start()
+                refreshed = snapshots.get(timeout=5)
+                assert not refreshed.retain and refreshed.payload == snapshot.payload
+                assert job.run() == decode(messages.get(timeout=2).payload, type=events.NoEvent)
 
 
 @pytest.mark.usefixtures("fast_dosing_timers")
@@ -1955,7 +1949,7 @@ def test_dosing_start_and_stop_events_publish_to_mqtt() -> None:
 
     client = pubsub.subscribe_and_callback(
         on_message,
-        f"pioreactor/{unit}/{experiment}/dosing_automation/latest_event",
+        f"pioreactor/{unit}/{experiment}/events/dosing_automation",
         allow_retained=False,
         client_id=f"{unit}_{experiment}_event_listener",
     )
@@ -1995,7 +1989,7 @@ def test_subdosing_only_emits_top_level_dosing_events() -> None:
 
     client = pubsub.subscribe_and_callback(
         on_message,
-        f"pioreactor/{unit}/{experiment}/dosing_automation/latest_event",
+        f"pioreactor/{unit}/{experiment}/events/dosing_automation",
         allow_retained=False,
         client_id=f"{unit}_{experiment}_subdose_event_listener",
     )

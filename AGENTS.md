@@ -139,7 +139,9 @@ Available commands are listed in the `Makefile`.
 
 ## MQTT
 
-We make use a mosquitto MQTT. Try `pio mqtt` to get a feed, or subset with `pio mqtt -t "your topic"`.
+When adding or renaming a topic, follow the [MQTT topic conventions](core/pioreactor/MQTT_CONVENTIONS.md)
+for naming, retention, and worker bridge routing. Use `pio mqtt` to inspect traffic
+or `pio mqtt -t "your/topic/filter"` to follow a subscription.
 
 ---
 

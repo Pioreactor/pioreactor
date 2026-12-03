@@ -41,9 +41,8 @@ from pioreactor.whoami import UNIVERSAL_IDENTIFIER
 # these are used elsewhere in our software
 DISALLOWED_JOB_NAMES = {
     "run",
-    "dosing_events",
+    "events",
     "leds",
-    "led_change_events",
     "unit_label",
     "pwm",
     "assignment",

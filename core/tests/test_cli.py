@@ -113,7 +113,7 @@ def test_pio_mqtt_subscribes_with_exactly_once(monkeypatch) -> None:
     with temporary_config_change(config_module.config, "mqtt", "username", "custom-user"):
         with temporary_config_change(config_module.config, "mqtt", "password", "custom-password"):
             runner = CliRunner()
-            result = runner.invoke(pio, ["mqtt", "-t", "pioreactor/unit/exp/dosing_events"])
+            result = runner.invoke(pio, ["mqtt", "-t", "pioreactor/unit/exp/events/dosing"])
 
     assert result.exit_code == 0
     assert captured_args == [
@@ -124,7 +124,7 @@ def test_pio_mqtt_subscribes_with_exactly_once(monkeypatch) -> None:
         str(config_module.get_mqtt_connection()[1]),
         "-v",
         "-t",
-        "pioreactor/unit/exp/dosing_events",
+        "pioreactor/unit/exp/events/dosing",
         "-q",
         "2",
         "-F",

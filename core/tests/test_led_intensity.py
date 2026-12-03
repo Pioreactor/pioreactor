@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+from queue import Queue
 from unittest.mock import call
 from unittest.mock import MagicMock
 
@@ -11,9 +12,21 @@ from pioreactor.actions.led_intensity import led_intensity
 from pioreactor.actions.led_intensity import LedChannel
 from pioreactor.actions.led_intensity import lock_leds_temporarily
 from pioreactor.exc import HardwareNotFoundError
+from pioreactor.pubsub import QOS
+from pioreactor.pubsub import subscribe_and_callback
+from pioreactor.types import MQTTMessage
 from pioreactor.utils import local_intermittent_storage
 from pioreactor.utils.job_manager import JobManager
 from pioreactor.whoami import get_unit_name
+
+
+def test_led_change_event_publishes_at_qos_one() -> None:
+    unit = get_unit_name()
+    experiment = "test_led_change_event_publishes_at_qos_one"
+    messages: Queue[MQTTMessage] = Queue()
+    with subscribe_and_callback(messages.put, f"pioreactor/{unit}/{experiment}/events/led_change"):
+        assert led_intensity({"A": 25.0}, unit=unit, experiment=experiment)
+        assert messages.get(timeout=2).qos == QOS.AT_LEAST_ONCE
 
 
 def test_led_intensity_reuses_one_dac_for_multiple_channels(monkeypatch: pytest.MonkeyPatch) -> None:

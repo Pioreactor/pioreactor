@@ -436,9 +436,9 @@ def add_default_source_to_sinks() -> list[TopicToParserToTable]:
                 parse_raw_od,
                 "raw_od_readings",
             ),
-            TopicToParserToTable("pioreactor/+/+/dosing_events", parse_dosing_events, "dosing_events"),
+            TopicToParserToTable("pioreactor/+/+/events/dosing", parse_dosing_events, "dosing_events"),
             TopicToParserToTable(
-                "pioreactor/+/+/led_change_events",
+                "pioreactor/+/+/events/led_change",
                 parse_led_change_events,
                 "led_change_events",
             ),
@@ -464,17 +464,17 @@ def add_default_source_to_sinks() -> list[TopicToParserToTable]:
             ),
             TopicToParserToTable("pioreactor/+/+/logs/#", parse_logs, "logs"),
             TopicToParserToTable(
-                "pioreactor/+/+/dosing_automation/dosing_automation_settings",
+                "pioreactor/+/+/events/dosing_automation_settings_changed",
                 parse_automation_settings,
                 "dosing_automation_settings",
             ),
             TopicToParserToTable(
-                "pioreactor/+/+/led_automation/led_automation_settings",
+                "pioreactor/+/+/events/led_automation_settings_changed",
                 parse_automation_settings,
                 "led_automation_settings",
             ),
             TopicToParserToTable(
-                "pioreactor/+/+/temperature_automation/temperature_automation_settings",
+                "pioreactor/+/+/events/temperature_automation_settings_changed",
                 parse_automation_settings,
                 "temperature_automation_settings",
             ),
@@ -492,17 +492,17 @@ def add_default_source_to_sinks() -> list[TopicToParserToTable]:
                 "ir_led_intensities",
             ),
             TopicToParserToTable(
-                "pioreactor/+/+/dosing_automation/latest_event",
+                "pioreactor/+/+/events/dosing_automation",
                 parse_automation_event,
                 "dosing_automation_events",
             ),
             TopicToParserToTable(
-                "pioreactor/+/+/led_automation/latest_event",
+                "pioreactor/+/+/events/led_automation",
                 parse_automation_event,
                 "led_automation_events",
             ),
             TopicToParserToTable(
-                "pioreactor/+/+/temperature_automation/latest_event",
+                "pioreactor/+/+/events/temperature_automation",
                 parse_automation_event,
                 "temperature_automation_events",
             ),

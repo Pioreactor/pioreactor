@@ -391,7 +391,7 @@ import pioreactor.background_jobs.growth_rate_calculating
 
                 for _ in range(3):
                     publish(
-                        f"pioreactor/{unit}/{experiment}/dosing_events",
+                        f"pioreactor/{unit}/{experiment}/events/dosing",
                         dosing_event_payload,
                     )
                     if wait_for(lambda: calc._post_dose_observations_remaining > 0, timeout=2.0):

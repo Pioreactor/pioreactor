@@ -73,7 +73,7 @@ def _fake_client_collecting_dosing_events(experiment: str) -> tuple[FakeMQTTClie
     dosing_events: list[float] = []
 
     def collect_dosing_events(topic: str, payload: bytes, **kwargs: Any) -> None:
-        if topic == f"pioreactor/{unit}/{experiment}/dosing_events":
+        if topic == f"pioreactor/{unit}/{experiment}/events/dosing":
             dosing_events.append(json.loads(payload.decode())["volume_change"])
 
     return FakeMQTTClient(on_publish=collect_dosing_events), dosing_events
@@ -245,7 +245,7 @@ def test_pump_will_disconnect_via_mqtt() -> None:
     def collect_updates(msg):
         volume_updates.append(json.loads(msg.payload.decode()))
 
-    subscribe_and_callback(collect_updates, f"pioreactor/{unit}/{exp}/dosing_events", allow_retained=False)
+    subscribe_and_callback(collect_updates, f"pioreactor/{unit}/{exp}/events/dosing", allow_retained=False)
 
     expected_ml = 10
     t = ThreadWithReturnValue(target=add_media, args=(unit, exp, expected_ml), daemon=True)
@@ -286,7 +286,7 @@ def test_continuously_running_waste_pump_will_disconnect_via_mqtt() -> None:
     def collect_updates(msg):
         volume_updates.append(json.loads(msg.payload.decode()))
 
-    subscribe_and_callback(collect_updates, f"pioreactor/{unit}/{exp}/dosing_events", allow_retained=False)
+    subscribe_and_callback(collect_updates, f"pioreactor/{unit}/{exp}/events/dosing", allow_retained=False)
 
     t = ThreadWithReturnValue(
         target=remove_waste,
@@ -532,7 +532,7 @@ def test_pump_accounts_for_volume_despite_pwm_telemetry_failure(
 
 def test_dosing_event_publish_failure_still_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
     def fail_dosing_event(topic: str, payload: bytes, **kwargs: Any) -> None:
-        if topic.endswith("/dosing_events"):
+        if topic.endswith("/events/dosing"):
             raise OSError("Dosing event publish failed")
 
     client = FakeMQTTClient(on_publish=fail_dosing_event)
@@ -631,7 +631,7 @@ def test_interrupted_finite_pump_published_total_matches_returned_volume(
     events: list[float] = []
 
     def record(topic: str, payload: bytes, **kwargs: Any) -> None:
-        if topic.endswith("/dosing_events"):
+        if topic.endswith("/events/dosing"):
             events.append(json.loads(payload)["volume_change"])
             cancel.set()
 
@@ -743,7 +743,7 @@ def test_published_mqtt_data_is_the_same_as_requested() -> None:
         dosing_events.append(json.loads(msg.payload.decode())["volume_change"])
 
     subscribe_and_callback(
-        collect_dosing_events, f"pioreactor/{unit}/{exp}/dosing_events", allow_retained=False
+        collect_dosing_events, f"pioreactor/{unit}/{exp}/events/dosing", allow_retained=False
     )
 
     vol = 5.12314
