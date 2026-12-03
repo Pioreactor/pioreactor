@@ -1,7 +1,12 @@
 ### Upcoming
 
+#### Breaking changes
+
+ - Renamed the MQTT topic suffix `monitor/flicker_led_response_okay` to `monitor/commands/identify` and `monitor/flicker_led_with_error_code` to `monitor/commands/blink_error`. Update any plugins or scripts that publish blink requests. On a bridged worker, publish error codes to the worker’s local broker.
+
 #### Enhancements
 
+ - Added a local MQTT bridge so workers can keep recording readings in their own database while disconnected from the leader and forward queued readings on reconnect. Set `local_bridge=true` under `[mqtt]` in the shared `config.ini` or an individual worker’s `unit_config.ini`, then reboot the affected workers. Each needs an existing local database.
  - New installs default to `target_rpm_during_od_reading=400`, so with OD dodging the stir bar slows to 400 RPM during OD readings instead of stopping.
  - The stirring calibration now covers 10-70% duty cycle by default, so it includes the low RPMs used while dodging. Recalibrate stirring to benefit.
  - Stirring now warns when the supply voltage differs by more than 1 V from the voltage its stirring calibration was made at, for example a calibration made at 5 V on a unit now powered at 12 V. Recalibrate stirring when you see this.

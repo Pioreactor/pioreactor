@@ -18,17 +18,11 @@ def bridge_topic_rules(unit: str) -> str:
         "+/led_change_events",
         "+/+/+",
         "+/logs/+/+/#",
-        "+/od_blank/mean/+",
-        "+/experiment_profile/+/experiment_profile_name",
     )
     rules = [f"topic pioreactor/{unit}/{topic} out 2" for topic in up_topics]
     for target in (unit, "$broadcast"):
-        for suffix in (
-            "+/+/+/set",
-            "+/monitor/flicker_led_response_okay",
-            "+/monitor/flicker_led_with_error_code",
-        ):
-            rules.append(f"topic pioreactor/{target}/{suffix} in 1")
+        rules.append(f"topic pioreactor/{target}/+/+/+/set in 1")
+        rules.append(f"topic pioreactor/{target}/+/monitor/commands/identify in 1")
     rules.append(f"topic pioreactor/{unit}/$experiment/assignment in 1")
     return "\n".join(rules) + "\n"
 

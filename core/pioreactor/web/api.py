@@ -1301,7 +1301,7 @@ def blink_worker(pioreactor_unit: str) -> ResponseReturnValue:
     with create_client() as client:
         # Blink requests are transient commands; use QoS 1 so the monitor side is not capped at QoS 0.
         msg = client.publish(
-            f"pioreactor/{pioreactor_unit}/{UNIVERSAL_EXPERIMENT}/monitor/flicker_led_response_okay",
+            f"pioreactor/{pioreactor_unit}/{UNIVERSAL_EXPERIMENT}/monitor/commands/identify",
             1,
             qos=QOS.AT_LEAST_ONCE,
         )

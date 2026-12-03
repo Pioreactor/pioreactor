@@ -610,7 +610,7 @@ class _BackgroundJob(metaclass=PostInitCaller):
         See pioreactor.error_codes
         """
         self.publish(
-            f"pioreactor/{self.unit}/{self.experiment}/monitor/flicker_led_with_error_code",
+            f"pioreactor/{self.unit}/{self.experiment}/monitor/commands/blink_error",
             error_code,
         )
 

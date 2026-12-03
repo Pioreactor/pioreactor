@@ -3,8 +3,10 @@ import json
 from types import TracebackType
 
 import pytest
+from pioreactor import pubsub
 from pioreactor import structs
 from pioreactor import whoami
+from pioreactor.actions.od_blank import delete_od_blank
 from pioreactor.actions.od_blank import od_blank
 from pioreactor.config import config
 from pioreactor.config import temporary_config_change
@@ -13,14 +15,25 @@ from pioreactor.utils.timing import current_utc_datetime
 
 
 @pytest.mark.slow
-def test_returns_means_and_outputs_to_cache() -> None:
-    experiment = "test_returns_means_and_outputs_to_cache"
+def test_od_blank_saves_and_clears_cached_and_retained_means() -> None:
+    unit = whoami.get_unit_name()
+    experiment = "test_od_blank_saves_and_clears_cached_and_retained_means"
+    topic = f"pioreactor/{unit}/{experiment}/od_blank/means"
     with temporary_config_change(config, "od_config.photodiode_channel", "1", "90"):
         output = od_blank(n_samples=10, experiment=experiment)
     assert "1" in output
 
     with local_persistent_storage("od_blank") as cache:
         assert json.loads(cache[experiment])["1"] == output["1"]
+
+    message = pubsub.subscribe(topic, timeout=2)
+    assert message is not None and message.retain
+    assert json.loads(message.payload) == output
+
+    delete_od_blank(unit, experiment)
+    with local_persistent_storage("od_blank") as cache:
+        assert experiment not in cache
+    assert pubsub.subscribe(topic, timeout=0.5) is None
 
 
 def test_clears_temporary_ir_led_reference_normalization_cache(monkeypatch: pytest.MonkeyPatch) -> None:

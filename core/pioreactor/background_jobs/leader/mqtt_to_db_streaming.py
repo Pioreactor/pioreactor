@@ -242,20 +242,6 @@ def parse_od_filtered(topic: str, payload: pt.MQTTMessagePayload) -> ParsedSqlit
     }
 
 
-def parse_od_blank(topic: str, payload: pt.MQTTMessagePayload) -> ParsedSqliteRow:
-    metadata = produce_metadata(topic)
-    od_reading = msgspec_loads(payload, type=structs.ODReading)
-
-    return {
-        "experiment": metadata.experiment,
-        "pioreactor_unit": metadata.pioreactor_unit,
-        "timestamp": od_reading.timestamp,
-        "od_reading": od_reading.od,
-        "channel": od_reading.channel,
-        "angle": od_reading.angle,
-    }
-
-
 def parse_ir_led_intensity(topic: str, payload: pt.MQTTMessagePayload) -> ParsedSqliteRow:
     metadata = produce_metadata(topic)
 
@@ -500,7 +486,6 @@ def add_default_source_to_sinks() -> list[TopicToParserToTable]:
             TopicToParserToTable(
                 "pioreactor/+/+/stirring/measured_rpm", parse_stirring_rates, "stirring_rates"
             ),
-            TopicToParserToTable("pioreactor/+/+/od_blank/mean/+", parse_od_blank, "od_blanks"),
             TopicToParserToTable(
                 "pioreactor/+/+/od_reading/relative_intensity_of_ir_led",
                 parse_ir_led_intensity,

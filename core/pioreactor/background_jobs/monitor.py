@@ -81,7 +81,7 @@ class Monitor(LongRunningBackgroundJob):
      4. Check database backup if leader
      5. Use the LED blinks to report error codes to the user, see error_codes module
         can also be invoked with the MQTT topic:
-         pioreactor/{unit}/+/monitor/flicker_led_with_error_code   error_code as message
+         pioreactor/{unit}/+/monitor/commands/blink_error   error_code as message
      6. Checks for connection to leader
 
 
@@ -727,16 +727,18 @@ class Monitor(LongRunningBackgroundJob):
         self.subscribe_and_callback(
             self.flicker_led_response_okay_and_publish_state,
             [
-                f"pioreactor/{self.unit}/+/{self.job_name}/flicker_led_response_okay",
-                f"pioreactor/{whoami.UNIVERSAL_IDENTIFIER}/+/{self.job_name}/flicker_led_response_okay",
+                f"pioreactor/{self.unit}/+/{self.job_name}/commands/identify",
+                f"pioreactor/{whoami.UNIVERSAL_IDENTIFIER}/+/{self.job_name}/commands/identify",
             ],
+            allow_retained=False,
             qos=QOS.AT_LEAST_ONCE,
         )
 
         # jobs can publish to the following topic to flicker error codes
         self.subscribe_and_callback(
             self.flicker_error_code_from_mqtt,
-            f"pioreactor/{self.unit}/+/{self.job_name}/flicker_led_with_error_code",
+            f"pioreactor/{self.unit}/+/{self.job_name}/commands/blink_error",
+            allow_retained=False,
             qos=QOS.AT_LEAST_ONCE,
         )
 

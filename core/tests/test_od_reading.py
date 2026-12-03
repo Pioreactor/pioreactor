@@ -847,7 +847,7 @@ def test_adc_overvoltage_safety_does_not_require_an_assigned_experiment(
     ]
     assert published == [
         (
-            "pioreactor/unit1/$experiment/monitor/flicker_led_with_error_code",
+            "pioreactor/unit1/$experiment/monitor/commands/blink_error",
             od_reading_module.error_codes.ADC_INPUT_TOO_HIGH,
         )
     ]

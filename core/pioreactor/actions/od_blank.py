@@ -2,9 +2,7 @@
 from collections import defaultdict
 from contextlib import nullcontext
 from json import dumps
-from json import loads
 from typing import Any
-from typing import cast
 from typing import Iterator
 
 import click
@@ -115,15 +113,6 @@ def delete_od_blank(unit: pt.Unit | None = None, experiment: pt.Experiment | Non
             qos=pubsub.QOS.AT_LEAST_ONCE,
             retain=True,
         )
-
-        means = loads(cast(str | bytes | bytearray, cache[experiment]))
-        for channel, mean in means.items():
-            pubsub.publish(
-                f"pioreactor/{unit}/{experiment}/{action_name}/mean/{channel}",
-                None,
-                qos=pubsub.QOS.AT_LEAST_ONCE,
-                retain=True,
-            )
 
         del cache[experiment]
 

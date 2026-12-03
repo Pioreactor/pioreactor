@@ -354,7 +354,7 @@ class ADCReader(LoggerMixin):
             )
 
             publish(
-                f"pioreactor/{self.unit}/{self.experiment}/monitor/flicker_led_with_error_code",
+                f"pioreactor/{self.unit}/{self.experiment}/monitor/commands/blink_error",
                 error_codes.ADC_INPUT_TOO_HIGH,
             )
             # kill ourselves - this will hopefully kill ODReader.
@@ -370,7 +370,7 @@ class ADCReader(LoggerMixin):
                 f"An ADC channel is recording a very high voltage, {round(value, 2)}V. It's recommended to keep it less than 3.0V. Suggestion: decrease the IR intensity, or change the PD angle to a lower angle."
             )
             publish(
-                f"pioreactor/{self.unit}/{self.experiment}/monitor/flicker_led_with_error_code",
+                f"pioreactor/{self.unit}/{self.experiment}/monitor/commands/blink_error",
                 error_codes.ADC_INPUT_TOO_HIGH,
             )
             return
