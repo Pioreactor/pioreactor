@@ -82,6 +82,17 @@ describe("LogMessage", () => {
     }
   );
 
+  test("links the sentence-cased stirring calibration warning", () => {
+    render(
+      <MemoryRouter>
+        <LogMessage message="Stirring calibration `Cal-1` was made at 5.0 V." unit="Pioreactor5" />
+      </MemoryRouter>
+    );
+    expect(screen.getByRole("link", { name: "Cal-1" })).toHaveAttribute(
+      "href", "/calibrations/Pioreactor5/stirring/Cal-1"
+    );
+  });
+
   test.each([
     ["Saved calibration `cal-1`.", "xr1"],
     ["Saved pump calibration `cal-1`.", "xr1"],
