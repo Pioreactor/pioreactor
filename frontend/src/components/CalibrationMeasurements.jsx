@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
 import { Alert, Box, Button, Checkbox, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, TextField, Typography } from "@mui/material";
+import AddIcon from "@mui/icons-material/Add";
 import EditIcon from "@mui/icons-material/EditOutlined";
 import SaveIcon from "@mui/icons-material/Save";
 import DialogCloseButton from "./DialogCloseButton";
@@ -8,25 +9,25 @@ import { textIcon } from "../theme";
 import { calibrationAxisPrecision, formatCalibrationNumber } from "../utils/formatCalibrationNumber";
 import { fetchTaskResult, getUnitTaskResult } from "../utils/tasks";
 
-function measurementValueError(value) {
-  if (String(value).trim() === "") return "Required";
-  if (!Number.isFinite(Number(value))) return "Enter a number";
-  return "";
+function isInvalidCoordinate(value) {
+  return String(value).trim() === "" || !Number.isFinite(Number(value));
 }
 
-function MeasurementInput({ value, label, precision, disabled, onChange }) {
+function MeasurementInput({ value, label, precision, disabled, autoFocus, onChange }) {
   const [focused, setFocused] = useState(false);
-  const error = measurementValueError(value);
+  const invalid = isInvalidCoordinate(value);
+  const showError = invalid && String(value).trim() !== "";
   return (
     <TextField
+      autoFocus={autoFocus}
       size="small"
-      value={focused || error ? value : formatCalibrationNumber(Number(value), precision)}
+      value={focused || invalid ? value : formatCalibrationNumber(Number(value), precision)}
       onFocus={() => setFocused(true)}
       onBlur={() => setFocused(false)}
       onChange={(event) => onChange(event.target.value)}
       disabled={disabled}
-      error={Boolean(error)}
-      helperText={error || undefined}
+      error={showError}
+      helperText={showError ? "Enter a number" : undefined}
       slotProps={{ htmlInput: { "aria-label": label, inputMode: "decimal", style: { textAlign: "right" } } }}
       sx={{ width: 140 }}
     />
@@ -48,7 +49,7 @@ function MeasurementsTable({ calibration, included, onChange, values, onValueCha
           </TableRow>
         </TableHead>
         <TableBody>
-          {data.x.map((_value, index) => (
+          {(values ?? data).x.map((_value, index) => (
             <MeasurementRow
               key={index}
               sx={!onChange && !included[index] ? { "& .MuiTableCell-root": { color: "text.disabled" } } : undefined}
@@ -67,6 +68,7 @@ function MeasurementsTable({ calibration, included, onChange, values, onValueCha
                 <TableCell key={axis} align={alignment}>
                   {onValueChange ? (
                     <MeasurementInput
+                      autoFocus={axis === "x" && index >= data.x.length}
                       value={values[axis][index]}
                       label={`${calibration[axis]} for measurement ${index + 1}`}
                       precision={calibrationAxisPrecision(calibration[axis])}
@@ -95,7 +97,7 @@ export default function CalibrationMeasurements({ calibration, unit, device, nam
   const changedAxes = ["x", "y"].filter((axis) => values[axis].some((value, index) => (
     Number(value) !== calibration.recorded_data[axis][index]
   )));
-  const invalidValues = ["x", "y"].some((axis) => values[axis].some(measurementValueError));
+  const invalidValues = ["x", "y"].some((axis) => values[axis].some(isInvalidCoordinate));
   const dirty = changedAxes.length > 0 || included.some((value, index) => value !== savedMask[index]);
 
   const close = () => {
@@ -147,9 +149,6 @@ export default function CalibrationMeasurements({ calibration, unit, device, nam
           <DialogCloseButton onClick={close} disabled={saving} />
         </DialogTitle>
         <DialogContent>
-          <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-            Edit measurement values or choose which measurements to include in the curve.
-          </Typography>
           <MeasurementsTable
             calibration={calibration}
             included={included}
@@ -164,6 +163,19 @@ export default function CalibrationMeasurements({ calibration, unit, device, nam
               setError("");
             }}
           />
+          <Button
+            startIcon={<AddIcon />}
+            disabled={saving}
+            onClick={() => {
+              setDraft({
+                included: [...included, true],
+                values: { x: [...values.x, ""], y: [...values.y, ""] },
+              });
+              setError("");
+            }}
+          >
+            Add point
+          </Button>
           {error && <Alert severity="error" sx={{ mt: 2 }}>{error}</Alert>}
         </DialogContent>
         <DialogActions>

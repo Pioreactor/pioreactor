@@ -323,6 +323,22 @@ describe("saved measurement inclusion", () => {
 describe("editing recorded measurement values", () => {
   afterEach(() => jest.resetAllMocks());
 
+  test("adds an included point and requires both coordinates before saving", async () => {
+    fetchTaskResult.mockResolvedValue(calibrationPayload());
+    const user = userEvent.setup();
+    renderSingleCalibrationPage();
+    await user.click(await screen.findByRole("button", { name: "Edit" }));
+    await user.click(screen.getByRole("button", { name: "Add point" }));
+    const save = screen.getByRole("button", { name: "Save" });
+    await user.type(screen.getByRole("textbox", { name: "voltage for measurement 3" }), "0");
+    expect(save).toBeDisabled();
+    await user.type(screen.getByRole("textbox", { name: "od for measurement 3" }), "5");
+    await user.click(save);
+    expect(JSON.parse(fetchTaskResult.mock.calls[1][1].fetchOptions.body)).toEqual({
+      included: [true, true, true], x_values: [1, 2, 0], y_values: [3, 4, 5],
+    });
+  });
+
   test("edits both axes, preserves full precision, and submits values with the mask", async () => {
     const payload = calibrationPayload();
     payload.result["unit-1"].value.recorded_data.y = [3.1234567890123, 4];
@@ -365,7 +381,7 @@ describe("editing recorded measurement values", () => {
     await user.click(await screen.findByRole("button", { name: "Edit" }));
     const field = screen.getByRole("textbox", { name: "od for measurement 1" });
     await user.clear(field);
-    expect(screen.getByText("Required")).toBeInTheDocument();
+    expect(screen.queryByText("Required")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
     await user.type(field, "Infinity");
     expect(screen.getByText("Enter a number")).toBeInTheDocument();

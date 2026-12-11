@@ -24,17 +24,20 @@ def refit_calibration(
     y_values: list[float] | None = None,
     x_values: list[float] | None = None,
 ) -> structs.CalibrationBase:
-    candidate = replace(calibration, included=included)
-    candidate.__post_init__()
-    candidate.recorded_data = dict(calibration.recorded_data)
+    recorded_data = dict(calibration.recorded_data)
+    original_count = len(recorded_data["x"])
+    if len(included) < original_count:
+        raise ValueError("Keep all recorded measurements when refitting.")
     updates: dict[Literal["x", "y"], list[float] | None] = {"x": x_values, "y": y_values}
     for axis, values in updates.items():
         if values is not None:
-            if len(values) != len(calibration.recorded_data[axis]):
+            if len(values) != len(included):
                 raise ValueError(f"Provide one {axis} value per recorded measurement.")
             if not all(isfinite(value) for value in values):
                 raise ValueError(f"Recorded {axis} values must be finite numbers.")
-            candidate.recorded_data[axis] = list(values)
+            recorded_data[axis] = list(values)
+    candidate = replace(calibration, recorded_data=recorded_data, included=included)
+    candidate.__post_init__()
     data = candidate.included_recorded_data()
     x, y = data["x"], data["y"]
     if not all(isfinite(value) for value in x + y):
@@ -58,7 +61,7 @@ def refit_calibration(
                 raise ValueError(f"Include at least {len(curve.knots)} distinct x values for this spline.")
             # If included x coordinates change, relocate knots using the same knot count.
             # Persist the resulting positions so the curve remains reproducible.
-            x_changed = any(
+            x_changed = any(included[original_count:]) or any(
                 keep and before != after
                 for keep, before, after in zip(
                     included, calibration.recorded_data["x"], candidate.recorded_data["x"]
