@@ -57,3 +57,24 @@ test("reports failed camera detection without blocking the other self-tests", as
   expect(screen.getByRole("button", { name: "Start" }).disabled).toBe(false);
   expect(screen.queryByText("Camera captures an image")).toBeNull();
 });
+
+test.each(["Start", "Retry failed tests"])("blocks both actions while %s is pending and recovers on failure", async name => {
+  let finishRequest;
+  const request = new Promise(resolve => { finishRequest = resolve; });
+  global.fetch = jest.fn((url, options) => options.method === "POST"
+    ? request
+    : Promise.resolve({ ok: true, json: async () => ({ detection_status: "unknown" }) }));
+  const failedTests = { publishedSettings: { all_tests_passed: { value: false } } };
+  render(<SelfTestDialog unit="unit-a" experiment="$experiment" selfTestTests={failedTests} />);
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: /Self-test/ })));
+  const start = screen.getByRole("button", { name: "Start" });
+  const retry = screen.getByRole("button", { name: "Retry failed tests" });
+  fireEvent.click(screen.getByRole("button", { name }));
+  expect(start).toBeDisabled();
+  expect(retry).toBeDisabled();
+  expect(screen.getByRole("progressbar")).toBeInTheDocument();
+  finishRequest({ ok: false, status: 503 });
+  expect(await screen.findByText(/Could not start the self-test/)).toBeInTheDocument();
+  expect(start).toBeEnabled();
+  expect(retry).toBeEnabled();
+});

@@ -14,8 +14,10 @@ import pytest
 from flask import Flask
 from flask import g
 from flask.testing import FlaskClient
+from msgspec.yaml import encode as yaml_encode
 from pioreactor import structs
 from pioreactor.web.config import huey
+from pioreactor.web.utils import decode_ui_descriptor
 from pytest import MonkeyPatch
 
 from .conftest import capture_requests
@@ -1307,6 +1309,60 @@ def test_time_series_uses_canonical_timestamp_bounds(client: FlaskClient, monkey
     }
 
 
+@pytest.mark.parametrize("target_points", [30, 60])
+def test_time_series_does_not_materialize_each_point_in_python(
+    client: FlaskClient, monkeypatch: MonkeyPatch, target_points: int
+) -> None:
+    db = g._app_database
+    db.executemany(
+        "INSERT INTO growth_rates (experiment, pioreactor_unit, timestamp, rate) "
+        "VALUES ('exp1', 'unit-a', ?, ?)",
+        [(f"2023-10-01T14:{minute:02d}:00.000Z", minute / 100) for minute in range(60)],
+    )
+    row_factory = Mock(wraps=db.row_factory)
+    monkeypatch.setattr(db, "row_factory", row_factory)
+
+    response = client.get(
+        "/api/workers/unit-a/experiments/exp1/time_series/growth_rates",
+        query_string={"lookback": 1_000_000, "target_points": target_points},
+    )
+
+    assert response.status_code == 200
+    assert len(response.get_json()["data"][0]) == target_points
+    assert row_factory.call_count < target_points
+
+
+@pytest.mark.parametrize(
+    ("target_points", "expected"),
+    [
+        (4, [None, 0.0000001, 123456789.1234567, None]),
+        (3, [None, 123456789.1234567, None]),
+        (1, [None]),
+    ],
+)
+def test_time_series_preserves_numeric_precision_and_encodes_infinities_as_null(
+    client: FlaskClient, target_points: int, expected: list[float | None]
+) -> None:
+    g._app_database.executemany(
+        "INSERT INTO od_readings_filtered (experiment, pioreactor_unit, timestamp, normalized_od_reading) "
+        "VALUES ('exp1', 'unit-a', ?, ?)",
+        [
+            ("2023-10-01T14:00:00.000Z", float("inf")),
+            ("2023-10-01T14:01:00.000Z", 0.00000012),
+            ("2023-10-01T14:02:00.000Z", 123456789.1234567),
+            ("2023-10-01T14:03:00.000Z", float("-inf")),
+        ],
+    )
+
+    response = client.get(
+        "/api/workers/unit-a/experiments/exp1/time_series/od_readings_filtered",
+        query_string={"lookback": 1_000_000, "target_points": target_points},
+    )
+
+    assert response.status_code == 200
+    assert [point["y"] for point in response.get_json()["data"][0]] == expected
+
+
 def test_time_series_returns_all_rows_at_target_points_and_downsamples_above(
     client: FlaskClient, monkeypatch: MonkeyPatch
 ) -> None:
@@ -1450,6 +1506,33 @@ def test_time_series_uses_actual_data_duration_and_requested_point_ceiling(
         ["2025-12-31T22:00:00.000Z"],
         ["2025-12-31T22:00:00.000Z"],
         ["2025-12-31T22:02:00.000Z"],
+    ]
+
+
+def test_time_series_downsampling_orders_late_readings_and_picks_each_row_once(client: FlaskClient) -> None:
+    g._app_database.executemany(
+        "INSERT INTO growth_rates (experiment, pioreactor_unit, timestamp, rate) "
+        "VALUES ('exp1', 'unit-a', ?, ?)",
+        [
+            ("2023-10-01T14:10:00.000Z", 0.3),
+            ("2023-10-01T14:00:00.000Z", 0.1),
+            ("2023-10-01T14:09:00.000Z", 0.2),
+            ("2023-10-01T14:09:00.000Z", 0.9),
+            ("2023-10-01T14:10:00.000Z", 0.4),
+        ],
+    )
+
+    response = client.get(
+        "/api/workers/unit-a/experiments/exp1/time_series/growth_rates",
+        query_string={"lookback": 1_000_000, "target_points": 4},
+    )
+
+    # Both interior targets select the first reading at 14:09.
+    assert response.status_code == 200
+    assert response.get_json()["data"][0] == [
+        {"x": "2023-10-01T14:00:00.000Z", "y": 0.1},
+        {"x": "2023-10-01T14:09:00.000Z", "y": 0.2},
+        {"x": "2023-10-01T14:10:00.000Z", "y": 0.3},
     ]
 
 
@@ -2673,6 +2756,57 @@ def test_delete_experiment_profile_reports_delete_failure(
 
     assert response.status_code == 500
     assert response.get_json()["error"] == "Failed to delete experiment profile."
+
+
+@pytest.mark.parametrize(
+    ("directory", "endpoint", "descriptor"),
+    [
+        (
+            "charts",
+            "/api/charts/descriptors",
+            {
+                "chart_key": "test",
+                "title": "Test",
+                "data_source": "test",
+                "y_axis_label": "Y",
+                "fixed_decimals": 2,
+            },
+        ),
+        (
+            "jobs",
+            "/unit_api/jobs/descriptors",
+            {"job_name": "test", "display_name": "Test", "display": True, "published_settings": []},
+        ),
+        (
+            "automations/dosing",
+            "/api/automations/descriptors/dosing",
+            {"automation_name": "test", "display_name": "Test", "description": "Test"},
+        ),
+    ],
+)
+def test_descriptor_cache_tracks_plugin_file_changes(
+    client: FlaskClient,
+    monkeypatch: MonkeyPatch,
+    tmp_path: Path,
+    directory: str,
+    endpoint: str,
+    descriptor: dict[str, object],
+) -> None:
+    monkeypatch.setenv("DOT_PIOREACTOR", str(tmp_path))
+    plugin = tmp_path / "plugins" / "ui" / directory / "test.yaml"
+    plugin.parent.mkdir(parents=True)
+    assert client.get(endpoint).get_json() == []
+
+    plugin.write_bytes(yaml_encode(descriptor | {"source": "first"}))
+    assert client.get(endpoint).get_json()[0]["source"] == "first"
+    hits = decode_ui_descriptor.cache_info().hits
+    assert client.get(endpoint).get_json()[0]["source"] == "first"
+    assert decode_ui_descriptor.cache_info().hits == hits + 1
+
+    plugin.write_bytes(yaml_encode(descriptor | {"source": "other"}))
+    assert client.get(endpoint).get_json()[0]["source"] == "other"
+    plugin.unlink()
+    assert client.get(endpoint).get_json() == []
 
 
 def test_catalogs_skip_unreadable_files(

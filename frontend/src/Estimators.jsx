@@ -1,3 +1,4 @@
+import CalibrationFilters from "./components/CalibrationFilters";
 import useDocumentTitle from "./hooks/useDocumentTitle";
 import PageHeader from "./components/PageHeader";
 import { NavigableTableRow } from "./components/TableRows";
@@ -7,9 +8,6 @@ import React, { useEffect, useState } from 'react';
 import { useParams, useNavigate, useLocation, Link } from "react-router";
 import {
   CircularProgress,
-  FormControl,
-  MenuItem,
-  Select,
   Alert,
 } from '@mui/material';
 import Grid from "@mui/material/Grid";
@@ -17,32 +15,15 @@ import Box from '@mui/material/Box';
 import Card from '@mui/material/Card';
 import CardContent from '@mui/material/CardContent';
 import { fetchTaskResult, getSuccessfulUnitTaskResults } from "./utils/tasks";
-import FormLabel from '@mui/material/FormLabel';
-import FormControlLabel from '@mui/material/FormControlLabel';
-import Switch from '@mui/material/Switch';
 import { Table, TableBody, TableCell, TableHead, TableRow, TableContainer } from '@mui/material';
 import Chip from '@mui/material/Chip';
 import PioreactorIcon from "./components/PioreactorIcon";
-import PioreactorsIcon from './components/PioreactorsIcon';
 import EstimatorIcon from './components/EstimatorIcon';
 import CheckCircleOutlineOutlinedIcon from '@mui/icons-material/CheckCircleOutlineOutlined';
 import { readyGreen } from "./utils/color";
 import { compareNatural, sortNatural } from "./utils/naturalSort";
 import { copySelectedTableRowsAsTsv } from "./utils/tableCopy";
 import EmptyState from "./components/EmptyState";
-
-
-const ActiveOrNotCheckBox = ({ onlyActive, setOnlyActive }) => {
-  return (
-    <FormControl sx={{ mt: 3, ml: 1 }}>
-      <FormControlLabel
-        checked={onlyActive}
-        control={<Switch color="primary" onChange={setOnlyActive} size="small" />}
-        label="Only Active estimators"
-      />
-    </FormControl>
-  );
-};
 
 
 function EstimatorCard() {
@@ -212,7 +193,7 @@ function EstimatorData({ loading, rawData }) {
     : (
       <span>
         {onlyActive
-          ? 'No active estimators match this view. Try turning off "Only Active estimators".'
+          ? 'No active estimators match this view. Try turning off "Only active estimators".'
           : "No estimators match this view."}
       </span>
     );
@@ -231,56 +212,19 @@ function EstimatorData({ loading, rawData }) {
 
   return (
     <Box>
-      <Box>
-        <Box sx={{ display: "flex", justifyContent: "space-between" }}>
-          <Box>
-            <FormControl size="small" sx={{ mb: '1rem', mr: 4 }}>
-              <FormLabel id="pioreactor-select-label">Pioreactor</FormLabel>
-              <Select
-                labelId="pioreactor-select-label"
-                label="Pioreactor"
-                variant="standard"
-                value={selectedUnit}
-                onChange={handleSelectUnitChange}
-                sx={{ width: "200px" }}
-              >
-                {workers.map((worker) => (
-                  <MenuItem key={worker} value={worker}>
-                    {worker}
-                  </MenuItem>
-                ))}
-                {hasMultipleWorkers && (
-                  <MenuItem value={"$broadcast"}>
-                    <PioreactorsIcon fontSize="small" sx={{ verticalAlign: "middle", m: "0px 4px" }} /> All Pioreactors
-                  </MenuItem>
-                )}
-              </Select>
-            </FormControl>
-            <FormControl size="small" sx={{ mb: '1rem', mr: 4 }}>
-              <FormLabel id="device-select-label">Device</FormLabel>
-              <Select
-                labelId="device-select-label"
-                label="Device"
-                variant="standard"
-                value={selectedDevice}
-                onChange={handleSelectDeviceChange}
-                sx={{ width: "200px" }}
-              >
-                {devices.map((deviceName) => (
-                  <MenuItem key={deviceName} value={deviceName}>
-                    {deviceName}
-                  </MenuItem>
-                ))}
-              </Select>
-            </FormControl>
-          </Box>
-          <Box>
-            <ActiveOrNotCheckBox onlyActive={onlyActive} setOnlyActive={handleOnlyActiveChange} />
-          </Box>
-        </Box>
-      </Box>
+      <CalibrationFilters
+        workers={workers}
+        selectedUnit={selectedUnit}
+        onUnitChange={handleSelectUnitChange}
+        devices={devices}
+        selectedDevice={selectedDevice}
+        onDeviceChange={handleSelectDeviceChange}
+        onlyActive={onlyActive}
+        onActiveChange={handleOnlyActiveChange}
+        activeLabel="Only active estimators"
+      />
 
-      <TableContainer onCopy={copySelectedTableRowsAsTsv} sx={{ px: 5, mt: 1, mb: 1, width: "100%", overflowY: "auto", overflowX: 'auto' }}>
+      <TableContainer onCopy={copySelectedTableRowsAsTsv} sx={{ px: { xs: 0, sm: 5 }, my: 1 }}>
         <Table size="small">
           <TableHead>
             <TableRow>

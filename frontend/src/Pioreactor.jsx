@@ -1123,7 +1123,7 @@ function SettingsActionsDialog(props) {
             <Button
               variant="contained"
               loading={isSelfTestRunning || selfTestStartPending}
-              loadingPosition="start"
+              loadingPosition="end"
               endIcon={<PlayArrowIcon />}
               disabled={isSelfTestRunning || selfTestStartPending }
               onClick={handleRunSelfTest}

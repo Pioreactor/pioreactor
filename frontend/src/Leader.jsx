@@ -20,7 +20,7 @@ import List from '@mui/material/List';
 import LinearProgress, { linearProgressClasses } from '@mui/material/LinearProgress';
 import {Typography} from '@mui/material';
 import Box from '@mui/material/Box';
-import { Table, TableBody, TableCell, TableHead, TableRow, IconButton, Menu, MenuItem } from '@mui/material';
+import { Table, TableBody, TableCell, TableContainer, TableHead, TableRow, IconButton, Menu, MenuItem } from '@mui/material';
 import ManageInventoryMenu from './components/ManageInventoryMenu';
 import LogTableByUnit from './components/LogTableByUnit';
 import UsbDriveCard from './components/UsbDriveCard';
@@ -1020,6 +1020,7 @@ function LeaderJobs(){
           <Box sx={{ fontWeight: "fontWeightRegular" }}>Long-running jobs</Box>
         </Typography>
 
+        <TableContainer>
           <Table size="small">
             <TableHead>
               <TableRow>
@@ -1079,6 +1080,7 @@ function LeaderJobs(){
               ))}
             </TableBody>
           </Table>
+        </TableContainer>
 
       </CardContent>
     </Card>)}
@@ -1099,7 +1101,7 @@ function LeaderContainer({config}) {
           container
           spacing={2}
           size={{
-            md: 5,
+            lg: 5,
             xs: 12,
             sm: 12
           }}>
@@ -1137,7 +1139,7 @@ function LeaderContainer({config}) {
           container
           spacing={2}
           size={{
-            md: 7,
+            lg: 7,
             xs: 12,
             sm: 12
           }}>

@@ -29,6 +29,7 @@ from huey.exceptions import HueyException
 from huey.exceptions import TaskException
 from msgspec import convert
 from msgspec import DecodeError
+from msgspec import Raw
 from msgspec import to_builtins
 from msgspec import UNSET
 from msgspec import ValidationError
@@ -91,6 +92,7 @@ from pioreactor.web.utils import abort_with_payload
 from pioreactor.web.utils import attach_cache_control
 from pioreactor.web.utils import create_task_response
 from pioreactor.web.utils import decode_request_body
+from pioreactor.web.utils import decode_ui_descriptor
 from pioreactor.web.utils import DelayedResponseReturnValue
 from pioreactor.web.utils import is_valid_unix_filename
 from pioreactor.web.utils import load_automation_descriptors
@@ -170,6 +172,27 @@ def time_series_cutoff_timestamp(experiment: str, cutoff_timestamp: str) -> str:
     return max(cutoff_timestamp, row["started_at"])
 
 
+def query_time_series_points(ordered_query: str, args: tuple[t.Any, ...]) -> Raw:
+    """Encode an ordered (x, y) query as one JSON array without building a Python dict per point."""
+    # SQLite's 15 significant digits cover eight integer digits plus our seven decimal places.
+    # Use 17 digits for larger doubles and match msgspec's JSON null for infinities.
+    row = query_app_db(
+        f"""
+        SELECT CAST(json_group_array(
+            json_object('x', x, 'y', CASE
+                WHEN abs(y) < 1e8 THEN y
+                WHEN abs(y) < ? THEN json(printf('%!.17g', y))
+            END)
+        ) AS BLOB) AS points
+        FROM ({ordered_query})
+        """,
+        (math.inf, *args),
+        one=True,
+    )
+    assert isinstance(row, dict)
+    return Raw(row["points"])
+
+
 def query_time_series_from_database(
     experiment: str,
     data_source: TimeSeriesDataSource,
@@ -221,7 +244,7 @@ def query_time_series_from_database(
         series = [(unit, None) for unit in units]
 
     response_series: list[str] = []
-    response_data: list[list[dict[str, t.Any]]] = []
+    response_data: list[Raw] = []
 
     # Table, column, and index names above come only from TIME_SERIES_SOURCE_CONFIG.
     for unit, channel in series:
@@ -253,7 +276,7 @@ def query_time_series_from_database(
             continue
 
         if probe["n"] <= target_points:
-            all_rows = query_app_db(
+            points = query_time_series_points(
                 f"""
                 SELECT timestamp AS x,
                        round({value_column}, ?) AS y
@@ -262,8 +285,6 @@ def query_time_series_from_database(
                 """,
                 (rounding_digits, *series_args, target_points),
             )
-            assert isinstance(all_rows, list)
-            rows = all_rows
         else:
             last_row = query_app_db(
                 f"""
@@ -291,10 +312,11 @@ def query_time_series_from_database(
             assert isinstance(last_row, dict)
 
             if target_points == 1:
-                rows = [last_row]
+                points = Raw(encode([last_row]))
             else:
                 last_timestamp = last_row["x"]
-                sampled_rows = query_app_db(
+                # Several targets can fall in the same gap. IN returns the next reading only once.
+                points = query_time_series_points(
                     f"""
                     WITH RECURSIVE targets(i, target_timestamp) AS (
                         SELECT 0, ?
@@ -311,31 +333,25 @@ def query_time_series_from_database(
                                END
                         FROM targets
                         WHERE i + 1 < ?
-                    ), chosen AS MATERIALIZED (
-                        SELECT i,
-                               (
-                                   SELECT t.rowid
-                                   FROM {data_source} AS t INDEXED BY {index}
-                                   WHERE t.experiment=?
-                                     AND t.pioreactor_unit=?
-                                     {channel_filter}
-                                     AND t.timestamp >= targets.target_timestamp
-                                     AND t.timestamp <= ?
-                                   ORDER BY t.timestamp, t.rowid
-                                   LIMIT 1
-                               ) AS selected_rowid
-                        FROM targets
-                    ), unique_chosen AS (
-                        SELECT selected_rowid, MIN(i) AS i
-                        FROM chosen
-                        WHERE selected_rowid IS NOT NULL
-                        GROUP BY selected_rowid
                     )
                     SELECT t.timestamp AS x,
                            round(t.{value_column}, ?) AS y
-                    FROM unique_chosen
-                    JOIN {data_source} AS t ON t.rowid=unique_chosen.selected_rowid
-                    ORDER BY unique_chosen.i
+                    FROM {data_source} AS t
+                    WHERE t.rowid IN (
+                        SELECT (
+                            SELECT s.rowid
+                            FROM {data_source} AS s INDEXED BY {index}
+                            WHERE s.experiment=?
+                              AND s.pioreactor_unit=?
+                              {channel_filter}
+                              AND s.timestamp >= targets.target_timestamp
+                              AND s.timestamp <= ?
+                            ORDER BY s.timestamp, s.rowid
+                            LIMIT 1
+                        )
+                        FROM targets
+                    )
+                    ORDER BY t.timestamp, t.rowid
                     """,
                     (
                         probe["first_timestamp"],
@@ -346,18 +362,16 @@ def query_time_series_from_database(
                         probe["first_timestamp"],
                         target_points,
                         target_points,
+                        rounding_digits,
                         experiment,
                         unit,
                         *channel_args,
                         last_timestamp,
-                        rounding_digits,
                     ),
                 )
-                assert isinstance(sampled_rows, list)
-                rows = sampled_rows
 
         response_series.append(f"{unit}-{channel}" if partition_by_channel else unit)
-        response_data.append(rows)
+        response_data.append(points)
 
     return encode({"series": response_series, "data": response_data})
 
@@ -3235,7 +3249,7 @@ def load_chart_descriptors() -> list[structs.ChartDescriptor]:
     descriptors: dict[str, structs.ChartDescriptor] = {}
     for file in files:
         try:
-            descriptor = yaml_decode(file.read_bytes(), type=structs.ChartDescriptor)
+            descriptor = decode_ui_descriptor(file.read_bytes(), structs.ChartDescriptor)
             descriptors[descriptor.chart_key] = descriptor
         except (ValidationError, DecodeError, OSError) as e:
             publish_to_error_log(f"Yaml error in {Path(file).name}: {e}", "get_chart_descriptors")

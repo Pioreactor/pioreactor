@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 # utils.py
 import typing as t
+from functools import lru_cache
 from pathlib import Path
 from time import time
 from typing import NewType
@@ -32,6 +33,9 @@ from pioreactor.whoami import get_unit_name
 
 
 RequestBody = t.TypeVar("RequestBody", bound=Struct)
+UIDescriptor = t.TypeVar(
+    "UIDescriptor", structs.ChartDescriptor, structs.BackgroundJobDescriptor, structs.AutomationDescriptor
+)
 
 
 def read_requested_clock_time() -> str:
@@ -230,6 +234,12 @@ def validate_automation_descriptor(descriptor: structs.AutomationDescriptor) -> 
             raise ValueError(f"Select automation field {field.key} requires options.")
 
 
+@lru_cache(maxsize=128)
+def decode_ui_descriptor(contents: bytes, descriptor_type: type[UIDescriptor]) -> UIDescriptor:
+    """Share read-only descriptors by content. Settings need fresh objects for per-request defaults."""
+    return yaml_decode(contents, type=descriptor_type)
+
+
 def load_background_job_descriptors(
     dot_pioreactor_path: Path,
     *,
@@ -243,7 +253,7 @@ def load_background_job_descriptors(
 
     for file in files:
         try:
-            decoded_yaml = yaml_decode(file.read_bytes(), type=structs.BackgroundJobDescriptor)
+            decoded_yaml = decode_ui_descriptor(file.read_bytes(), structs.BackgroundJobDescriptor)
             validate_background_job_descriptor(decoded_yaml)
             if decoded_yaml.job_name in parsed_yaml and report_error is not None:
                 report_error(f"Descriptor {file.name} overrides job {decoded_yaml.job_name}.")
@@ -319,7 +329,7 @@ def load_automation_descriptors(
 
     for file in files:
         try:
-            decoded_yaml = yaml_decode(file.read_bytes(), type=structs.AutomationDescriptor)
+            decoded_yaml = decode_ui_descriptor(file.read_bytes(), structs.AutomationDescriptor)
             validate_automation_descriptor(decoded_yaml)
             if decoded_yaml.automation_name in parsed_yaml and report_error is not None:
                 report_error(f"Descriptor {file.name} overrides automation {decoded_yaml.automation_name}.")

@@ -204,7 +204,9 @@ export function ExperimentProfileEditorContent({
                   });
                 }}
                 endIcon={<SaveIcon />}
-                disabled={!isChanged || saving}
+                loading={saving}
+                loadingPosition="end"
+                disabled={!isChanged}
               >
                 {saving ? "Saving..." : "Save"}
               </Button>

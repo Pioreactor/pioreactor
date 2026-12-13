@@ -440,15 +440,12 @@ CREATE TABLE IF NOT EXISTS pioreactor_unit_activity_data (
     add_media_ml REAL,
     remove_waste_ml REAL,
     add_alt_media_ml REAL,
+    -- Activity triggers merge readings using this key as their ON CONFLICT target.
+    PRIMARY KEY (experiment, pioreactor_unit, timestamp),
     FOREIGN KEY (experiment) REFERENCES experiments (
         experiment
     ) ON DELETE CASCADE
-);
-
-
--- heads up: we need this specific index for to handle ON CONFLICT statements in the triggers. Don't change it.
-CREATE UNIQUE INDEX IF NOT EXISTS pioreactor_unit_activity_data_ix
-ON pioreactor_unit_activity_data (experiment, pioreactor_unit, timestamp);
+) WITHOUT ROWID;
 
 -- a rollup of the pioreactor_unit_activity_data to the minute
 CREATE VIEW IF NOT EXISTS pioreactor_unit_activity_data_rollup AS

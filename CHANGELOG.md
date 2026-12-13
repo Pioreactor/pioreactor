@@ -8,11 +8,14 @@
 
 #### Enhancements
 
+ - Performance improvements.
  - Added `events/<family>_automation` for subscribers that need each new automation event. To read the current result when connecting, subscribe to the retained `<family>_automation/latest_event` setting.
  - Added a local MQTT bridge so workers can keep recording readings in their own database while disconnected from the leader and forward queued readings on reconnect. Set `local_bridge=true` under `[mqtt]` in the shared `config.ini` or an individual worker’s `unit_config.ini`, then reboot the affected workers. Each needs an existing local database.
  - New installs default to `target_rpm_during_od_reading=400`, so with OD dodging the stir bar slows to 400 RPM during OD readings instead of stopping.
  - The stirring calibration now covers 10-70% duty cycle by default, so it includes the low RPMs used while dodging. Recalibrate stirring to benefit.
  - Stirring now warns when the supply voltage differs by more than 1 V from the voltage its stirring calibration was made at, for example a calibration made at 5 V on a unit now powered at 12 V. Recalibrate stirring when you see this.
+ - Added **Add point** to the **Edit recorded data** dialog for saved calibrations. Enter both coordinates and save to refit the curve with the new point.
+ - Reduced disk space used by the unit activity timeline on new installations. Custom queries against new `pioreactor_unit_activity_data` tables should use `(experiment, pioreactor_unit, timestamp)` in place of `rowid`. Existing databases keep their current layout.
 
 #### Bug fixes
 

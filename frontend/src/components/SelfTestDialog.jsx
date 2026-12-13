@@ -40,6 +40,8 @@ const ManageDivider = styled(Divider)(({ theme }) => ({
 
 export default function SelfTestDialog({disabled, experiment, unit, label , selfTestState, selfTestTests}) {
   const [open, setOpen] = useState(false);
+  const [pending, setPending] = useState(null);
+  const [startError, setStartError] = useState(false);
   const { data: cameraStatus, error: cameraStatusError } = useCameraResource({
     url: open
       ? `/api/workers/${encodeURIComponent(unit)}/camera/experiments/${experimentPathSegment(experiment)}/status`
@@ -49,6 +51,7 @@ export default function SelfTestDialog({disabled, experiment, unit, label , self
   const selfTestGroups = getAvailableSelfTestGroupsFromSettings(selfTestTests?.publishedSettings, cameraDetected);
 
   const handleClickOpen = () => {
+    setStartError(false);
     setOpen(true);
   };
 
@@ -76,43 +79,19 @@ export default function SelfTestDialog({disabled, experiment, unit, label , self
   }
 
 
-  function createUserButtonsBasedOnState(jobState){
+  const isRunning = ["init", "ready", "sleeping"].includes(selfTestState);
 
-    switch (jobState){
-      case "init":
-      case "ready":
-      case "sleeping":
-       return (
-         <Box sx={{display: "inline-block"}}>
-           <Button
-            variant="contained"
-            loading={true}
-            loadingPosition="start"
-            disabled={true}
-            sx={{mt: "5px", height: "31px"}}
-           >
-            Running
-           </Button>
-         </Box>
-       )
-      default:
-       return (
-         <Box sx={{display: "inline-block"}}>
-           <Button
-            variant="contained"
-            loading={false}
-            loadingPosition="start"
-            endIcon={<PlayArrowIcon />}
-            onClick={() => runPioreactorJob(unit, experiment, "self_test")}
-            sx={{mt: "5px", height: "31px"}}
-           >
-            Start
-           </Button>
-         </Box>
-       )
+  async function startSelfTest(retryFailed) {
+    setPending(retryFailed ? "retry" : "start");
+    setStartError(false);
+    try {
+      await runPioreactorJob(unit, experiment, "self_test", [], retryFailed ? { "retry-failed": null } : {});
+    } catch {
+      setStartError(true);
+    } finally {
+      setPending(null);
     }
   }
-
 
   function colorOfIcon(){
     return disabled ? "disabled" : "primary"
@@ -126,8 +105,6 @@ export default function SelfTestDialog({disabled, experiment, unit, label , self
       return selfTestTests.publishedSettings["all_tests_passed"].value ? <CheckBoxOutlinedIcon color={colorOfIcon()} fontSize="small" sx={textIcon}/> : <IndeterminateCheckBoxOutlinedIcon color={colorOfIcon()} fontSize="small" sx={textIcon}/>
     }
   }
-
-  const selfTestButton = createUserButtonsBasedOnState(selfTestState, "self_test")
 
   return (
     <React.Fragment>
@@ -159,24 +136,28 @@ export default function SelfTestDialog({disabled, experiment, unit, label , self
             />
           </RequirementsAlert>
 
-            <Box>
+          <Box sx={{ display: "flex", alignItems: "center", gap: 1, flexWrap: "wrap" }}>
+            <Button
+              variant="contained"
+              loading={isRunning || pending === "start"}
+              loadingPosition="end"
+              endIcon={<PlayArrowIcon />}
+              disabled={pending !== null || isRunning}
+              onClick={() => startSelfTest(false)}
+            >
+              {isRunning ? "Running" : "Start"}
+            </Button>
+            <Button
+              loading={!isRunning && pending === "retry"}
+              disabled={pending !== null || isRunning || selfTestTests?.publishedSettings.all_tests_passed.value !== false}
+              onClick={() => startSelfTest(true)}
+            >
+              Retry failed tests
+            </Button>
+          </Box>
+          {startError && <Alert severity="error">Could not start the self-test. Check the connection and try again.</Alert>}
 
-              {selfTestButton}
-
-              <Box sx={{display: "inline-block"}}>
-               <Button
-                sx={{mt: "5px", height: "31px", ml: '3px'}}
-                color="primary"
-                variant="text"
-                disabled={!(selfTestTests?.publishedSettings.all_tests_passed.value === false) || ["init", "ready"].includes(selfTestState)}
-                onClick={() => runPioreactorJob(unit, experiment, "self_test", [], {"retry-failed": null})}
-               >
-               Retry failed tests
-               </Button>
-              </Box>
-            </Box>
-
-            <ManageDivider/>
+          <ManageDivider/>
 
           {selfTestGroups.map((group) => (
             <List

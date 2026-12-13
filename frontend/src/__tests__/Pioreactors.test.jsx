@@ -264,6 +264,24 @@ describe("Pioreactors unit configuration loading", () => {
     jest.resetAllMocks();
   });
 
+  test("distinguishes a worker request failure from an empty assignment list", async () => {
+    let failed = true;
+    global.fetch = jest.fn(url => {
+      if (url === "/api/config/shared") return sharedConfigResponse();
+      if (url === "/api/models") return jsonResponse({ models: [] });
+      if (url === "/api/experiments/exp1/workers" && failed) return Promise.resolve({ ok: false });
+      return jsonResponse([]);
+    });
+
+    renderPioreactors();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load the Pioreactors");
+    expect(screen.queryByText(/No Pioreactors assigned/)).not.toBeInTheDocument();
+    failed = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText(/No Pioreactors assigned/)).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
   test("shows camera self-tests only on detected units in the bulk controls", async () => {
     const selfTestDefinition = {
       job_name: "self_test",

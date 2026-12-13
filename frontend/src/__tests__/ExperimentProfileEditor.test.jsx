@@ -67,6 +67,7 @@ describe("ExperimentProfileEditorContent", () => {
     fireEvent.click(screen.getByRole("button", { name: /save/i }));
 
     expect(screen.getByRole("button", { name: /saving/i })).toBeDisabled();
+    expect(screen.getByRole("progressbar")).toBeInTheDocument();
 
     await screen.findByText("YAML is invalid");
     await waitFor(() => expect(screen.getByRole("button", { name: /save/i })).not.toBeDisabled());

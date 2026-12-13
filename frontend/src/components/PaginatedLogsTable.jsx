@@ -1,11 +1,14 @@
 import { ZebraTableRow } from "./TableRows";
 import { LogTableCell as StyledTableCell, LogTimeTableCell as StyledTimeTableCell, LogSourceTableCell as StyledSourceTableCell } from "./LogTableCells";
 import { uiColors } from "../theme/colors";
-import { memo, useState, useEffect, useMemo, useEffectEvent } from 'react';
+import { memo, useRef, useCallback, useState, useEffect, useMemo, useEffectEvent } from 'react';
 import { useMQTT } from '../providers/MQTTContext'; // Import the useMQTT hook
 import dayjs from 'dayjs';
 import utc from 'dayjs/plugin/utc';
 import Button from "@mui/material/Button";
+import Alert from "@mui/material/Alert";
+import EmptyState from "./EmptyState";
+import LoadingState from "./LoadingState";
 import Card from '@mui/material/Card';
 import CardContent from '@mui/material/CardContent';
 import Box from '@mui/material/Box';
@@ -100,7 +103,9 @@ const LogRow = memo(function LogRow({ log, unitLabel, experiment, clusterUnits }
 function PaginatedLogTable({pioreactorUnit, experiment, relabelMap, logLevel }) {
   const [listOfLogs, setListOfLogs] = useState([]);
   const [skip, setSkip] = useState(0); // Tracks the number of logs already loaded
-  const [loading, setLoading] = useState(false); // Tracks if the logs are currently loading
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const request = useRef(null);
   const [onlyAssignedLogs, setOnlyAssignedLogs] = useState(true);
   const emptyStateIllustration = useMemo(() => {
     const randomIndex = Math.floor(Math.random() * EMPTY_STATE_ILLUSTRATIONS.length);
@@ -123,53 +128,41 @@ function PaginatedLogTable({pioreactorUnit, experiment, relabelMap, logLevel }) 
     }
   }
 
-  useEffect(() => {
-    const getData = async () => {
-      if (!experiment) return;
-      setLoading(true);
-      try {
-        const response = await fetch(getAPIURL(pioreactorUnit, onlyAssignedLogs, experiment) + "?min_level=" + logLevel);
-        const logs = await response.json();
-        setListOfLogs(
-          logs.map((log, index) => ({
-            ...log,
-            key: `${log.timestamp}-${log.pioreactor_unit}-${log.level}-${log.message}-${index}`,
-          }))
-        );
-        setSkip(logs.length); // Set the initial skip value
-      } catch (error) {
-        console.error("Failed to fetch logs:", error);
-      } finally {
-        setLoading(false);
-      }
-    };
+  const endpoint = experiment ? getAPIURL(pioreactorUnit, onlyAssignedLogs, experiment) : null;
 
-    setSkip(0)
-    getData();
-
-  }, [experiment, pioreactorUnit, onlyAssignedLogs, logLevel]);
-
-  const loadMoreLogs = async () => {
+  const loadLogs = useCallback(async (offset) => {
+    if (!endpoint) return;
+    const controller = new AbortController();
+    request.current = controller;
     setLoading(true);
+    setError("");
     try {
-      const response = await fetch(`${getAPIURL(pioreactorUnit, onlyAssignedLogs, experiment)}?skip=${skip}&min_level=${logLevel}`);
+      const pagination = offset ? `skip=${offset}&` : "";
+      const response = await fetch(`${endpoint}?${pagination}min_level=${logLevel}`, { signal: controller.signal });
+      if (!response.ok) throw new Error(response.statusText);
       const logs = await response.json();
-      if (logs.length > 0) {
-        setListOfLogs((prevLogs) => [
-          ...prevLogs,
-          ...logs.map((log, index) => ({
-            ...log,
-            key: `${log.timestamp}-${log.pioreactor_unit}-${log.level}-${log.message}-${index}`,
-          })),
-        ]);
-        setSkip((prevSkip) => prevSkip + logs.length);
+      if (controller.signal.aborted) return;
+      const rows = logs.map((log, index) => ({
+        ...log,
+        key: `${log.timestamp}-${log.pioreactor_unit}-${log.level}-${log.message}-${offset + index}`,
+      }));
+      setListOfLogs(current => offset ? [...current, ...rows] : rows);
+      setSkip(offset + rows.length);
+    } catch {
+      if (!controller.signal.aborted) {
+        setError(offset ? "Could not load older logs." : "Could not load logs.");
       }
-    } catch (error) {
-      console.error("Failed to load more logs:", error);
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
-  };
+  }, [endpoint, logLevel]);
+
+  useEffect(() => {
+    setListOfLogs([]);
+    setSkip(0);
+    loadLogs(0);
+    return () => request.current?.abort();
+  }, [loadLogs]);
 
   const onLiveLogMessage = useEffectEvent((topic, message, _packet) => {
     if (!message || !topic) return;
@@ -211,7 +204,10 @@ function PaginatedLogTable({pioreactorUnit, experiment, relabelMap, logLevel }) 
   }
 
   const hasLogs = listOfLogs.length > 0;
-  const showEmptyState = !hasLogs && !loading;
+  if (!experiment) {
+    return <EmptyState><Link to="/experiments">Select an experiment</Link> to view its logs.</EmptyState>;
+  }
+  const showEmptyState = !hasLogs && !loading && !error;
 
   return (
     <>
@@ -254,13 +250,22 @@ function PaginatedLogTable({pioreactorUnit, experiment, relabelMap, logLevel }) 
                 No logs yet. They will appear here once your Pioreactor starts reporting activity.
               </Typography>
             </Box>
-          ) : (
-            <Box sx={{ minHeight: "350px" }} />
+          ) : loading ? (
+            <Box sx={{ minHeight: 350, display: "grid", placeItems: "center" }}>
+              <LoadingState label="Loading logs" />
+            </Box>
+          ) : null}
+          {error && (
+            <Alert
+              severity="error"
+              action={<Button color="inherit" size="small" onClick={() => loadLogs(skip)}>Retry</Button>}
+            >
+              {error}
+            </Alert>
           )}
-          <Box sx={{ display: "flex", justifyContent: "space-between", mt: 2 }}>
-            <Box sx={{width: 300}}/>
-            <Button onClick={loadMoreLogs} disabled={loading || (skip % 50 !== 0) || (skip === 0) }>
-              {loading ? "Loading..." : "Load older logs"}
+          <Box sx={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 1, mt: 2 }}>
+            <Button onClick={() => loadLogs(skip)} disabled={!!error || loading || (skip % 50 !== 0) || (skip === 0) }>
+              {loading && skip > 0 ? "Loading..." : "Load older logs"}
             </Button>
             <FormControlLabel
               checked={!onlyAssignedLogs}

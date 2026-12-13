@@ -67,6 +67,8 @@ import PioreactorIcon from "./components/PioreactorIcon"
 import PioreactorIconWithModel from "./components/PioreactorIconWithModel"
 import PluginChip from "./components/PluginChip"
 import PioreactorsIcon from "./components/PioreactorsIcon"
+import EmptyState from "./components/EmptyState";
+import LoadingState from "./components/LoadingState";
 import RequirementsAlert from "./components/RequirementsAlert"
 import ManageExperimentMenu from "./components/ManageExperimentMenu";
 import UnitLabelEditor from "./components/UnitLabelEditor";
@@ -1379,7 +1381,7 @@ function SettingsActionsDialog({
             <Button
               variant="contained"
               loading={isSelfTestRunning || selfTestStartPending}
-              loadingPosition="start"
+              loadingPosition="end"
               endIcon={<PlayArrowIcon />}
               disabled={isSelfTestRunning || selfTestStartPending || !selfTestSettings}
               onClick={handleRunSelfTest}
@@ -2170,7 +2172,7 @@ function SettingsActionsDialogAll({experiment, config, units = []}) {
             <Button
               variant="contained"
               loading={isSelfTestRunning || selfTestStartPending}
-              loadingPosition="start"
+              loadingPosition="end"
               endIcon={<PlayArrowIcon />}
               disabled={isSelfTestRunning || selfTestStartPending || assignedUnitNames.length === 0 || !selfTestDefinition}
               onClick={handleRunSelfTestAll}
@@ -3198,7 +3200,8 @@ function Pioreactors({title}) {
   const [workers, setWorkers] = useState([]);
   const [sharedConfig, setSharedConfig] = useState({})
   const [unitConfigs, setUnitConfigs] = useState({})
-  const [isLoading, setIsLoading] = useState(true);
+  const [workerStatus, setWorkerStatus] = useState("loading");
+  const [reloadWorkers, setReloadWorkers] = useState(0);
   const [availableModels, setAvailableModels] = useState([]);
   const [modelCheckKey, setModelCheckKey] = useState(0);
   const emptyStateIllustration = useMemo(() => {
@@ -3215,16 +3218,10 @@ function Pioreactors({title}) {
   useEffect(() => {
     let isCancelled = false;
 
-    if (!experimentMetadata.experiment) {
-      setWorkers([]);
-      setIsLoading(false);
-      return () => {
-        isCancelled = true;
-      };
-    }
-
-    setIsLoading(true);
     setWorkers([]);
+    setWorkerStatus("loading");
+    if (!experimentMetadata.experiment) return;
+
     fetch(`/api/experiments/${experimentPathSegment(experimentMetadata.experiment)}/workers`)
       .then((response) => {
         if (!response.ok) {
@@ -3235,23 +3232,19 @@ function Pioreactors({title}) {
       .then((data) => {
         if (!isCancelled) {
           setWorkers(sortNatural(data, byUnit));
+          setWorkerStatus("loaded");
         }
       })
-      .catch((error) => {
+      .catch(() => {
         if (!isCancelled) {
-          console.error("Fetching workers failed:", error);
-        }
-      })
-      .finally(() => {
-        if (!isCancelled) {
-          setIsLoading(false);
+          setWorkerStatus("error");
         }
       });
 
     return () => {
       isCancelled = true;
     };
-  }, [experimentMetadata.experiment]);
+  }, [experimentMetadata.experiment, reloadWorkers]);
 
   useEffect(() => {
     fetch('/api/models')
@@ -3332,26 +3325,38 @@ function Pioreactors({title}) {
       </>
     )
   }
-  const renderEmptyState = () => (
-    <Box sx={{textAlign: "center"}}>
-      {isLoading ? <CircularProgress /> : (
-      <>
-      <Box component="img"
-        alt="filler illustration for no pioreactor assigned"
-        src={emptyStateIllustration}
-        sx={{width: "420px", opacity: 0.8, mb: "8px"}}
-      />
-      <Typography component='div' variant='h6' sx={{mb: 2}}>
-        No Pioreactors assigned to this experiment
-      </Typography>
-      <AssignPioreactors experiment={experimentMetadata.experiment} variant="contained"/>
-      <Typography component='div' variant='body2'>
-        <p>Learn more about <a href="https://docs.pioreactor.com/user-guide/create-cluster" target="_blank" rel="noopener noreferrer">assigning inventory</a>.</p>
-      </Typography>
-      </>
-      )}
-    </Box>
-  )
+  const renderWorkers = () => {
+    if (!experimentMetadata.experiment) {
+      return <EmptyState><Link to="/experiments">Select an experiment</Link> to view its Pioreactors.</EmptyState>;
+    }
+    if (workerStatus === "loading") return <LoadingState label="Loading assigned Pioreactors" />;
+    if (workerStatus === "error") {
+      return (
+        <Alert
+          severity="error"
+          action={<Button color="inherit" size="small" onClick={() => setReloadWorkers(count => count + 1)}>Retry</Button>}
+        >
+          Could not load the Pioreactors assigned to this experiment.
+        </Alert>
+      );
+    }
+    if (workers.length) return renderCards();
+
+    return (
+      <Box sx={{ textAlign: "center" }}>
+        <Box component="img" alt="" src={emptyStateIllustration}
+          sx={{ width: "100%", maxWidth: 420, height: "auto", opacity: 0.8, mb: 1 }}
+        />
+        <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+          No Pioreactors assigned to this experiment
+        </Typography>
+        <AssignPioreactors experiment={experimentMetadata.experiment} variant="contained" />
+        <Typography variant="body2" sx={{ mt: 2 }}>
+          Learn more about <a href="https://docs.pioreactor.com/user-guide/create-cluster" target="_blank" rel="noopener noreferrer">assigning inventory</a>.
+        </Typography>
+      </Box>
+    );
+  };
 
   return (
     <>
@@ -3364,7 +3369,7 @@ function Pioreactors({title}) {
           }}>
           <PioreactorHeader experiment={experimentMetadata.experiment} config={sharedConfig} units={workers}/>
 
-          {(workers.length === 0 ? renderEmptyState() : renderCards())}
+          {renderWorkers()}
 
         </Grid>
       </Grid>

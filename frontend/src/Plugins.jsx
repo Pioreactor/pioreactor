@@ -17,7 +17,6 @@ import List from "@mui/material/List";
 import ListItem from "@mui/material/ListItem";
 import Avatar from "@mui/material/Avatar";
 import ListItemAvatar from "@mui/material/ListItemAvatar";
-import ListItemSecondaryAction from "@mui/material/ListItemSecondaryAction";
 import ListItemText from "@mui/material/ListItemText";
 import DeleteIcon from "@mui/icons-material/DeleteOutlined";
 import DownloadIcon from "@mui/icons-material/Download";
@@ -31,21 +30,32 @@ import PluginIcon from "./components/PluginIcon";
 import { textIcon } from "./theme";
 
 const BROADCAST_TARGET = "$broadcast";
-const PLUGIN_ROW_CONTENT_INSET = "2%";
-const PLUGIN_ROW_ACTION_SX = {
-  display: { xs: "contents", md: "block" },
-  right: { md: `calc(${PLUGIN_ROW_CONTENT_INSET} + 16px)` },
-};
+const PluginActions = styled(Box)(({ theme }) => ({
+  display: "flex",
+  flexWrap: "wrap",
+  alignItems: "center",
+  gap: theme.spacing(1),
+  gridColumn: "1 / -1",
+  [theme.breakpoints.up("sm")]: {
+    gridColumn: "auto",
+    justifyContent: "flex-end",
+  },
+}));
 
-const ListItemStyled = styled(ListItem)(() => ({
+const ListItemStyled = styled(ListItem)(({ theme }) => ({
+  display: "grid",
+  gridTemplateColumns: "auto minmax(0, 1fr)",
+  overflowWrap: "anywhere",
+  [theme.breakpoints.up("sm")]: {
+    gridTemplateColumns: "auto minmax(0, 1fr) auto",
+    columnGap: theme.spacing(1),
+  },
   "&:nth-of-type(odd)": {
     backgroundColor: uiColors.stripe,
   },
   "&:nth-of-type(even)": {
     backgroundColor: uiColors.surface,
   },
-  paddingLeft: `calc(${PLUGIN_ROW_CONTENT_INSET} + 16px)`,
-  paddingRight: `calc(${PLUGIN_ROW_CONTENT_INSET} + 16px)`,
 }));
 
 function PageHeader({ units, selectedTarget, onSelectionChange }) {
@@ -318,7 +328,7 @@ function ListSuggestedPlugins({
                     }
                     sx={{ maxWidth: "525px" }}
                   />
-                  <ListItemSecondaryAction sx={PLUGIN_ROW_ACTION_SX}>
+                  <PluginActions>
                     <InstallButton
                       pluginName={plugin.name}
                       selectedTarget={selectedTarget}
@@ -338,12 +348,11 @@ function ListSuggestedPlugins({
                         variant="text"
                         size="small"
                         color="primary"
-                        sx={{ ml: "15px" }}
                       >
                         <OpenInNewIcon fontSize="small" sx={textIcon} /> View homepage
                       </Button>
                     )}
-                  </ListItemSecondaryAction>
+                  </PluginActions>
                 </ListItemStyled>
               );
             })}
@@ -423,21 +432,7 @@ function ListInstalledPlugins({ selectedTarget, installedPlugins, getTask, onUni
                 }
                 sx={{ maxWidth: "525px" }}
               />
-              <ListItemSecondaryAction sx={PLUGIN_ROW_ACTION_SX}>
-                <Button
-                  onClick={() => onUninstall(uninstallName, plugin.name)}
-                  variant="text"
-                  size="small"
-                  color="secondary"
-                  aria-label={`uninstall ${plugin.name}`}
-                  disabled={isRunning}
-                  sx={{ ml: "3px" }}
-                >
-                  {isRunning
-                    ? <CircularProgress color="inherit" size={14} sx={textIcon} />
-                    : <DeleteIcon fontSize="small" sx={textIcon} />}
-                  {isRunning ? "Uninstalling" : task?.status === "failed" ? "Retry" : "Uninstall"}
-                </Button>
+              <PluginActions>
                 {homepage && homepage !== "Unknown" && (
                   <Button
                     component={Link}
@@ -447,12 +442,24 @@ function ListInstalledPlugins({ selectedTarget, installedPlugins, getTask, onUni
                     variant="text"
                     size="small"
                     color="primary"
-                    sx={{ ml: "15px" }}
                   >
                     <OpenInNewIcon fontSize="small" sx={textIcon} /> View homepage
                   </Button>
                 )}
-              </ListItemSecondaryAction>
+                <Button
+                  onClick={() => onUninstall(uninstallName, plugin.name)}
+                  variant="text"
+                  size="small"
+                  color="secondary"
+                  aria-label={`uninstall ${plugin.name}`}
+                  disabled={isRunning}
+                >
+                  {isRunning
+                    ? <CircularProgress color="inherit" size={14} sx={textIcon} />
+                    : <DeleteIcon fontSize="small" sx={textIcon} />}
+                  {isRunning ? "Uninstalling" : task?.status === "failed" ? "Retry" : "Uninstall"}
+                </Button>
+              </PluginActions>
             </ListItemStyled>
           );
         })}
@@ -645,7 +652,7 @@ function ListUsbPlugins({
                   }
                   sx={{ maxWidth: "525px" }}
                 />
-                <ListItemSecondaryAction sx={PLUGIN_ROW_ACTION_SX}>
+                <PluginActions>
                   <InstallButton
                     pluginName={plugin.name}
                     selectedTarget={selectedTarget}
@@ -655,7 +662,7 @@ function ListUsbPlugins({
                     onInstall={() => onInstall(plugin)}
                     ariaLabel="install USB plugin"
                   />
-                </ListItemSecondaryAction>
+                </PluginActions>
               </ListItemStyled>
             );
           })}

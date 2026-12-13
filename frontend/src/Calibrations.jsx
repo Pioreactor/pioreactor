@@ -1,3 +1,4 @@
+import CalibrationFilters from "./components/CalibrationFilters";
 import useDocumentTitle from "./hooks/useDocumentTitle";
 import PageHeader from "./components/PageHeader";
 import { NavigableTableRow } from "./components/TableRows";
@@ -27,7 +28,6 @@ import { byUnit, compareNatural, sortNatural } from "./utils/naturalSort";
 import CalibrationChart from "./components/CalibrationChart"
 import FormLabel from '@mui/material/FormLabel';
 import FormControlLabel from '@mui/material/FormControlLabel';
-import Switch from '@mui/material/Switch';
 import { Table, TableBody, TableCell, TableHead, TableRow, TableContainer } from '@mui/material';
 import Chip from '@mui/material/Chip';
 import Button from '@mui/material/Button';
@@ -398,18 +398,6 @@ function CalibrationCard(){
 }
 
 
-const ActiveOrNotCheckBox = ({onlyActive, setOnlyActive}) => {
-  return (
-      <FormControl sx={{mt: 3, ml: 1}}>
-          <FormControlLabel
-            checked={onlyActive}
-            control={<Switch color="primary"  onChange={setOnlyActive}  size="small" />}
-            label="Only Active calibrations"
-          />
-      </FormControl>
-)}
-
-
 function CalibrationData({ loading, rawData }) {
   const { pioreactorUnit, device } = useParams();
 
@@ -572,65 +560,26 @@ function CalibrationData({ loading, rawData }) {
 
   return (
     <Box>
-      <Box >
-        <Box sx={{display: "flex", justifyContent: "space-between" }}>
-          <Box>
-            <FormControl size="small" sx={{ mb: '1rem', mr: 4}}>
-              <FormLabel id="pioreactor-select-label">Pioreactor</FormLabel>
-              <Select
-                labelId="pioreactor-select-label"
-                label="Pioreactor"
-                variant="standard"
-                value={selectedUnit}
-                onChange={handleSelectUnitChange}
-                sx={{width: "200px"}}
-              >
-                {workers.map((worker) => (
-                  <MenuItem key={worker} value={worker}>
-                    {worker}
-                  </MenuItem>
-                ))}
-                {hasMultipleWorkers && (
-                  <MenuItem  value={"$broadcast"}>
-                    <PioreactorsIcon fontSize="small" sx={{verticalAlign: "middle", m: "0px 4px"}} /> All Pioreactors
-                  </MenuItem>
-                )}
-              </Select>
-            </FormControl>
-            <FormControl size="small" sx={{ mb: '1rem', mr: 4}}>
-              <FormLabel id="device-select-label">Device</FormLabel>
-              <Select
-                labelId="device-select-label"
-                label="Device"
-                variant="standard"
-                value={selectedDevice}
-                onChange={handleSelectDeviceChange}
-                sx={{width: "200px"}}
-              >
-                {devices.map((device) => (
-                  <MenuItem key={device} value={device}>
-                    {device}
-                  </MenuItem>
-                  ))}
-              </Select>
-            </FormControl>
-          </Box>
-          <Box>
-            <ActiveOrNotCheckBox onlyActive={onlyActive} setOnlyActive={handleOnlyActiveChange}/>
-          </Box>
-        </Box>
+      <CalibrationFilters
+        workers={workers}
+        selectedUnit={selectedUnit}
+        onUnitChange={handleSelectUnitChange}
+        devices={devices}
+        selectedDevice={selectedDevice}
+        onDeviceChange={handleSelectDeviceChange}
+        onlyActive={onlyActive}
+        onActiveChange={handleOnlyActiveChange}
+        activeLabel="Only active calibrations"
+      />
+      <CalibrationChart
+        highlightedModel={highlightedModel}
+        calibrations={visibleCalibrations}
+        deviceName={selectedDevice}
+        unitsColorMap={unitsColorMap}
+        title={`Calibrations for ${selectedDevice}`}
+      />
 
-          <CalibrationChart
-            highlightedModel={highlightedModel}
-            calibrations={visibleCalibrations}
-            deviceName={selectedDevice}
-            unitsColorMap={unitsColorMap}
-            title={`Calibrations for ${selectedDevice}`}
-          />
-
-      </Box>
-
-      <TableContainer onCopy={copySelectedTableRowsAsTsv} sx={{px: 5, mt: 1, mb: 1,  width: "100%", overflowY: "auto", overflowX: 'auto',}}>
+      <TableContainer onCopy={copySelectedTableRowsAsTsv} sx={{ px: { xs: 0, sm: 5 }, my: 1 }}>
         <Table size="small">
           <TableHead>
             <TableRow>

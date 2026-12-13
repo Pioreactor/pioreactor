@@ -72,6 +72,30 @@ def streaming_database(
         yield connection.cursor(), experiment
 
 
+def test_activity_triggers_merge_readings_without_rowid(
+    streaming_database: tuple[sqlite3.Cursor, str],
+) -> None:
+    cursor, experiment = streaming_database
+    assert cursor.execute(
+        "SELECT wr FROM pragma_table_list WHERE name = 'pioreactor_unit_activity_data'"
+    ).fetchone() == (1,)
+
+    key = (experiment, "unit-a", "2026-01-01T12:00:00.000Z")
+    cursor.execute(
+        "INSERT INTO temperature_readings (experiment, pioreactor_unit, timestamp, temperature_c) "
+        "VALUES (?, ?, ?, 25.0)",
+        key,
+    )
+    cursor.execute(
+        "INSERT INTO growth_rates (experiment, pioreactor_unit, timestamp, rate) VALUES (?, ?, ?, 0.1)",
+        key,
+    )
+
+    assert cursor.execute(
+        "SELECT temperature_c, growth_rate FROM pioreactor_unit_activity_data"
+    ).fetchall() == [(25.0, 0.1)]
+
+
 def test_start_passive_listeners_resubscribes_to_database_topics() -> None:
     topic = "pioreactor/+/+/od_reading/od2"
     client = FakeMQTTClient()
