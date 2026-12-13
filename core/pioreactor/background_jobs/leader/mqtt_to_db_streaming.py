@@ -20,6 +20,7 @@ from pioreactor.utils.sqlite_worker import Sqlite3Worker
 from pioreactor.utils.timing import current_utc_datetime
 from pioreactor.utils.timing import RepeatedTimer
 from pioreactor.utils.timing import to_iso_format
+from pioreactor.whoami import am_I_leader
 from pioreactor.whoami import get_unit_name
 from pioreactor.whoami import UNIVERSAL_EXPERIMENT
 
@@ -178,7 +179,23 @@ class MqttToDBStreamer(LongRunningBackgroundJob):
 
         return callback
 
+    def update_worker_version(self, message: pt.MQTTMessage) -> None:
+        if not message.payload:
+            return
+        app = msgspec_loads(message.payload, type=dict[str, str | None]).get("app")
+        if app:
+            self.sqliteworker.execute(
+                "UPDATE workers SET software_version = ? WHERE pioreactor_unit = ? AND software_version IS NOT ?",
+                (app, produce_metadata(message.topic).pioreactor_unit, app),
+            )
+
     def start_passive_listeners(self) -> None:
+        if am_I_leader():
+            self.subscribe_and_callback(
+                self.update_worker_version,
+                f"pioreactor/+/{UNIVERSAL_EXPERIMENT}/monitor/versions",
+                allow_retained=True,
+            )
         for topic_and_callback in self.topics_and_callbacks:
             self.subscribe_and_callback(
                 topic_and_callback.callback,

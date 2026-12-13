@@ -96,7 +96,11 @@ def test_activity_triggers_merge_readings_without_rowid(
     ).fetchall() == [(25.0, 0.1)]
 
 
-def test_start_passive_listeners_resubscribes_to_database_topics() -> None:
+@pytest.mark.parametrize("leader", [True, False])
+def test_start_passive_listeners_resubscribes_to_database_topics(
+    monkeypatch: pytest.MonkeyPatch, leader: bool
+) -> None:
+    monkeypatch.setattr(m2db, "am_I_leader", lambda: leader)
     topic = "pioreactor/+/+/od_reading/od2"
     client = FakeMQTTClient()
     job = object.__new__(m2db.MqttToDBStreamer)
@@ -110,7 +114,8 @@ def test_start_passive_listeners_resubscribes_to_database_topics() -> None:
     job.start_passive_listeners()
     job.start_passive_listeners()
 
-    assert client.subscriptions == [topic, topic]
+    expected = ["pioreactor/+/$experiment/monitor/versions", topic] if leader else [topic]
+    assert client.subscriptions == expected * 2
 
 
 def test_testing_data_is_filtered() -> None:
@@ -437,3 +442,27 @@ def test_database_write_error_stats_reset() -> None:
     with local_intermittent_storage("mqtt_to_db_streaming") as cache:
         assert cache.get("database_write_errors_in_last_60s") == 0
         assert cache.get("latest_database_write_error") is None
+
+
+def test_worker_software_version(
+    streaming_database: tuple[sqlite3.Cursor, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cursor, _ = streaming_database
+    monkeypatch.setattr(m2db, "source_to_sinks", [])
+    topic = "pioreactor/history-test/$experiment/monitor/versions"
+
+    cursor.execute("INSERT INTO workers (pioreactor_unit, added_at) VALUES ('history-test', '2026-01-01')")
+
+    def version() -> str | None:
+        return cursor.execute(
+            "SELECT software_version FROM workers WHERE pioreactor_unit = 'history-test'"
+        ).fetchone()[0]
+
+    try:
+        publish(topic, encode({"app": "26.1"}), retain=True)
+        with m2db.start_mqtt_to_db_streaming():
+            assert wait_for(lambda: version() == "26.1")
+            publish(topic, encode({"app": "26.2"}), retain=True)
+            assert wait_for(lambda: version() == "26.2")
+    finally:
+        publish(topic, None, retain=True)

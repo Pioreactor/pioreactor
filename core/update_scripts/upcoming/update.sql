@@ -25,3 +25,16 @@ CREATE TABLE IF NOT EXISTS experiment_unit_colors (
         experiment
     ) ON DELETE CASCADE
 );
+
+BEGIN IMMEDIATE;
+DROP TRIGGER IF EXISTS insert_experiment_worker_assignments_history;
+CREATE TRIGGER IF NOT EXISTS insert_experiment_worker_assignments_history
+AFTER INSERT ON experiment_worker_assignments
+BEGIN
+    INSERT INTO experiment_worker_assignments_history (
+        pioreactor_unit, experiment, assigned_at, model_name, model_version, software_version
+    )
+    SELECT NEW.pioreactor_unit, NEW.experiment, NEW.assigned_at, model_name, model_version, software_version
+    FROM workers WHERE pioreactor_unit = NEW.pioreactor_unit;
+END;
+COMMIT;

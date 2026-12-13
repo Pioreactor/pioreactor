@@ -74,20 +74,13 @@ END;
 
 
 CREATE TRIGGER IF NOT EXISTS insert_experiment_worker_assignments_history
-AFTER INSERT
-ON experiment_worker_assignments
-FOR EACH ROW
+AFTER INSERT ON experiment_worker_assignments
 BEGIN
     INSERT INTO experiment_worker_assignments_history (
-        pioreactor_unit,
-        experiment,
-        assigned_at
+        pioreactor_unit, experiment, assigned_at, model_name, model_version, software_version
     )
-    VALUES (
-        NEW.pioreactor_unit,
-        NEW.experiment,
-        NEW.assigned_at
-    );
+    SELECT NEW.pioreactor_unit, NEW.experiment, NEW.assigned_at, model_name, model_version, software_version
+    FROM workers WHERE pioreactor_unit = NEW.pioreactor_unit;
 END;
 
 CREATE TRIGGER IF NOT EXISTS delete_experiment_worker_assignments_history

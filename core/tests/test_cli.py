@@ -1660,11 +1660,14 @@ def test_pio_update_app_runs_argv_without_shell(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr("pioreactor.cli.pio.geteuid", lambda: 1000)
     monkeypatch.setattr("pioreactor.cli.pio.subprocess.run", fake_run)
     monkeypatch.setattr("pioreactor.logging.create_logger", lambda *_args, **_kwargs: FakeLogger())
-    monkeypatch.setattr("pioreactor.pubsub.publish", lambda *_args, **_kwargs: None)
+    published: list[bytes] = []
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "26.12.1")
+    monkeypatch.setattr("pioreactor.pubsub.publish", lambda topic, payload: published.append(payload))
 
     result = runner.invoke(pio, ["update", "app", "--branch", "main", "--repo", "pioreactor/pioreactor"])
 
     assert result.exit_code == 0
+    assert b'"app":"26.12.1"' in published[-1]
     assert len(run_calls) >= 1
     assert all(call_kwargs.get("shell") is not True for _command, call_kwargs in run_calls)
     assert run_calls[0][0][:3] == ["/opt/pioreactor/venv/bin/pip", "install", "--force-reinstall"]

@@ -969,3 +969,50 @@ def test_export_experiment_data_normalizes_dst_fall_back_bounds_to_utc(temp_zipf
         manifest = json.loads(zf.read("manifest.json"))
         assert manifest["filters"]["start_time"] == "2025-11-02T06:30:00.000Z"
         assert manifest["filters"]["end_time"] == "2025-11-02T06:30:00.000Z"
+
+
+@pytest.mark.usefixtures("mock_load_exportable_datasets")
+@pytest.mark.parametrize("partition_by_unit", [False, True])
+def test_export_first_worker_assignments(tmp_path: Path, partition_by_unit: bool) -> None:
+    sql = Path(__file__).parents[2] / "packaging/shared-assets/sql"
+    db = sqlite3.connect(":memory:")
+    db.executescript((sql / "create_tables.sql").read_text(encoding="utf-8"))
+    db.executescript((sql / "create_triggers.sql").read_text(encoding="utf-8"))
+    db.executescript(
+        """
+        INSERT INTO experiments VALUES ('exp', '2025-01-01', '2025-01-02T00:00:00.000Z', NULL);
+        INSERT INTO workers (pioreactor_unit, added_at, model_name, model_version, software_version)
+        VALUES ('a', '2025-01-01', 'original', '1.0', '24.1'), ('b', '2025-01-01', 'late', '2.0', NULL);
+        INSERT INTO experiment_worker_assignments VALUES ('a', 'exp', '2025-01-02');
+        DELETE FROM experiment_worker_assignments;
+        UPDATE workers SET model_name = 'replacement', model_version = '2.0', software_version = '25.1' WHERE pioreactor_unit = 'a';
+        INSERT INTO experiment_worker_assignments VALUES ('a', 'exp', '2025-01-03'), ('b', 'exp', '2025-01-04');
+        DELETE FROM experiment_worker_assignments WHERE pioreactor_unit = 'b';
+        UPDATE workers SET software_version = '25.2' WHERE pioreactor_unit = 'b';
+        INSERT INTO od_readings VALUES ('exp', 'a', '2025-01-04T00:00:00.000Z', 0.1, 90, 1);
+        """
+    )
+    output = tmp_path / "export.zip"
+    with patch("sqlite3.connect", return_value=db):
+        export_experiment_data(
+            experiment="exp",
+            output=str(output),
+            dataset_names=["od_readings"],
+            partition_by_unit=partition_by_unit,
+            start_time="2025-01-03T00:00:00.000Z",
+        )
+    with zipfile.ZipFile(output) as archive:
+        assert json.loads(archive.read("manifest.json"))["workers_at_first_assignment"] == {
+            "a": {
+                "assigned_at": "2025-01-02",
+                "model_name": "original",
+                "model_version": "1.0",
+                "software_version": "24.1",
+            },
+            "b": {
+                "assigned_at": "2025-01-04",
+                "model_name": "late",
+                "model_version": "2.0",
+                "software_version": None,
+            },
+        }

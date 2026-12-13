@@ -8,6 +8,7 @@
 
 #### Enhancements
 
+ - Added `workers_at_first_assignment` to `manifest.json` in experiment exports. It lists each Pioreactor’s model, model version, and software version as known to the leader when first assigned. Missing values and versions for assignments made before this update appear as `null`.
  - Performance improvements.
  - Added `events/<family>_automation` for subscribers that need each new automation event. To read the current result when connecting, subscribe to the retained `<family>_automation/latest_event` setting.
  - Added a local MQTT bridge so workers can keep recording readings in their own database while disconnected from the leader and forward queued readings on reconnect. Set `local_bridge=true` under `[mqtt]` in the shared `config.ini` or an individual worker’s `unit_config.ini`, then reboot the affected workers. Each needs an existing local database.

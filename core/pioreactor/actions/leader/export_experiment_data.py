@@ -195,6 +195,28 @@ def build_dataset_schema(dataset: Dataset, headers: Sequence[str]) -> dict[str, 
     }
 
 
+def first_worker_assignments(con: sqlite3.Connection, experiment: str) -> dict[str, Any]:
+    if not source_exists(con.cursor(), "experiment_worker_assignments_history"):
+        return {}
+
+    # SQLite takes the other columns from the unique row with the minimum assigned_at.
+    rows = con.execute(
+        """SELECT pioreactor_unit, MIN(assigned_at), model_name, model_version, software_version
+           FROM experiment_worker_assignments_history
+           WHERE experiment = ? GROUP BY pioreactor_unit ORDER BY pioreactor_unit""",
+        (experiment,),
+    )
+    return {
+        unit: {
+            "assigned_at": assigned_at,
+            "model_name": model,
+            "model_version": version,
+            "software_version": software,
+        }
+        for unit, assigned_at, model, version, software in rows
+    }
+
+
 def build_export_manifest(
     *,
     export_created_at: str,
@@ -204,10 +226,12 @@ def build_export_manifest(
     end_time: str | None,
     partition_by_unit: bool,
     datasets: list[dict[str, Any]],
+    workers: dict[str, Any],
 ) -> dict[str, Any]:
     return {
         "schema_version": EXPORT_METADATA_SCHEMA_VERSION,
         "pioreactor_version": __version__,
+        "workers_at_first_assignment": workers,
         "export_created_at": export_created_at,
         "filters": {
             "experiment": experiment,
@@ -623,6 +647,7 @@ def export_experiment_data(
                     end_time=end_time,
                     partition_by_unit=partition_by_unit,
                     datasets=manifest_datasets,
+                    workers=first_worker_assignments(con, experiment),
                 ),
             )
 

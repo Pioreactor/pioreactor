@@ -1585,6 +1585,11 @@ def update_app(
         if p.stderr:
             logger.debug("Update step %s stderr: %s", index, p.stderr)
 
+    # The update target can be a branch or wheel path. This process still has the old module loaded.
+    from importlib.metadata import version as installed_version
+
+    if not whoami.is_testing_env():
+        version_installed = installed_version("pioreactor")
     logger.notice(f"Updated Pioreactor app to version {version_installed}.")
     # everything work? Let's publish to MQTT. This is a terrible hack, as monitor should do this.
     from pioreactor.pubsub import publish

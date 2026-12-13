@@ -537,6 +537,7 @@ CREATE TABLE IF NOT EXISTS workers (
     model_name TEXT,
     model_version TEXT,
     is_active INTEGER DEFAULT 1 NOT NULL,
+    software_version TEXT,
     UNIQUE (pioreactor_unit)
 );
 
@@ -547,6 +548,9 @@ CREATE TABLE IF NOT EXISTS experiment_worker_assignments_history (
     experiment TEXT NOT NULL,
     assigned_at TEXT NOT NULL,
     unassigned_at TEXT,
+    model_name TEXT,
+    model_version TEXT,
+    software_version TEXT,
     UNIQUE (pioreactor_unit, experiment, assigned_at)
 );
 
