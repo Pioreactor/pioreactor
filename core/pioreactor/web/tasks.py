@@ -10,14 +10,15 @@ import configparser
 import grp
 import json
 import logging
-import math
 import os
 import pwd
 import shutil
+import socket
 import stat
 import zipfile
 from collections.abc import Callable
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
 from shlex import join
@@ -33,6 +34,7 @@ from time import sleep
 from typing import Any
 from typing import cast
 from typing import Literal
+from urllib.parse import quote
 from uuid import uuid4
 
 import huey.api as huey_api
@@ -47,18 +49,21 @@ from msgspec.json import encode as json_encode
 from pioreactor import exc
 from pioreactor import types as pt
 from pioreactor import whoami
+from pioreactor.calibrations.structured_session import CalibrationSession
+from pioreactor.calibrations.structured_session import finish_calibration_cleanup
 from pioreactor.camera import camera_auto_capture_is_enabled
-from pioreactor.camera import camera_is_enabled
 from pioreactor.camera import CameraCaptureError
 from pioreactor.camera import CameraStillMetadata
 from pioreactor.camera import CameraUnavailableError
 from pioreactor.camera import capture_camera_focus_preview
 from pioreactor.camera import capture_camera_still
 from pioreactor.camera import delete_camera_focus_preview
+from pioreactor.camera import get_camera_detection_status
 from pioreactor.camera import get_camera_status
 from pioreactor.camera import list_camera_still_metadata
 from pioreactor.camera import start_camera_warmer
 from pioreactor.camera import stop_camera_warmer
+from pioreactor.cli.pio import is_staged_release_archive
 from pioreactor.cluster_management import get_workers_in_inventory
 from pioreactor.config import config as pioreactor_config
 from pioreactor.config import get_leader_hostname
@@ -83,7 +88,9 @@ from pioreactor.structs import CalibrationBase
 from pioreactor.structs import EstimatorBase
 from pioreactor.structs import subclass_union
 from pioreactor.utils import usb as usb_utils
+from pioreactor.utils.files import write_file_atomically
 from pioreactor.utils.networking import cp_file_across_cluster
+from pioreactor.utils.networking import MAX_PARALLEL_COPIES
 from pioreactor.utils.networking import resolve_to_address
 from pioreactor.utils.timing import current_utc_datetime
 from pioreactor.utils.timing import current_utc_timestamp
@@ -207,9 +214,6 @@ def camera_snapshot_is_due(unit: str, experiment: str, interval_minutes: int) ->
 @periodic_task(crontab(minute="*"), priority=20)
 @huey.lock_task("camera-lock")
 def capture_camera_still_periodic_task() -> dict[str, Any]:
-    if not camera_is_enabled():
-        return {"captured": False, "reason": "camera_disabled"}
-
     interval_minutes = camera_snapshot_interval_minutes()
     if interval_minutes == 0 or not camera_auto_capture_is_enabled():
         return {"captured": False, "reason": "disabled"}
@@ -218,6 +222,11 @@ def capture_camera_still_periodic_task() -> dict[str, Any]:
     if not whoami.is_active(unit):
         return {"captured": False, "reason": "inactive"}
 
+    # Check the camera before asking the leader for the experiment, so a unit without a camera doesn't
+    # ask the leader every minute. Definitive detection results are cached, so this probes once per process.
+    if get_camera_detection_status() == "configured_camera_not_detected":
+        return {"captured": False, "reason": "camera_unavailable"}
+
     try:
         experiment = whoami.get_assigned_experiment_name(unit)
     except (exc.NotAssignedAnExperimentError, HTTPException):
@@ -225,10 +234,6 @@ def capture_camera_still_periodic_task() -> dict[str, Any]:
 
     if not camera_snapshot_is_due(unit, experiment, interval_minutes):
         return {"captured": False, "reason": "not_due"}
-
-    camera_status = get_camera_status(unit, experiment=experiment)
-    if camera_status["detection_status"] == "configured_camera_not_detected":
-        return {"captured": False, "reason": "camera_unavailable"}
 
     try:
         metadata = capture_camera_still(
@@ -438,6 +443,25 @@ def fanout_failure(
     }
 
 
+def unknown_operation_result(result: FanoutResult, task: dict[str, Any] | None = None) -> FanoutResult:
+    """An unobserved outcome never authorizes resubmitting the original operation."""
+    result = result | {"retryable": False, "outcome": "unknown", "recovery_action": "check_state"}
+    result["error"] = result["error"] | {
+        "remediation": "The operation may still complete. Check unit state before taking further action; do not resubmit it."
+    }
+    if task is not None:
+        operation = {key: task[key] for key in ("task_id", "result_url_path") if key in task}
+        if operation:
+            result["operation"] = {"unit": result["unit"]} | operation
+        if "result_url_path" in operation:
+            result["recovery_action"] = "poll_task"
+            result["error"]["remediation"] = (
+                "The operation may still complete. "
+                "GET operation.result_url_path on operation.unit; do not resubmit it."
+            )
+    return result
+
+
 def fanout_result_succeeded(value: Any) -> bool:
     return isinstance(value, dict) and value.get("ok") is True and "value" in value
 
@@ -496,12 +520,15 @@ def _process_json_response(
                     cause=data.get("cause"),
                     remediation=data.get("remediation"),
                 )
-            return unit, fanout_failure(
-                unit,
-                "task_incomplete",
-                f"Unit task status is {data.get('status') or 'unknown'}.",
-                retryable=True,
-                status_code=response.status_code,
+            return unit, unknown_operation_result(
+                fanout_failure(
+                    unit,
+                    "task_incomplete",
+                    f"Unit task status is {data.get('status') or 'unknown'}.",
+                    retryable=False,
+                    status_code=response.status_code,
+                ),
+                data,
             )
         return unit, fanout_success(unit, data)
     return unit, fanout_failure(
@@ -513,39 +540,66 @@ def _process_json_response(
     )
 
 
+def _unit_connection_message(address: str | None, error: HTTPException, fallback: str) -> str:
+    if address is None:
+        return fallback
+    if isinstance(error.__cause__, socket.gaierror):
+        return (
+            f"The leader could not resolve {address}. Check hostname resolution on the leader "
+            "or set the worker’s IP in [cluster.addresses]."
+        )
+    if address.lower().rstrip(".").endswith(".local"):
+        return (
+            f"{fallback} The leader tried {address}. Check that the hostname resolves on the leader "
+            "or set the worker’s IP in [cluster.addresses]."
+        )
+    return fallback
+
+
 def _process_delayed_json_response(
     unit: str,
     address: str,
     response: Response,
     *,
-    max_attempts: int,
+    max_attempts: int | None,
     timeout: float,
     retry_sleep_s: float = 0.25,
 ) -> tuple[str, Any]:
     """
     Handle delayed HTTP responses (202 with result_url_path) and immediate 2xx responses.
-    Poll once immediately, then wait between subsequent pending polls.
+    Poll once immediately, then wait between subsequent pending polls. The wait starts at 50 ms and
+    doubles up to retry_sleep_s, since most unit tasks finish within ~100 ms of being accepted.
     Returns the unit and the appropriate JSON data or result value.
     """
     data = response.json()
+    deadline = monotonic() + timeout
+    retried = False
     remaining_attempts = max_attempts
+    pending_sleep_s = min(0.05, retry_sleep_s)
+    task_metadata: dict[str, Any] = {}
 
     while response.status_code == 202 and "result_url_path" in data:
-        if remaining_attempts <= 0:
-            return unit, fanout_failure(
-                unit,
-                "task_timeout",
-                "Timed out waiting for unit task result.",
-                retryable=True,
-                status_code=response.status_code,
+        task_metadata.update({key: data[key] for key in ("task_id", "result_url_path") if key in data})
+        remaining_time = deadline - monotonic()
+        if remaining_attempts == 0 or remaining_time <= 0:
+            return unit, unknown_operation_result(
+                fanout_failure(
+                    unit,
+                    "task_timeout",
+                    "Timed out waiting for unit task result.",
+                    retryable=False,
+                    status_code=response.status_code,
+                ),
+                task_metadata,
             )
 
         endpoint = data["result_url_path"]
-        remaining_attempts -= 1
+        if remaining_attempts is not None:
+            remaining_attempts -= 1
 
         delayed_response: Response | None = None
         try:
-            delayed_response = get_from_unit(unit, endpoint, address=address, timeout=timeout)
+            delayed_response = get_from_unit(unit, endpoint, address=address, timeout=remaining_time)
             delayed_response.raise_for_status()
             response = delayed_response
             data = response.json()
@@ -554,33 +608,47 @@ def _process_delayed_json_response(
                 f"Could not get from `{unit}`'s {address=}, {endpoint=}, sent json=None and returned {e}."
                 f"{_summarize_unit_api_error(delayed_response)}"
             )
-            return unit, _fanout_failure_from_response(
-                unit,
-                delayed_response,
-                fallback_kind="http_error" if delayed_response is not None else "connection_error",
-                fallback_message=f"Could not GET from {unit}'s {endpoint}.",
-                retryable=delayed_response is None or delayed_response.status_code >= 500,
+            if (
+                not retried
+                and remaining_attempts != 0
+                and (delayed_response is None or delayed_response.status_code in (502, 503, 504))
+            ):
+                retried = True
+                continue
+
+            message = f"Could not GET from {unit}'s {endpoint}."
+            if delayed_response is None:
+                message = _unit_connection_message(address, e, message)
+            return unit, unknown_operation_result(
+                _fanout_failure_from_response(
+                    unit,
+                    delayed_response,
+                    fallback_kind="http_error" if delayed_response is not None else "connection_error",
+                    fallback_message=message,
+                    retryable=False,
+                ),
+                task_metadata,
             )
         except DecodeError:
             logger.debug(
                 f"Could not decode response from `{unit}`'s {endpoint=}, sent json=None and returned {_response_body_for_logging(delayed_response)}."
             )
-            return unit, fanout_failure(
-                unit,
-                "decode_error",
-                f"Could not decode response from {unit}'s {endpoint}.",
-                retryable=False,
-                status_code=delayed_response.status_code if delayed_response is not None else None,
+            return unit, unknown_operation_result(
+                fanout_failure(
+                    unit,
+                    "decode_error",
+                    f"Could not decode response from {unit}'s {endpoint}.",
+                    retryable=False,
+                    status_code=delayed_response.status_code if delayed_response is not None else None,
+                ),
+                task_metadata,
             )
 
         if response.status_code == 202 and "result_url_path" in data:
-            sleep(retry_sleep_s)
+            sleep(min(pending_sleep_s, max(0.0, deadline - monotonic())))
+            pending_sleep_s = min(2 * pending_sleep_s, retry_sleep_s)
 
     return _process_json_response(unit, response, data)
-
-
-def _delayed_result_max_attempts(timeout: float, retry_sleep_s: float = 0.25) -> int:
-    return max(1, math.ceil(timeout / retry_sleep_s))
 
 
 @huey.on_startup()
@@ -723,95 +791,99 @@ def update_app_across_cluster(units: str = "$broadcast") -> bool:
     return True
 
 
+def queue_archive_update(archive_location: str, units: str) -> "huey_api.Result[Any]":
+    update = update_app_from_release_archive_across_cluster.s(archive_location, units)
+    if units in ("$broadcast", get_leader_hostname()):
+        # Restarting the web target also stops Huey. Its pipeline stores the update result
+        # before dispatching the restart, so polling survives the service restart.
+        update.then(_restart_web_after_archive_update)
+    huey.enqueue(update)
+    return huey_api.Result(huey, update)
+
+
 @huey.task()
-def update_app_from_release_archive_across_cluster(archive_location: str, units: str) -> bool:
-    worker_archive_location = f"/tmp/{Path(archive_location).name}"
+def _restart_web_after_archive_update(archive_update: dict[str, Any]) -> None:
+    logger.info(
+        "Restarting the web service after the release update. Unit outcomes: %s", archive_update["units"]
+    )
+    sleep(2)
+    check_call(["sudo", "systemctl", "restart", "pioreactor-web.target"])
+
+
+@huey.task()
+def update_app_from_release_archive_across_cluster(archive_location: str, units: str) -> dict[str, Any]:
+    try:
+        return _update_app_from_release_archive_across_cluster(archive_location, units)
+    finally:
+        # This task owns the staged archive: the leader keeps it available while workers copy it.
+        if is_staged_release_archive(archive_location):
+            Path(archive_location).unlink(missing_ok=True)
+
+
+def _update_app_from_release_archive_across_cluster(archive_location: str, units: str) -> dict[str, Any]:
     leader = get_leader_hostname()
+    update_leader = units in ("$broadcast", leader)
+    outcomes: dict[str, str] = {}
+    if update_leader:
+        logger.debug(f"Updating app on leader from {archive_location}")
+        check_call([PIO_EXECUTABLE, "update", "app", "--source", archive_location, "--defer-web-restart"])
+        outcomes[leader] = "installed"
 
     if units == "$broadcast":
-        logger.debug(f"Updating app on leader from {archive_location}")
-        leader_update_command = [
-            PIO_EXECUTABLE,
-            "update",
-            "app",
-            "--source",
-            archive_location,
-            "--defer-web-restart",
-        ]
-        check_call(leader_update_command)
-
         workers = [unit for unit in get_workers_in_inventory() if unit != leader]
-        if workers:
-            logger.debug(f"Copying release archive to non-leader workers {workers} from {archive_location}")
-            archive_copy_command = _with_units(
-                [PIOS_EXECUTABLE, "cp", archive_location, worker_archive_location, "-y"],
+    else:
+        workers = [] if units == leader else [units]
+
+    if workers:
+        worker_archive_location = f"/tmp/{Path(archive_location).name}"
+        with ThreadPoolExecutor(max_workers=min(len(workers), MAX_PARALLEL_COPIES)) as executor:
+            submissions = executor.map(
+                lambda unit: _copy_release_archive_and_update(
+                    unit, archive_location, worker_archive_location
+                ),
                 workers,
             )
-            run(archive_copy_command)
+            outcomes.update(zip(workers, submissions, strict=True))
 
-            logger.debug(
-                f"Updating non-leader workers {workers} from release archive {worker_archive_location}"
-            )
-            worker_update_command = _with_units(
-                [
-                    PIOS_EXECUTABLE,
-                    "update",
-                    "app",
-                    "--source",
-                    worker_archive_location,
-                    "-y",
-                ],
-                workers,
-            )
-            run(worker_update_command)
-        else:
-            logger.debug("No non-leader workers to update from release archive")
-        sleep(2)
-
-        logger.debug("Restarting pioreactor-web.target after cluster update")
-        check_call(["sudo", "systemctl", "restart", "pioreactor-web.target"])
-
-        return True
-
-    if units == leader:
-        logger.debug(f"Updating leader from {archive_location}")
-        leader_update_command = [
-            PIO_EXECUTABLE,
-            "update",
-            "app",
-            "--source",
-            archive_location,
-            "--defer-web-restart",
-        ]
-        check_call(leader_update_command)
-        sleep(2)
-        check_call(["sudo", "systemctl", "restart", "pioreactor-web.target"])
-        return True
-
-    logger.debug(f"Updating app on unit {units} from {archive_location}")
-    archive_copy_command = [
-        PIOS_EXECUTABLE,
-        "cp",
-        archive_location,
-        worker_archive_location,
-        "-y",
-        "--units",
-        units,
+    failures = [
+        f"{unit}: {outcome.replace('_', ' ')}"
+        for unit, outcome in outcomes.items()
+        if outcome not in {"installed", "submitted"}
     ]
-    run(archive_copy_command)
+    # Keep the stored result portable across software versions during the leader restart.
+    if failures:
+        return {
+            "archive_update": {
+                "status": "failed",
+                "result": False,
+                "units": outcomes,
+                "error": "Release update failed on " + ", ".join(failures) + ".",
+                "remediation": "Check the affected units' logs and versions before retrying.",
+            }
+        }
+    return {"archive_update": {"status": "succeeded", "result": True, "units": outcomes}}
 
-    specific_unit_update_command = [
-        PIOS_EXECUTABLE,
-        "update",
-        "app",
-        "--source",
-        worker_archive_location,
-        "-y",
-        "--units",
-        units,
-    ]
-    run(specific_unit_update_command)
-    return True
+
+def _copy_release_archive_and_update(unit: str, archive_location: str, worker_archive_location: str) -> str:
+    # The worker update is accepted asynchronously, so a successful submission does not confirm installation.
+    commands = (
+        (
+            "copy_failed",
+            [PIOS_EXECUTABLE, "cp", archive_location, worker_archive_location, "-y", "--units", unit],
+        ),
+        (
+            "submission_failed",
+            [PIOS_EXECUTABLE, "update", "app", "--source", worker_archive_location, "-y", "--units", unit],
+        ),
+    )
+    for failure, command in commands:
+        try:
+            if run(command).returncode != 0:
+                return failure
+        except OSError as error:
+            logger.error(f"Could not start {command[0]} {command[1]} for {unit}: {error}")
+            return failure
+    return "submitted"
 
 
 @huey.task()
@@ -930,6 +1002,55 @@ def calibration_run_stirring(min_dc: float | None, max_dc: float | None) -> dict
 
 
 @huey.task()
+def update_calibration_measurements(
+    device: str,
+    calibration_name: str,
+    included: list[bool],
+    y_values: list[float] | None = None,
+    x_values: list[float] | None = None,
+) -> dict[str, Any]:
+    from pioreactor.calibrations import load_calibration
+    from pioreactor.calibrations.refit import refit_calibration
+
+    calibration = load_calibration(device, calibration_name)
+    candidate = refit_calibration(calibration, included, y_values, x_values)
+    candidate.save_to_disk_for_device(device)
+    result = to_builtins(candidate)
+    result["is_active"] = candidate.is_active(device)
+    result["pioreactor_unit"] = whoami.get_unit_name()
+    return result
+
+
+@huey.task()
+def update_worker_calibration_measurements(
+    unit: str,
+    device: str,
+    calibration_name: str,
+    included: list[bool],
+    y_values: list[float] | None = None,
+    x_values: list[float] | None = None,
+) -> dict[str, Any]:
+    from pioreactor.web.cache import invalidate_calibrations_cache
+
+    _, result = _request_unit(
+        "PATCH",
+        unit,
+        f"/unit_api/calibrations/{quote(device, safe='')}/{quote(calibration_name, safe='')}",
+        json={"included": included, "y_values": y_values, "x_values": x_values},
+        timeout=30.0,
+    )
+    # Invalidate after worker completion, including uncertain outcomes after network errors.
+    invalidate_calibrations_cache(unit)
+    return {unit: result}
+
+
+@huey.task()
+def save_uploaded_calibration(path: str, raw_yaml: str) -> bool:
+    write_file_atomically(Path(path), raw_yaml.encode("utf-8"))
+    return True
+
+
+@huey.task()
 def calibration_save_calibration(device: str, calibration_payload: dict[str, object]) -> dict[str, str]:
     logger.debug(
         "Starting calibration save: device=%s payload_keys=%s",
@@ -974,9 +1095,7 @@ def estimator_save_estimator(device: str, estimator_payload: dict[str, object]) 
 def calibration_read_voltage() -> float:
     from pioreactor.hardware import voltage_in_aux
 
-    logger.debug("Starting aux voltage read")
     voltage = float(voltage_in_aux())
-    logger.debug("Finished aux voltage read: voltage=%s", voltage)
     return voltage
 
 
@@ -1116,7 +1235,9 @@ def execute_calibration_action(action: str, payload: dict[str, Any]) -> dict[str
 
 
 @huey.task()
-def advance_calibration_session_task(session_id: str, inputs: dict[str, Any]) -> dict[str, Any]:
+def advance_calibration_session_task(
+    session_id: str, inputs: dict[str, Any], expected_step_id: str | None = None
+) -> dict[str, Any]:
     """
     Advance a calibration session by one step and return {"session", "step"}.
 
@@ -1127,23 +1248,35 @@ def advance_calibration_session_task(session_id: str, inputs: dict[str, Any]) ->
     from pioreactor.calibrations.session_flow import advance_session
     from pioreactor.calibrations.session_flow import get_session_step
     from pioreactor.calibrations.structured_session import load_calibration_session
-    from pioreactor.calibrations.structured_session import save_calibration_session
+    from pioreactor.calibrations.structured_session import save_calibration_step
 
     session = load_calibration_session(session_id)
     if session is None:
         raise ValueError("Calibration session not found.")
-    step_registry = getattr(get_protocol_for_session(session), "step_registry", None)
+    protocol = get_protocol_for_session(session)
+    step_registry = getattr(protocol, "step_registry", None)
     if step_registry is None:
         raise ValueError("Protocol does not define a step registry.")
 
-    session = advance_session(step_registry, session, inputs, executor=execute_calibration_action)
+    # A retried wait check must not submit inputs to the form that follows it.
+    if session.status != "in_progress" or (
+        expected_step_id is not None and session.step_id != expected_step_id
+    ):
+        step = get_session_step(step_registry, session)
+        return {"session": to_builtins(session), "step": to_builtins(step)}
 
-    current = load_calibration_session(session_id)
-    if current is not None and current.status == "aborted":
-        # Aborted while this step ran: keep the abort.
-        session = current
-    else:
-        save_calibration_session(session)
+    def clean_aborted_step(advanced: CalibrationSession, aborted: CalibrationSession) -> CalibrationSession:
+        try:
+            protocol.on_session_abort(advanced, executor=execute_calibration_action)
+        except Exception as exc:
+            logger.exception("Calibration abort cleanup failed for session %s", session_id)
+            return finish_calibration_cleanup(aborted, error=str(exc))
+        return load_calibration_session(session_id) or aborted
+
+    advanced = advance_session(step_registry, session, inputs, executor=execute_calibration_action)
+    session = save_calibration_step(advanced)
+    if session.status == "aborted":
+        session = clean_aborted_step(advanced, session)
 
     step = get_session_step(step_registry, session)
     return {"session": to_builtins(session), "step": to_builtins(step) if step is not None else None}
@@ -1333,7 +1466,7 @@ def delete_experiment_task(experiment: str, units: list[str]) -> dict[str, Any]:
     started = monotonic()
     logger.debug(f"Deleting experiment `{experiment}`: task started.")
     # Stops and camera cleanup are best effort; deletion does not wait for their results.
-    endpoint = f"/unit_api/camera/experiments/{experiment}/stills"
+    endpoint = f"/unit_api/camera/experiments/{quote(experiment, safe="")}/stills"
     try:
         for unit in units:
             request_unit_task("POST", unit, "/unit_api/jobs/stop", {"experiment": experiment})
@@ -1362,20 +1495,17 @@ def kill_jobs_task(
 
     from pioreactor.utils.job_manager import JobManager
 
-    try:
-        with JobManager() as jm:
-            count = jm.kill_jobs(
-                all_jobs=all_jobs,
-                job_name=job_name,
-                experiment=experiment,
-                job_source=job_source,
-                job_id=job_id,
-            )
-        logger.debug(f"Killed {count} job{'s' if count != 1 else ''}.")
-        return True
-    except Exception as exc:
-        logger.debug(str(exc))
-        return False
+    # A stop failure raises, so the task result names the job that could not be stopped.
+    with JobManager() as jm:
+        count = jm.kill_jobs(
+            all_jobs=all_jobs,
+            job_name=job_name,
+            experiment=experiment,
+            job_source=job_source,
+            job_id=job_id,
+        )
+    logger.debug(f"Requested stop for {count} job{'s' if count != 1 else ''}.")
+    return True
 
 
 @huey.task()
@@ -1539,7 +1669,7 @@ def update_clock(new_time: str) -> bool:
         return True
     r = run(["sudo", "date", "-s", new_time])
     if r.returncode != 0:
-        return False
+        raise RuntimeError(f"Could not set the system clock (date exited with code {r.returncode}).")
     # Persist the corrected time immediately instead of waiting for the periodic
     # fake-hwclock save timer (up to ~15 min). Without an RTC, fake-hwclock is the
     # only thing that carries the clock across a power cycle; if the unit reboots
@@ -1554,10 +1684,12 @@ def update_clock(new_time: str) -> bool:
 def sync_clock() -> bool:
     if whoami.is_testing_env():
         return True
-    run(["sudo", "systemctl", "stop", "chrony"])
-    run(["sudo", "chronyd", "-q"])
-    r = run(["sudo", "systemctl", "start", "chrony"])
-    return r.returncode == 0
+    check_call(["sudo", "systemctl", "stop", "chrony"])
+    try:
+        check_call(["sudo", "chronyd", "-q"])
+    finally:
+        check_call(["sudo", "systemctl", "start", "chrony"])
+    return True
 
 
 @huey.task()
@@ -1721,7 +1853,8 @@ def reboot(wait: int = 0) -> bool:
 def leave_cluster_and_reboot(stop_activities: bool) -> bool:
     from pioreactor.cluster_membership import leave_cluster
 
-    leave_cluster(stop_activities=stop_activities)
+    if not leave_cluster(stop_activities=stop_activities):
+        return False
     logger.info(f"{get_unit_name()} left the cluster.")
     return reboot.call_local()
 
@@ -1832,16 +1965,13 @@ def write_config_and_sync(
             f'Executing `{join((PIOS_EXECUTABLE, "sync-configs", "--units", units) + flags)}`, {env=}'
         )
 
-        result = run(
+        run(
             (PIOS_EXECUTABLE, "sync-configs", "--units", units) + flags,
             capture_output=True,
             text=True,
             env=env,
             check=True,
         )
-        if result.returncode != 0:
-            raise Exception(result.stderr.strip())
-
         return (True, "")
 
     except Exception as e:
@@ -1860,11 +1990,13 @@ def _reduce_multicast_results(
         # Chord callbacks receive Error/SKIPPED; individual result reads below
         # can still produce exceptions or None when a fanout times out.
         if isinstance(result, Error):
-            results_by_unit[unit] = fanout_failure(
-                unit,
-                "task_exception",
-                result.metadata["error"],
-                retryable=True,
+            results_by_unit[unit] = unknown_operation_result(
+                fanout_failure(
+                    unit,
+                    "task_exception",
+                    result.metadata["error"],
+                    retryable=False,
+                )
             )
             continue
 
@@ -1878,30 +2010,29 @@ def _reduce_multicast_results(
             continue
 
         if isinstance(result, Exception):
-            results_by_unit[unit] = fanout_failure(
-                unit,
-                "task_exception",
-                str(result) or result.__class__.__name__,
-                retryable=True,
+            results_by_unit[unit] = unknown_operation_result(
+                fanout_failure(
+                    unit,
+                    "task_exception",
+                    str(result) or result.__class__.__name__,
+                    retryable=False,
+                )
             )
             continue
 
         if result is None:
-            results_by_unit[unit] = fanout_failure(
-                unit,
-                "missing_result",
-                "No result returned for unit.",
-                retryable=True,
+            results_by_unit[unit] = unknown_operation_result(
+                fanout_failure(
+                    unit,
+                    "missing_result",
+                    "No result returned for unit.",
+                    retryable=False,
+                )
             )
             continue
 
         if isinstance(result, tuple) and len(result) == 2:
-            _, response = result
-            if fanout_result_succeeded(response) or fanout_result_failed(response):
-                results_by_unit[unit] = response
-            else:
-                results_by_unit[unit] = fanout_success(unit, response)
-            continue
+            _, result = result
 
         if fanout_result_succeeded(result) or fanout_result_failed(result):
             results_by_unit[unit] = result
@@ -2044,7 +2175,7 @@ def _request_unit(
             unit,
             address,
             r,
-            max_attempts=max_attempts if max_attempts is not None else _delayed_result_max_attempts(timeout),
+            max_attempts=max_attempts,
             timeout=timeout,
         )
 
@@ -2053,24 +2184,31 @@ def _request_unit(
             f"Could not {method} `{unit}`'s {address=}, {endpoint=}, sent {json=} and returned {e}."
             f"{_summarize_unit_api_error(r)}"
         )
-        return unit, _fanout_failure_from_response(
+        message = f"Could not {method} {unit}'s {endpoint}."
+        if r is None:
+            message = _unit_connection_message(address, e, message)
+        failure = _fanout_failure_from_response(
             unit,
             r,
             fallback_kind="http_error" if r is not None else "connection_error",
-            fallback_message=f"Could not {method} {unit}'s {endpoint}.",
-            retryable=r is None or r.status_code >= 500,
+            fallback_message=message,
+            retryable=method == "GET" and (r is None or r.status_code >= 500),
         )
+        if method != "GET" and (r is None or r.status_code >= 500):
+            failure = unknown_operation_result(failure)
+        return unit, failure
     except DecodeError:
         logger.debug(
             f"Could not decode response from `{unit}`'s {endpoint=}, sent {json=} and returned {_response_body_for_logging(r)}."
         )
-        return unit, fanout_failure(
+        failure = fanout_failure(
             unit,
             "decode_error",
             f"Could not decode response from {unit}'s {endpoint}.",
             retryable=False,
             status_code=r.status_code if r is not None else None,
         )
+        return unit, unknown_operation_result(failure) if method != "GET" else failure
 
 
 @huey.task(priority=10)
@@ -2158,7 +2296,9 @@ def _multicast_get_uncached(
         # Give the aggregate Huey result a small amount of headroom beyond the per-unit
         # request timeout so offline workers can resolve to `None` instead of turning
         # the whole fanout into a ResultTimeout.
-        unsorted_responses = result.get(blocking=True, timeout=timeout + 1.0)
+        # A request is waiting on this, so recheck every 20 ms: Huey's default first sleeps 50 ms
+        # and then backs off, which adds up to ~50 ms to a fanout that takes ~30 ms.
+        return result.get(blocking=True, timeout=timeout + 1.0, max_delay=0.02)
     except ResultTimeout:
         ordered_results: list[Any] = []
         for child_result in result.results:
@@ -2168,8 +2308,6 @@ def _multicast_get_uncached(
                 ordered_results.append(exc)
 
         return _reduce_multicast_results(units, True, ordered_results)
-
-    return dict(sorted(unsorted_responses.items()))  # always sort alphabetically for downstream uses.
 
 
 def finished_task_result(value: Any) -> "huey_api.Result[Any]":

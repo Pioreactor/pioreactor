@@ -1,4 +1,3 @@
-import React from "react";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { TextDecoder, TextEncoder } from "util";
 import dayjs from "dayjs";
@@ -43,6 +42,7 @@ describe("LogTableByUnit", () => {
   beforeEach(() => {
     global.fetch = jest.fn(() =>
       Promise.resolve({
+        ok: true,
         json: () => Promise.resolve([]),
       })
     );
@@ -338,7 +338,8 @@ describe("LogTableByUnit", () => {
 
     await waitFor(() =>
       expect(global.fetch).toHaveBeenCalledWith(
-        "/api/workers/unit1/experiments/exp1/logs?min_level=INFO"
+        "/api/workers/unit1/experiments/exp1/logs?min_level=INFO",
+        expect.objectContaining({ signal: expect.any(AbortSignal) })
       )
     );
     expect(subscribeToTopic).toHaveBeenCalledWith(infoTopics, expect.any(Function), "PagLogTable");
@@ -356,7 +357,8 @@ describe("LogTableByUnit", () => {
 
     await waitFor(() =>
       expect(global.fetch).toHaveBeenCalledWith(
-        "/api/workers/unit1/experiments/exp1/logs?min_level=NOTICE"
+        "/api/workers/unit1/experiments/exp1/logs?min_level=NOTICE",
+        expect.objectContaining({ signal: expect.any(AbortSignal) })
       )
     );
     expect(unsubscribeFromTopic).toHaveBeenCalledWith(infoTopics, "PagLogTable");
@@ -378,6 +380,47 @@ describe("LogTableByUnit", () => {
     });
 
     expect(await screen.findByText("visible error event")).toBeInTheDocument();
+  });
+
+  test("shows an error until a retry successfully returns no logs", async () => {
+    useMQTT.mockReturnValue({ client: null });
+    let failed = true;
+    global.fetch.mockImplementation(async url => ({
+      ok: !failed || !url.includes("/logs?"),
+      json: async () => [],
+    }));
+    render(<MemoryRouter><PaginatedLogsTable experiment="exp1" logLevel="INFO" /></MemoryRouter>);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load logs");
+    expect(screen.queryByText(/No logs yet/)).not.toBeInTheDocument();
+    failed = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText(/No logs yet/)).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  test("keeps loaded logs when an older page fails and retries that page", async () => {
+    useMQTT.mockReturnValue({ client: null });
+    const log = { timestamp: "2026-03-20T17:14:00Z", pioreactor_unit: "unit1", level: "INFO", task: "app" };
+    let failed = true;
+    global.fetch.mockImplementation(async url => {
+      if (!url.includes("/logs?")) return { ok: true, json: async () => [] };
+      if (url.includes("skip=50")) {
+        if (failed) throw new Error("Network error");
+        return { ok: true, json: async () => [{ ...log, message: "older event" }] };
+      }
+      return { ok: true, json: async () => Array.from({ length: 50 }, (_, i) => ({ ...log, message: "row " + i })) };
+    });
+    render(<MemoryRouter><PaginatedLogsTable experiment="exp1" logLevel="INFO" /></MemoryRouter>);
+    await screen.findByText("row 0");
+    fireEvent.click(screen.getByRole("button", { name: "Load older logs" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load older logs");
+    expect(screen.getByText("row 0")).toBeInTheDocument();
+    failed = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("older event")).toBeInTheDocument();
+    expect(screen.getByText("row 49")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   test("caps live paginated log rows", async () => {
@@ -437,6 +480,7 @@ describe("LogTableByUnit", () => {
     });
     global.fetch.mockImplementation((url) =>
       Promise.resolve({
+        ok: true,
         json: () =>
           Promise.resolve(
             url.startsWith("/api/workers/unit1/")

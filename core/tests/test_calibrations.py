@@ -317,16 +317,16 @@ def test_linear_data_produces_linear_curve_in_range_even_if_high_degree() -> Non
     )
 
     od = np.insert(od, 0, 0)
-    v = 0.5 * od + 0.005 * np.random.randn(od.shape[0])
+    v = 0.5 * od + np.random.default_rng(42).normal(0.0, 0.005, size=od.size)
 
     n = len(v)
     weights = [1.0] * n
     weights[0] = n / 2
 
-    curve_data_ = calculate_poly_curve_of_best_fit(od, v, degree=4, weights=weights)  # type: ignore
+    curve_data_ = calculate_poly_curve_of_best_fit(od.tolist(), v.tolist(), degree=4, weights=weights)
     curve_callable = curve_to_callable(curve_data_)
-    for od_ in od:
-        assert (curve_callable(od_) - od_ * 0.5) < 0.035
+    for concentration in np.linspace(0.0, 1.0, 41):
+        assert curve_callable(concentration) == pytest.approx(0.5 * concentration, abs=0.035)
 
 
 def test_mandys_data_for_pathological_poly() -> None:

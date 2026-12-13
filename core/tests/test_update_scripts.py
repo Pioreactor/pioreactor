@@ -1,16 +1,17 @@
 # -*- coding: utf-8 -*-
 import re
+import runpy
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Generator
+
+import pytest
+from pioreactor.whoami import UNIVERSAL_EXPERIMENT
 
 
 SCRIPT_DIRECTORY = Path(__file__).resolve().parent.parent / "update_scripts" / "upcoming"
 REQUIRED_BASH_SCRIPT_PREFIX = "#!/bin/bash\n\nset -xeu\n\nexport LC_ALL=C\n\n"
-DESTRUCTIVE_SQL_PATTERNS = (
-    re.compile(r"\bDROP\s+(?:TABLE|VIEW)\b", re.IGNORECASE),
-    re.compile(r"\bALTER\s+TABLE\b", re.IGNORECASE),
-    re.compile(r"\bPRAGMA\s+foreign_keys\s*=\s*OFF\b", re.IGNORECASE),
-)
 
 
 def find_sql_scripts(directory: str | Path) -> Generator[Path, None, None]:
@@ -136,22 +137,84 @@ def test_update_bash_scripts_start_with_required_prefix() -> None:
     assert not error_msgs, "\n".join(error_msgs)
 
 
-def test_destructive_sql_migrations_have_guardrails() -> None:
-    error_msgs = []
+def test_upcoming_sql_preserves_experiment_references() -> None:
+    schema = Path(__file__).resolve().parents[2] / "packaging/shared-assets/sql/create_tables.sql"
+    with closing(sqlite3.connect(":memory:", isolation_level=None)) as db:
+        db.executescript(schema.read_text())
+        timestamp = "2026-01-01T00:00:00.000Z"
+        db.execute(
+            "INSERT INTO experiments (experiment, created_at, started_at) VALUES ('normal', ?1, ?1)",
+            (timestamp,),
+        )
+        db.execute("PRAGMA foreign_keys = OFF")  # Ingestion permits the virtual experiment without a parent.
+        db.executemany(
+            "INSERT INTO logs (experiment, pioreactor_unit, timestamp, message, source) VALUES (?, 'u', ?, 'm', 's')",
+            [("normal", timestamp), (UNIVERSAL_EXPERIMENT, timestamp)],
+        )
+        db.execute("PRAGMA foreign_keys = ON")
 
-    for script in find_sql_scripts(SCRIPT_DIRECTORY):
-        contents = script.read_text()
-        if not any(pattern.search(contents) for pattern in DESTRUCTIVE_SQL_PATTERNS):
-            continue
+        # SQLite identifies actual schema operations, including those spelled differently or spread over lines.
+        def require_transaction(
+            action: int, _name: str | None, _detail: str | None, _db: str | None, _source: str | None
+        ) -> int:
+            if (
+                action in (sqlite3.SQLITE_DROP_TABLE, sqlite3.SQLITE_DROP_VIEW, sqlite3.SQLITE_ALTER_TABLE)
+                and not db.in_transaction
+            ):
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
 
-        guardrails = {
-            "BEGIN TRANSACTION": "wrap destructive changes in an explicit transaction",
-            "COMMIT": "commit the explicit transaction",
-            "PRAGMA foreign_keys = ON": "restore foreign-key enforcement",
-            "PRAGMA foreign_key_check": "check for broken relationships after the rewrite",
-        }
-        for required_text, description in guardrails.items():
-            if required_text not in contents:
-                error_msgs.append(f"Error in {script}: destructive SQL migrations must {description}.")
+        db.set_authorizer(require_transaction)
+        for script in sorted(find_sql_scripts(SCRIPT_DIRECTORY)):
+            db.executescript(script.read_text())
+            assert not db.in_transaction, script
+            assert db.execute("PRAGMA foreign_keys").fetchone() == (1,), script
 
-    assert not error_msgs, "\n".join(error_msgs)
+        rows = db.execute(
+            "SELECT experiment FROM logs WHERE pioreactor_unit = 'u' AND timestamp = ?", (timestamp,)
+        )
+        assert sorted(row[0] for row in rows) == sorted(["normal", UNIVERSAL_EXPERIMENT])
+
+        # An orphan is legitimate only when the actual reference holds the virtual experiment.
+        for table, rowid, parent, key_id in db.execute("PRAGMA foreign_key_check"):
+            assert parent == "experiments", (table, rowid, parent)
+            (column,) = db.execute(
+                'SELECT "from" FROM pragma_foreign_key_list(?) WHERE id = ?', (table, key_id)
+            ).fetchone()
+            quoted_table = table.replace('"', '""')
+            cursor = db.cursor()
+            cursor.row_factory = sqlite3.Row
+            orphan = cursor.execute(f'SELECT * FROM "{quoted_table}" WHERE rowid = ?', (rowid,)).fetchone()
+            assert orphan[column] == UNIVERSAL_EXPERIMENT, (table, rowid, column, orphan[column])
+
+
+def test_experiment_start_migration_rolls_back_a_failed_commit(tmp_path: Path) -> None:
+    migration = SCRIPT_DIRECTORY.parent / "26.12.0/migrate_experiment_started_at.py"
+    migrate = runpy.run_path(str(migration))["migrate"]
+    path = tmp_path / "pioreactor.sqlite"
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript(
+            """CREATE TABLE experiments (experiment TEXT UNIQUE, created_at TEXT, description TEXT);
+            CREATE VIEW latest_experiment AS SELECT * FROM experiments ORDER BY rowid DESC LIMIT 1;
+            INSERT INTO experiments VALUES ('existing', '2026-01-01T00:00:00Z', 'keep this');
+            PRAGMA foreign_keys = ON;"""
+        )
+        original = list(db.iterdump())
+        db.set_authorizer(
+            lambda action, name, *_: (
+                sqlite3.SQLITE_DENY
+                if action == sqlite3.SQLITE_TRANSACTION and name == "COMMIT"
+                else sqlite3.SQLITE_OK
+            )
+        )
+        with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+            migrate(db)
+        assert db.execute("PRAGMA foreign_keys").fetchone() == (1,)
+
+    with closing(sqlite3.connect(path)) as reopened:
+        assert list(reopened.iterdump()) == original
+        migrate(reopened)
+        assert reopened.execute("SELECT experiment, started_at FROM latest_experiment").fetchone() == (
+            "existing",
+            "2026-01-01T00:00:00.000Z",
+        )

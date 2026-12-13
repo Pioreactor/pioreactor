@@ -14,6 +14,8 @@ export const lightColors = {
   "hoverSurface": "#f9f9f9",
   "chartControl": "rgba(255,255,255,0.85)",
   "ready": "#176114",
+  "online": "#2FBB39",
+  "noData": "#ececec",
   "readyBackground": "#DDFFDC",
   "disconnected": "#585858",
   "lost": "#DE3618",
@@ -25,7 +27,8 @@ export const lightColors = {
   "logWarning": "#ffefa4",
   "logNotice": "#addcaf",
   "editorBackground": "rgb(248,248,248)",
-  "border": "#ccc"
+  "border": "#ccc",
+  "changeHighlight": "#b8e3ff"
 };
 
 
@@ -44,6 +47,8 @@ export const darkColors = {
   hoverSurface: "#2c2d38",
   chartControl: "rgba(34,35,43,0.85)",
   ready: "#8ddc94",
+  online: "#5fd36a",
+  noData: "#4a4b57",
   readyBackground: "#233d2b",
   disconnected: "#b8b5c3",
   lost: "#ff9a8e",
@@ -56,6 +61,7 @@ export const darkColors = {
   logNotice: "#2c4b37",
   editorBackground: "#22232b",
   border: "#55535f",
+  changeHighlight: "#1d4a6e",
 };
 
 // CSS references also work in plain styles and module-level status definitions.

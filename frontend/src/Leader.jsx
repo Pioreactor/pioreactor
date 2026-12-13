@@ -1,3 +1,4 @@
+import useDocumentTitle from "./hooks/useDocumentTitle";
 import PageHeader from "./components/PageHeader";
 import { uiColors } from "./theme/colors";
 import React from "react";
@@ -19,7 +20,7 @@ import List from '@mui/material/List';
 import LinearProgress, { linearProgressClasses } from '@mui/material/LinearProgress';
 import {Typography} from '@mui/material';
 import Box from '@mui/material/Box';
-import { Table, TableBody, TableCell, TableHead, TableRow, IconButton, Menu, MenuItem } from '@mui/material';
+import { Table, TableBody, TableCell, TableContainer, TableHead, TableRow, IconButton, Menu, MenuItem } from '@mui/material';
 import ManageInventoryMenu from './components/ManageInventoryMenu';
 import LogTableByUnit from './components/LogTableByUnit';
 import UsbDriveCard from './components/UsbDriveCard';
@@ -41,8 +42,8 @@ import { styled } from '@mui/material/styles';
 import PioreactorIconWithModel from "./components/PioreactorIconWithModel"
 import Alert from '@mui/material/Alert';
 import Snackbar from './components/Snackbar';
+import { textIcon } from "./theme";
 
-const textIcon = {verticalAlign: "middle", margin: "0px 3px"}
 
 const stateDisplay = {
   "ready":         {display: "On", color: readyGreen, backgroundColor: uiColors.readyBackground},
@@ -86,6 +87,7 @@ function RestartJobMenu({ jobName, onRestart, isRestarting }) {
     <React.Fragment>
       <span>
         <IconButton
+          color="primary"
           size="small"
           aria-label={`More actions for ${jobName}`}
           disabled={isRestarting}
@@ -634,10 +636,10 @@ function LeaderCard({leaderHostname}) {
       return lostRed
     }
     else if (state === null){
-      return "#ececec"
+      return uiColors.noData
     }
     else {
-      return "#2FBB39"
+      return uiColors.online
     }
   }
 
@@ -771,7 +773,7 @@ function formatBytes(bytes) {
     unitIndex += 1;
   }
 
-  const precision = value >= 10 || unitIndex === 0 ? 0 : 1;
+  const precision = unitIndex === 0 ? 0 : 1;
   return `${value.toFixed(precision)} ${units[unitIndex]}`;
 }
 
@@ -1018,6 +1020,7 @@ function LeaderJobs(){
           <Box sx={{ fontWeight: "fontWeightRegular" }}>Long-running jobs</Box>
         </Typography>
 
+        <TableContainer>
           <Table size="small">
             <TableHead>
               <TableRow>
@@ -1077,6 +1080,7 @@ function LeaderJobs(){
               ))}
             </TableBody>
           </Table>
+        </TableContainer>
 
       </CardContent>
     </Card>)}
@@ -1097,7 +1101,7 @@ function LeaderContainer({config}) {
           container
           spacing={2}
           size={{
-            md: 5,
+            lg: 5,
             xs: 12,
             sm: 12
           }}>
@@ -1135,7 +1139,7 @@ function LeaderContainer({config}) {
           container
           spacing={2}
           size={{
-            md: 7,
+            lg: 7,
             xs: 12,
             sm: 12
           }}>
@@ -1160,9 +1164,7 @@ function LeaderContainer({config}) {
 }
 
 function Leader({title, config}) {
-  React.useEffect(() => {
-    document.title = title;
-  }, [title]);
+  useDocumentTitle(title);
 
   return (
     <Grid container spacing={2}>

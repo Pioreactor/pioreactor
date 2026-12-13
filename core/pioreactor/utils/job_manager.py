@@ -1,7 +1,11 @@
 # -*- coding: utf-8 -*-
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from os import environ
+from os import kill
+from signal import SIGINT
 from subprocess import run
+from sys import stderr
 from time import sleep
 from typing import Any
 
@@ -17,38 +21,6 @@ from pioreactor.utils.timing import catchtime
 
 
 JobMetadataKey = int
-
-
-class ShellKill:
-    def __init__(self) -> None:
-        self.list_of_pids: list[int] = []
-
-    @staticmethod
-    def safe_kill(*args: str) -> None:
-        try:
-            run(("kill", "-2") + args)
-        except Exception:
-            pass
-
-    def append(self, pid: int) -> None:
-        self.list_of_pids.append(pid)
-
-    def kill_jobs(self) -> int:
-        if len(self.list_of_pids) == 0:
-            return 0
-
-        self.safe_kill(*(str(pid) for pid in self.list_of_pids))
-
-        return len(self.list_of_pids)
-
-
-class LEDKill:
-    def kill_jobs(self) -> int:
-        try:
-            run(("pio", "run", "led_intensity", "--A", "0", "--B", "0", "--C", "0", "--D", "0"))
-            return 1
-        except Exception:
-            return 0
 
 
 class JobManager:
@@ -114,6 +86,8 @@ class JobManager:
         leader: str,
         is_long_running_job: bool,
     ) -> JobMetadataKey:
+        if pid <= 0:
+            raise ValueError("A job must have a positive process ID.")
         insert_query = "INSERT INTO pio_job_metadata (started_at, is_running, job_source, experiment, unit, job_name, leader, pid, is_long_running_job, ended_at) VALUES (STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'NOW'), 1, :job_source, :experiment, :unit, :job_name, :leader, :pid, :is_long_running_job, NULL);"
 
         self.cursor.execute(
@@ -153,7 +127,10 @@ class JobManager:
                     UPDATE SET value = :value,
                                 updated_at = STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'NOW')
                 """
-                if isinstance(value, dict):
+                if isinstance(value, bool):
+                    # SQLite otherwise makes a boolean indistinguishable from an integer setting.
+                    value = dumps(value)
+                elif isinstance(value, dict):
                     value = dumps(value).decode()  # back to string, not bytes
                 elif isinstance(value, Struct):
                     value = str(value)  # complex type
@@ -168,7 +145,10 @@ class JobManager:
                 )
 
         except sqlite3.IntegrityError:
-            raise sqlite3.IntegrityError(f"Integrity error for {job_id=}, {setting=} and {value=}.")
+            import os
+
+            pid = os.getpid()
+            raise sqlite3.IntegrityError(f"Integrity error for {job_id=}, {pid=}, {setting=} and {value=}.")
 
     def set_not_running(self, job_id: JobMetadataKey) -> None:
         update_query = "UPDATE pio_job_metadata SET is_running=0, ended_at=STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'NOW') WHERE job_id=(?)"
@@ -220,6 +200,8 @@ class JobManager:
                 result = self.cursor.fetchone()  # returns None if not found
 
                 if result:
+                    if result[0] in (b"true", b"false"):
+                        return result[0] == b"true"
                     return result[0]
 
                 if timeout is None or timer() >= timeout:
@@ -242,12 +224,12 @@ class JobManager:
                     pid,
                     job_id,
                     CASE
-                        WHEN job_name LIKE "%pump%" THEN 1
-                        WHEN job_name LIKE "%temperature%" THEN 1
-                        WHEN job_name LIKE "%heat%" THEN 1
-                        WHEN job_name LIKE "%pwm%" THEN 1
-                        WHEN job_name LIKE "%_automation" THEN 2
-                        WHEN job_name = "led_intensity" THEN 100
+                        WHEN job_name LIKE '%pump%' THEN 1
+                        WHEN job_name LIKE '%temperature%' THEN 1
+                        WHEN job_name LIKE '%heat%' THEN 1
+                        WHEN job_name LIKE '%pwm%' THEN 1
+                        WHEN job_name LIKE '%_automation' THEN 2
+                        WHEN job_name = 'led_intensity' THEN 100
                     END as priority
                 FROM pio_job_metadata
                 WHERE is_running=1
@@ -265,11 +247,11 @@ class JobManager:
                     pid,
                     job_id,
                     CASE
-                        WHEN job_name LIKE "%pump%" THEN 1
-                        WHEN job_name LIKE "%pwm%" THEN 1
-                        WHEN job_name LIKE "%temperature%" THEN 2
-                        WHEN job_name LIKE "%heat%" THEN 2
-                        WHEN job_name LIKE "%_automation" THEN 3
+                        WHEN job_name LIKE '%pump%' THEN 1
+                        WHEN job_name LIKE '%pwm%' THEN 1
+                        WHEN job_name LIKE '%temperature%' THEN 2
+                        WHEN job_name LIKE '%heat%' THEN 2
+                        WHEN job_name LIKE '%_automation' THEN 3
                         ELSE 5
                     END as priority
                  FROM pio_job_metadata WHERE is_running=1 AND is_long_running_job=0
@@ -349,23 +331,34 @@ class JobManager:
         return self.cursor.rowcount
 
     def kill_jobs(self, all_jobs: bool = False, **query: str | int | None) -> int:
-        # ex: kill_jobs(experiment="testing_exp") should end all jobs with experiment='testing_exp'
-
-        shell_kill = ShellKill()
-        count = 0
+        """Request every matching job to stop. A successful signal can precede process exit."""
+        accepted = 0
+        failures: list[str] = []
 
         for job, pid, job_id, *_ in self._get_jobs_to_kill(all_jobs, **query):
-            if job == "led_intensity":
-                if LEDKill().kill_jobs():
-                    count += 1
+            try:
+                if job == "led_intensity":
+                    # Best effort: a running OD reading can briefly hold the LED lock.
+                    pio = environ.get("PIO_EXECUTABLE", "pio")
+                    run((pio, "run", "led_intensity", "--A", "0", "--B", "0", "--C", "0", "--D", "0"))
                     self.set_not_running(job_id)
-
+                elif pid <= 0:
+                    raise OSError("The saved job has no positive process ID")
+                else:
+                    try:
+                        kill(pid, SIGINT)
+                    except ProcessLookupError:
+                        self.set_not_running(job_id)
+                        continue
+            except OSError as error:
+                failures.append(f"Unable to stop {job} (job {job_id}, PID {pid}). {error}")
             else:
-                shell_kill.append(pid)
+                accepted += 1
 
-        count += shell_kill.kill_jobs()
-
-        return count
+        if failures:
+            summary = f"Requested stop for {accepted} job{'s' if accepted != 1 else ''}."
+            raise OSError("\n".join([summary, *failures]))
+        return accepted
 
     def close(self) -> None:
         self.conn.close()
@@ -418,7 +411,7 @@ class ClusterJobManager:
                 r.raise_for_status()
                 return True, r.json()
             except Exception as e:
-                print(f"Failed to send kill command to {unit}: {e}")
+                print(f"Failed to send kill command to {unit}: {e}", file=stderr)
                 return False, {"unit": unit}
 
         with ThreadPoolExecutor(max_workers=len(units)) as executor:

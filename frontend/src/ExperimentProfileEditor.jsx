@@ -1,3 +1,4 @@
+import useDocumentTitle from "./hooks/useDocumentTitle";
 import PageHeader from "./components/PageHeader";
 import { uiColors } from "./theme/colors";
 import React from "react";
@@ -23,14 +24,14 @@ import CapabilitiesPanel from "./components/CapabilitiesPanel";
 import Dialog from "@mui/material/Dialog";
 import DialogTitle from "@mui/material/DialogTitle";
 import DialogContent from "@mui/material/DialogContent";
-import IconButton from "@mui/material/IconButton";
 import SearchIcon from "@mui/icons-material/Search";
-import CloseIcon from "@mui/icons-material/Close";
 import CircularProgress from "@mui/material/CircularProgress";
 import { convertYamlToProfilePreview } from "./utils/experimentProfilePreview";
+import DialogCloseButton from "./components/DialogCloseButton";
+import { textIcon } from "./theme";
+import { saveExistingExperimentProfile, saveNewExperimentProfile } from "./utils/experimentProfiles";
 
 
-const textIcon = {verticalAlign: "middle", margin: "0px 3px"}
 
 const DEFAULT_CODE = `experiment_profile_name:
 
@@ -47,87 +48,6 @@ const INITIAL_PROFILE_SAVE_STATE = {
   code: "",
 };
 
-export function formatProfileSaveError(payload) {
-  if (typeof payload === "string" && payload.trim()) {
-    return payload.trim();
-  }
-
-  if (!payload || typeof payload !== "object") {
-    return "Failed to save profile";
-  }
-
-  const messages = [];
-
-  if (typeof payload.error === "string" && payload.error.trim()) {
-    messages.push(payload.error.trim());
-  }
-
-  if (Array.isArray(payload.diagnostics) && payload.diagnostics.length > 0) {
-    const diagnostic =
-      payload.diagnostics.find((entry) => entry?.severity === "error") ?? payload.diagnostics[0];
-    if (diagnostic && typeof diagnostic.message === "string" && diagnostic.message.trim()) {
-      if (typeof diagnostic.path === "string" && diagnostic.path.trim()) {
-        messages.push(`${diagnostic.message.trim()} (${diagnostic.path.trim()})`);
-      } else {
-        messages.push(diagnostic.message.trim());
-      }
-    }
-  }
-
-  if (typeof payload.cause === "string" && payload.cause.trim() && !messages.includes(payload.cause.trim())) {
-    messages.push(payload.cause.trim());
-  }
-
-  return messages.join(" ") || "Failed to save profile";
-}
-
-async function parseErrorPayload(response) {
-  const contentType = response.headers.get("content-type") ?? "";
-
-  if (contentType.includes("application/json")) {
-    return response.json();
-  }
-
-  const text = await response.text();
-  return text.trim() || null;
-}
-
-async function saveNewExperimentProfile(code, filename) {
-  const response = await fetch("/api/experiment_profiles", {
-    method: "POST",
-    body: JSON.stringify({ body: code, filename: `${filename}.yaml` }),
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json",
-    },
-  });
-
-  if (response.ok) {
-    return;
-  }
-
-  const payload = await parseErrorPayload(response);
-  throw new Error(formatProfileSaveError(payload));
-}
-
-async function saveExistingExperimentProfile(code, profileFilename) {
-  const response = await fetch(`/api/experiment_profiles/${encodeURIComponent(profileFilename)}`, {
-    method: "PATCH",
-    body: JSON.stringify({ body: code }),
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json",
-    },
-  });
-
-  if (response.ok) {
-    return;
-  }
-
-  const payload = await parseErrorPayload(response);
-  throw new Error(formatProfileSaveError(payload));
-}
-
 export function ExperimentProfileEditorContent({
   initialCode,
   initialFilename,
@@ -135,6 +55,7 @@ export function ExperimentProfileEditorContent({
   onSave,
 }) {
   const [code, setCode] = React.useState(initialCode);
+  const [savedCode, setSavedCode] = React.useState(initialCode);
   const [filename, setFilename] = React.useState(initialFilename);
   const [openSnackbar, setOpenSnackbar] = React.useState(false);
   const [snackbarMsg, setSnackbarMsg] = React.useState("");
@@ -152,6 +73,12 @@ export function ExperimentProfileEditorContent({
     setIsChanged(true);
   };
 
+  const cancelChanges = () => {
+    document.activeElement?.blur();
+    setCode(savedCode);
+    setIsChanged(false);
+  };
+
   const handleSnackbarClose = () => {
     setOpenSnackbar(false);
   };
@@ -167,6 +94,7 @@ export function ExperimentProfileEditorContent({
 
     try {
       await onSave(payload);
+      setSavedCode(payload.code);
       setIsChanged(false);
       setOpenSnackbar(true);
       setSnackbarMsg(
@@ -276,10 +204,17 @@ export function ExperimentProfileEditorContent({
                   });
                 }}
                 endIcon={<SaveIcon />}
-                disabled={!isChanged || saving}
+                loading={saving}
+                loadingPosition="end"
+                disabled={!isChanged}
               >
                 {saving ? "Saving..." : "Save"}
               </Button>
+              {!filenameEditable && isChanged &&
+                <Button color="secondary" sx={{ ml: 1 }} onClick={cancelChanges} disabled={saving}>
+                  Cancel
+                </Button>
+              }
               <Box sx={{ ml: 0.7, mt: 1 }}>{visibleSaveError ? <Alert severity="error">{visibleSaveError}</Alert> : ""}</Box>
             </div>
           </Box>
@@ -323,9 +258,7 @@ export default function ExperimentProfileEditorPage({ mode, title }) {
   const createInitialFilename = location.state?.initialFilename ?? "";
   const editorKey = mode === "edit" ? `edit:${profileFilename}` : `create:${location.key}`;
 
-  React.useEffect(() => {
-    document.title = title;
-  }, [title]);
+  useDocumentTitle(title);
 
   React.useEffect(() => {
     if (mode !== "edit") {
@@ -446,18 +379,7 @@ export default function ExperimentProfileEditorPage({ mode, title }) {
         >
           <DialogTitle>
             Search jobs and automations
-            <IconButton
-              aria-label="close"
-              onClick={() => setOpenCapabilities(false)}
-              sx={{
-                position: "absolute",
-                right: 8,
-                top: 8,
-                color: (theme) => theme.palette.grey[500],
-              }}
-            >
-              <CloseIcon />
-            </IconButton>
+            <DialogCloseButton onClick={() => setOpenCapabilities(false)} />
           </DialogTitle>
           <DialogContent sx={{ height: "100%" }}>
             <CapabilitiesPanel />

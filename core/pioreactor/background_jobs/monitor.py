@@ -64,18 +64,6 @@ def button_controls_enabled_from_config(config_value: str, cpu_count: int | None
         raise ValueError("[monitor.config] enable_button must be one of: auto, true, false.")
 
 
-def self_check_interval_hours_from_config(config_value: str) -> float:
-    try:
-        interval_hours = float(config_value)
-    except ValueError as e:
-        raise ValueError("[monitor.config] self_check_interval_hours must be a non-negative number.") from e
-
-    if interval_hours < 0:
-        raise ValueError("[monitor.config] self_check_interval_hours must be a non-negative number.")
-
-    return interval_hours
-
-
 class classproperty(property):
     def __get__(self, obj: object | None, objtype: type[object] | None = None) -> object:  # type: ignore[override]
         assert self.fget is not None
@@ -93,7 +81,7 @@ class Monitor(LongRunningBackgroundJob):
      4. Check database backup if leader
      5. Use the LED blinks to report error codes to the user, see error_codes module
         can also be invoked with the MQTT topic:
-         pioreactor/{unit}/+/monitor/flicker_led_with_error_code   error_code as message
+         pioreactor/{unit}/+/monitor/commands/blink_error   error_code as message
      6. Checks for connection to leader
 
 
@@ -239,24 +227,14 @@ class Monitor(LongRunningBackgroundJob):
         if not whoami.am_I_leader() and is_clock_synchronized() is False:
             self.logger.warning("Clock is not synchronised. Measurement timestamps may be incorrect.")
 
-    def self_check_interval_hours(self) -> float:
-        config_value = config.get("monitor.config", "self_check_interval_hours", fallback="12")
-        try:
-            return self_check_interval_hours_from_config(config_value)
-        except ValueError as e:
-            self.logger.warning(f"{e} Defaulting to 12 hours.")
-            return 12
-
     def start_self_check_thread(self) -> RepeatedTimer | None:
-        self_check_interval_hours = self.self_check_interval_hours()
-        if self_check_interval_hours == 0:
+        interval_hours = config.getfloat("monitor.config", "self_check_interval_hours", fallback=12)
+        if interval_hours <= 0:
             self.self_checks()
             return None
 
-        # We manually run a self_check outside of a thread first, as if there are
-        # problems detected, we may want to block and not let the job continue.
         return RepeatedTimer(
-            self_check_interval_hours * 60 * 60,
+            interval_hours * 60 * 60,
             self.self_checks,
             job_name=self.job_name,
             run_immediately=True,
@@ -712,12 +690,12 @@ class Monitor(LongRunningBackgroundJob):
                 )
 
     def update_bioreactor_state_from_dosing_event(self, message: MQTTMessage) -> None:
+        _, unit, experiment, _ = message.topic.split("/", 3)
         try:
-            _, unit, experiment, _ = message.topic.split("/")
             dosing_event = decode(message.payload, type=structs.DosingEvent)
             if dosing_event.source_of_event == "pump_calibration":
                 return
-            # Monitor owns the dosing_events -> bioreactor projection so pump actions can stay
+            # Monitor owns the events/dosing -> bioreactor projection so pump actions can stay
             # hardware-focused and jobs do not need to coordinate who persists retained vial state.
             # This is an expedient home because monitor is always on; if more experiment-domain
             # projections accumulate, move this into a dedicated worker-state owner.
@@ -749,22 +727,24 @@ class Monitor(LongRunningBackgroundJob):
         self.subscribe_and_callback(
             self.flicker_led_response_okay_and_publish_state,
             [
-                f"pioreactor/{self.unit}/+/{self.job_name}/flicker_led_response_okay",
-                f"pioreactor/{whoami.UNIVERSAL_IDENTIFIER}/+/{self.job_name}/flicker_led_response_okay",
+                f"pioreactor/{self.unit}/+/{self.job_name}/commands/identify",
+                f"pioreactor/{whoami.UNIVERSAL_IDENTIFIER}/+/{self.job_name}/commands/identify",
             ],
+            allow_retained=False,
             qos=QOS.AT_LEAST_ONCE,
         )
 
         # jobs can publish to the following topic to flicker error codes
         self.subscribe_and_callback(
             self.flicker_error_code_from_mqtt,
-            f"pioreactor/{self.unit}/+/{self.job_name}/flicker_led_with_error_code",
+            f"pioreactor/{self.unit}/+/{self.job_name}/commands/blink_error",
+            allow_retained=False,
             qos=QOS.AT_LEAST_ONCE,
         )
 
         self.subscribe_and_callback(
             self._dosing_event_messages.put,
-            f"pioreactor/{self.unit}/+/dosing_events",
+            f"pioreactor/{self.unit}/+/events/dosing",
             allow_retained=False,
             qos=QOS.AT_LEAST_ONCE,
         )

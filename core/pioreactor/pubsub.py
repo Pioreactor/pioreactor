@@ -18,8 +18,9 @@ from paho.mqtt.enums import CallbackAPIVersion
 from paho.mqtt.enums import MQTTErrorCode
 from pioreactor import types as pt
 from pioreactor.config import config
+from pioreactor.config import get_mqtt_connection
 from pioreactor.config import leader_address
-from pioreactor.config import mqtt_address
+from pioreactor.logging import create_logger
 
 if TYPE_CHECKING:
     from pioreactor import mureq
@@ -85,8 +86,11 @@ class QOS:
     EXACTLY_ONCE = 2
 
 
+_mqtt_host, _mqtt_port, _mqtt_tls = get_mqtt_connection()
+
+
 def create_client(
-    hostname: str = mqtt_address,
+    hostname: str = _mqtt_host,
     last_will: dict[str, Any] | None = None,
     client_id: str = "",
     keepalive: int = 60,
@@ -97,8 +101,8 @@ def create_client(
     on_subscribe: Callable[..., Any] | None = None,
     on_message: Callable[..., Any] | None = None,
     userdata: dict[str, Any] | None = None,
-    port: int = config.getint("mqtt", "broker_port", fallback=1883),
-    tls: bool = config.getboolean("mqtt", "use_tls", fallback="0"),
+    port: int = _mqtt_port,
+    tls: bool = _mqtt_tls,
     skip_loop: bool = False,
 ) -> Client:
     """
@@ -109,7 +113,6 @@ def create_client(
         client: Client, userdata: Any, flags: Any, rc: int, properties: Any = None
     ) -> None:
         if rc > 1:
-            from pioreactor.logging import create_logger
             from paho.mqtt.client import connack_string
 
             logger = create_logger("pubsub.create_client", to_mqtt=False)
@@ -157,7 +160,6 @@ def create_client(
             client.connect(hostname, port, keepalive=keepalive)
         except (socket.gaierror, OSError) as e:
             if retries == max_connection_attempts:
-                from pioreactor.logging import create_logger
 
                 create_logger("pubsub.create_client", to_mqtt=False).warning(
                     f"Unable to connect to MQTT broker at {hostname}:{port} after "
@@ -193,16 +195,17 @@ def publish(
             return
         except RuntimeError:
             # possible that leader is down/restarting, keep trying, but log to local machine.
-            from pioreactor.logging import create_logger
 
             logger = create_logger("pubsub.publish", to_mqtt=False)
             logger.debug(
                 f"Attempt {retry_count}: Unable to connect to MQTT",
                 exc_info=True,
             )
-            sleep(3 * retry_count)  # linear backoff
+            if retry_count < retries - 1:
+                sleep(3 * retry_count)  # linear backoff
 
     else:
+
         logger = create_logger("pubsub.publish", to_mqtt=False)
         logger.error("Unable to connect to MQTT.")
         raise ConnectionRefusedError("Unable to connect to MQTT.")
@@ -322,7 +325,6 @@ def subscribe_and_callback(
                 return actual_callback(message)
 
             except Exception as e:
-                from pioreactor.logging import create_logger
 
                 logger = create_logger(userdata.get("name", "pioreactor"))
                 logger.error(e, exc_info=True)

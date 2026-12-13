@@ -4,16 +4,38 @@ from typing import cast
 from typing import TypeVar
 
 import click
+from pioreactor import pubsub
 from pioreactor import structs
 from pioreactor.calibrations.cli_helpers import green
 from pioreactor.calibrations.cli_helpers import info
 from pioreactor.calibrations.cli_helpers import red
+from pioreactor.states import JobState
 from pioreactor.utils.polys import poly_eval
 from pioreactor.utils.polys import poly_fit
+from pioreactor.whoami import get_unit_name
+
+
+def stop_calibration_jobs(experiment: str, *job_names: str) -> None:
+    unit = get_unit_name()
+    failures = []
+    for job_name in job_names:
+        try:
+            pubsub.publish(
+                f"pioreactor/{unit}/{experiment}/{job_name}/$state/set",
+                JobState.DISCONNECTED.to_bytes(),
+                qos=pubsub.QOS.AT_LEAST_ONCE,
+            )
+        except Exception as exc:
+            failures.append(f"{job_name} ({exc})")
+    if failures:
+        raise RuntimeError(f"Could not stop {', '.join(failures)}.")
 
 
 def calculate_poly_curve_of_best_fit(
-    x: list[float], y: list[float], degree: int, weights: list[float] | None = None
+    x: list[float],
+    y: list[float],
+    degree: int,
+    weights: list[float] | None = None,
 ) -> structs.PolyFitCoefficients:
     if weights is None:
         weights = [1.0] * len(x)
@@ -150,7 +172,8 @@ def crunch_data_and_confirm_with_user(
     initial_degree: int = 1,
     initial_knots: int = 4,
 ) -> Calb:
-    y, x = calibration.recorded_data["y"], calibration.recorded_data["x"]
+    recorded_data = calibration.included_recorded_data()
+    y, x = recorded_data["y"], recorded_data["x"]
     candidate_curve = calibration.curve_data_
     if calibration.curve_data_.type != fit:
         if fit == "poly":

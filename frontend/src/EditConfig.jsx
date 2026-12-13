@@ -1,3 +1,4 @@
+import useDocumentTitle from "./hooks/useDocumentTitle";
 import PageHeader from "./components/PageHeader";
 import { uiColors } from "./theme/colors";
 import React, {useCallback, useEffect, useMemo, useRef, useState} from "react";
@@ -11,6 +12,7 @@ import FormLabel from '@mui/material/FormLabel';
 import Box from '@mui/material/Box';
 import MenuItem from '@mui/material/MenuItem';
 import Snackbar from './components/Snackbar';
+import ConfigChangeSummary from './components/ConfigChangeSummary';
 import Select from '@mui/material/Select';
 import SaveIcon from '@mui/icons-material/SaveOutlined';
 import DownloadIcon from '@mui/icons-material/Download';
@@ -21,6 +23,8 @@ import 'prismjs/components/prism-ini';
 
 import dayjs from "dayjs";
 import { useParams, useNavigate } from 'react-router';
+import { textIcon } from "./theme";
+import { byUnit, compareNatural } from "./utils/naturalSort";
 
 
 const CURRENT_VERSION = "__current__";
@@ -71,7 +75,6 @@ function EditableCodeDiv() {
     selectedVersion: CURRENT_VERSION,
     errorMsg: "",
     isError: false,
-    hasChangedSinceSave: false,
     availableTargets: [{ name: "Shared cluster config", value: SHARED_TARGET }],
   });
 
@@ -139,7 +142,6 @@ function EditableCodeDiv() {
         code: text,
         currentCode: text,
         selectedVersion: CURRENT_VERSION,
-        hasChangedSinceSave: false,
         isError: false,
         errorMsg: "",
       }));
@@ -193,7 +195,6 @@ function EditableCodeDiv() {
         ...prev,
         errorMsg: parsedJson.error || getWorkerReachabilityMessage(targetAtSave, "Save failed."),
         isError: true,
-        hasChangedSinceSave: true,
       }));
     } catch (err) {
       setState(prev => ({
@@ -228,8 +229,8 @@ function EditableCodeDiv() {
         }
 
         const unitTargets = json
-          .map((entry) => entry.pioreactor_unit)
-          .sort()
+          .map(byUnit)
+          .sort(compareNatural)
           .map((unit) => ({ name: `${unit} unit config`, value: unit }));
 
         setState(prev => {
@@ -263,7 +264,6 @@ function EditableCodeDiv() {
       ...prev,
       code: "Loading...",
       currentCode: "",
-      hasChangedSinceSave: false,
       isError: false,
       errorMsg: "",
       selectedVersion: CURRENT_VERSION,
@@ -284,7 +284,6 @@ function EditableCodeDiv() {
         ...prev,
         code: prev.currentCode,
         selectedVersion: CURRENT_VERSION,
-        hasChangedSinceSave: false,
       }));
       return;
     }
@@ -298,12 +297,22 @@ function EditableCodeDiv() {
       ...prev,
       code: configBlob.data,
       selectedVersion: version,
-      hasChangedSinceSave: true,
     }));
   };
 
   const onTextChange = (code) => {
-    setState(prev => ({ ...prev, code: code, hasChangedSinceSave: true }));
+    setState(prev => ({ ...prev, code: code }));
+  };
+
+  const cancelChanges = () => {
+    document.activeElement?.blur();
+    setState(prev => ({
+      ...prev,
+      code: prev.currentCode,
+      selectedVersion: CURRENT_VERSION,
+      isError: false,
+      errorMsg: "",
+    }));
   };
 
   const handleSnackbarClose = () => {
@@ -318,12 +327,11 @@ function EditableCodeDiv() {
   }, [state.historicalConfigs]);
 
   const isCodeLoaded = state.code !== null && state.code !== "Loading...";
-  const isHistoricalSelection = state.selectedVersion !== CURRENT_VERSION;
-  const canSaveOrRevert = isCodeLoaded && (state.hasChangedSinceSave || isHistoricalSelection) && !state.saving;
+  const hasUnsavedChanges = isCodeLoaded && state.code !== state.currentCode;
 
   return (
     <React.Fragment>
-      <Box sx={{ width: "100%", m: "10px", display: "flex", justifyContent: "space-between" }}>
+      <Box sx={{ m: "10px", display: "flex", flexWrap: "wrap", gap: 1, justifyContent: "space-between" }}>
         <FormControl>
           <div>
             <FormLabel id="configTargetSelect" sx={{mr: 1}}>Config:</FormLabel>
@@ -358,34 +366,40 @@ function EditableCodeDiv() {
         </FormControl>
       </Box>
 
-      <Box sx={{
-        tabSize: "4ch",
-        border: `1px solid ${uiColors.border}`,
-        m: "10px auto 10px auto",
-        position: "relative",
-        width: "98%",
-        borderRadius: "4px",
-        height: "360px",
-        maxHeight: "360px",
-        overflow: "auto",
-        flex: 1
-      }}>
-        {(state.code !== null) &&
-          <Editor
-            value={state.code}
-            onValueChange={onTextChange}
-            highlight={(code) => highlight(code, languages.ini)}
-            padding={10}
-            style={{
-              fontSize: "14px",
-              fontFamily: 'monospace',
-              backgroundColor: uiColors.surface,
-              borderRadius: "3px",
-              minHeight: "100%"
-            }}
-          />
+      <Grid container spacing={2} sx={{ p: "10px" }}>
+        <Grid size={{ xs: 12, lg: hasUnsavedChanges ? 8 : 12 }}>
+          <Box sx={{
+            tabSize: "4ch",
+            border: `1px solid ${uiColors.border}`,
+            position: "relative",
+            borderRadius: "4px",
+            height: "360px",
+            maxHeight: "360px",
+            overflow: "auto",
+          }}>
+            {(state.code !== null) &&
+              <Editor
+                value={state.code}
+                onValueChange={onTextChange}
+                highlight={(code) => highlight(code, languages.ini)}
+                padding={10}
+                style={{
+                  fontSize: "14px",
+                  fontFamily: 'monospace',
+                  backgroundColor: uiColors.surface,
+                  borderRadius: "3px",
+                  minHeight: "100%"
+                }}
+              />
+            }
+          </Box>
+        </Grid>
+        {hasUnsavedChanges &&
+          <Grid size={{ xs: 12, lg: 4 }} sx={{ maxHeight: { lg: "360px" }, overflow: "auto" }}>
+            <ConfigChangeSummary savedCode={state.currentCode} code={state.code} />
+          </Grid>
         }
-      </Box>
+      </Grid>
       <Box sx={{ display: "flex", justifyContent: "space-between" }}>
         <div>
           <Button
@@ -393,13 +407,18 @@ function EditableCodeDiv() {
             color="primary"
             variant="contained"
             onClick={saveCurrentCode}
-            disabled={!canSaveOrRevert}
+            disabled={!hasUnsavedChanges || state.saving}
             loading={state.saving}
             loadingPosition="end"
             endIcon={<SaveIcon />}
           >
             {state.selectedVersion === CURRENT_VERSION ? "Save" : "Revert"}
           </Button>
+          {hasUnsavedChanges &&
+            <Button color="secondary" onClick={cancelChanges} disabled={state.saving}>
+              Cancel
+            </Button>
+          }
           <Box sx={{ ml: 1, my: 1 }}>{state.isError ? <Alert severity="error">{state.errorMsg}</Alert> : ""}</Box>
           {state.historyErrorMsg && <Alert severity="error" sx={{ ml: 1, my: 1 }}>{state.historyErrorMsg}</Alert>}
         </div>
@@ -459,7 +478,7 @@ function EditConfigContainer(){
             onClick={handleDownloadConfigurations}
             loading={downloading}
           >
-            <DownloadIcon fontSize="small" sx={{ verticalAlign: "middle", m: "0px 3px" }} />
+            <DownloadIcon fontSize="small" sx={textIcon} />
             Download all configurations
           </Button>
         )}
@@ -479,9 +498,7 @@ function EditConfigContainer(){
 
 
 function EditConfig(props) {
-    React.useEffect(() => {
-      document.title = props.title;
-    }, [props.title])
+    useDocumentTitle(props.title);
     return (
       <Grid container spacing={2} >
         <Grid

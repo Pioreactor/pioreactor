@@ -41,9 +41,8 @@ from pioreactor.whoami import UNIVERSAL_IDENTIFIER
 # these are used elsewhere in our software
 DISALLOWED_JOB_NAMES = {
     "run",
-    "dosing_events",
+    "events",
     "leds",
-    "led_change_events",
     "unit_label",
     "pwm",
     "assignment",
@@ -173,7 +172,7 @@ class _BackgroundJob(metaclass=PostInitCaller):
 
 
     1. The job starts in `init`,
-        - we publish `published_settings`: a list of variables that will be sent to the broker on initialization and retained.
+        - assignments to `published_settings` are sent to the broker and retained by default.
         - we set up how to disconnect
         - the subclass runs their __init__ method
     2. The job moves to `ready`, and can be paused by entering `sleeping`.
@@ -270,10 +269,7 @@ class _BackgroundJob(metaclass=PostInitCaller):
     _IS_LONG_RUNNING = False  # by default, jobs aren't long running (persistent over experiments)
 
     # published_settings is typically overwritten in the subclasses. Attributes here will
-    # be published to MQTT and available settable attributes will be editable. Currently supported
-    # attributes are
-    # {'datatype', 'unit', 'settable', 'persist'}
-    # See pt.PublishableSetting type
+    # be published to MQTT and available settable attributes will be editable. See pt.PublishableSetting.
     published_settings: dict[str, pt.PublishableSetting] = dict()
 
     def __init_subclass__(cls, **kwargs: t.Any) -> None:
@@ -593,12 +589,12 @@ class _BackgroundJob(metaclass=PostInitCaller):
         self._blocking_event.wait()
 
     def block_until_ready(self, timeout: float) -> bool:
-        if self.state == self.DISCONNECTED:
+        if self._shutdown_started or self.state == self.DISCONNECTED:
             return False
 
         deadline = time() + timeout
         while self.state != self.READY:
-            if self.state == self.DISCONNECTED:
+            if self._shutdown_started or self.state == self.DISCONNECTED:
                 return False
             if time() >= deadline:
                 self.logger.debug("Timed out waiting for READY.")
@@ -613,7 +609,7 @@ class _BackgroundJob(metaclass=PostInitCaller):
         See pioreactor.error_codes
         """
         self.publish(
-            f"pioreactor/{self.unit}/{self.experiment}/monitor/flicker_led_with_error_code",
+            f"pioreactor/{self.unit}/{self.experiment}/monitor/commands/blink_error",
             error_code,
         )
 
@@ -648,20 +644,23 @@ class _BackgroundJob(metaclass=PostInitCaller):
         self._check_published_settings(new_setting_pair)
         # we need create a new dict (versus just a key update), since published_settings is a class level prop, and editing this would have effects for other BackgroundJob classes.
         self.published_settings = self.published_settings | new_setting_pair
-        # let's publish it too
         if hasattr(self, setting):
             self._publish_setting(setting)
 
     def remove_from_published_settings(self, setting: str) -> None:
-        if self.published_settings.pop(setting, None):
-            self._unpublish_setting(setting)
+        props = self.published_settings.pop(setting, None)
+        if props is not None:
+            with JobManager() as jm:
+                jm.upsert_setting(self.job_id, setting, None)
+            if props.get("retain", True):
+                self._unpublish_setting(setting)
 
     ########### Private #############
 
     @staticmethod
     def _check_published_settings(published_settings: dict[str, pt.PublishableSetting]) -> None:
         necessary_properties = {"datatype", "settable"}
-        optional_properties = {"unit", "persist"}
+        optional_properties = {"unit", "persist", "retain"}
         all_properties = optional_properties.union(necessary_properties)
         for setting, properties in published_settings.items():
             # look for extra properties
@@ -776,7 +775,7 @@ class _BackgroundJob(metaclass=PostInitCaller):
         msg = self.publish(
             f"pioreactor/{self.unit}/{self.experiment}/{self.job_name}/{setting_name}",
             value,
-            retain=True,
+            retain=self.published_settings[setting].get("retain", True),
             qos=QOS.EXACTLY_ONCE,
         )
         with JobManager() as jm:
@@ -847,9 +846,8 @@ class _BackgroundJob(metaclass=PostInitCaller):
             self.clean_up()
             raise e
 
-        self._log_state(self.state)
-
     def ready(self) -> None:
+        starting = self.state != JobState.SLEEPING
         self.state = JobState.READY
 
         try:
@@ -859,7 +857,8 @@ class _BackgroundJob(metaclass=PostInitCaller):
             self.logger.debug("Error in on_ready:")
             self.logger.debug(e, exc_info=True)
 
-        self._log_state(self.state)
+        if starting:
+            self.logger.info("Started.")
 
     def sleeping(self) -> None:
         self.state = JobState.SLEEPING
@@ -871,11 +870,9 @@ class _BackgroundJob(metaclass=PostInitCaller):
             self.logger.debug("Error in on_sleeping:")
             self.logger.debug(e, exc_info=True)
 
-        self._log_state(self.state)
-
     def lost(self) -> None:
         self.state = JobState.LOST
-        self._log_state(self.state)
+        self.logger.debug("Lost.")
 
     def disconnected(self) -> None:
         # call job specific on_disconnected to clean up subjobs, etc.
@@ -892,7 +889,7 @@ class _BackgroundJob(metaclass=PostInitCaller):
             self.logger.debug(e, exc_info=True)
 
         self.state = JobState.DISCONNECTED
-        self._log_state(self.state)
+        self.logger.info("Stopped.")
 
         # we "set" the internal event, which will cause any event.waits to end blocking. This should happen last.
         self._blocking_event.set()
@@ -967,15 +964,9 @@ class _BackgroundJob(metaclass=PostInitCaller):
     def _publish_defined_settings_to_broker(
         self, published_settings: dict[str, pt.PublishableSetting]
     ) -> None:
-        for name in published_settings.keys():
-            if hasattr(self, name):
+        for name, props in published_settings.items():
+            if props.get("retain", True) and hasattr(self, name):
                 self._publish_setting(name)
-
-    def _log_state(self, state: JobState) -> None:
-        if state in {JobState.READY, JobState.DISCONNECTED, JobState.LOST}:
-            self.logger.info(state.capitalize() + ".")
-        else:
-            self.logger.debug(state.capitalize() + ".")
 
     def _set_attr_from_message(self, message: pt.MQTTMessage) -> None:
         def get_attr_from_topic(topic: str) -> str:
@@ -1014,6 +1005,14 @@ class _BackgroundJob(metaclass=PostInitCaller):
             getattr(self, f"set_{attr}")(new_value)
         else:
             setattr(self, attr, new_value)
+
+        if attr == "state":
+            # pause/resume are logged only here, so programmatic sleep/ready toggles stay quiet.
+            if (previous_value, self.state) == (JobState.READY, JobState.SLEEPING):
+                self.logger.info("Paused.")
+            elif (previous_value, self.state) == (JobState.SLEEPING, JobState.READY):
+                self.logger.info("Resumed.")
+            return
 
         units = self.published_settings[attr].get("unit")
         self.logger.info(
@@ -1070,7 +1069,8 @@ class _BackgroundJob(metaclass=PostInitCaller):
         # iterate twice since publish and upsert_setting are slow, and I don't want to block the db.
         for setting, metadata_on_attr in self.published_settings.items():
             if (
-                not metadata_on_attr.get("persist", False)
+                metadata_on_attr.get("retain", True)
+                and not metadata_on_attr.get("persist", False)
                 and hasattr(self, setting)
                 and (getattr(self, setting) is not None)
             ):

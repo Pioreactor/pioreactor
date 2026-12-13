@@ -29,7 +29,7 @@ export function ExperimentList({ exclude, actionLabel, onPick, emptyText }) {
         <div className="list-row" key={row.experiment}>
           <div className="grow">
             <ExperimentName name={row.experiment} className="strong" />
-            <div className="sub">{formatDate(row.created_at)}</div>
+            <div className="sub">{formatDate(row.started_at ?? row.created_at)}</div>
           </div>
           <AsyncButton className="btn primary" onClick={() => onPick(row.experiment)}>
             {actionLabel}
@@ -237,7 +237,7 @@ export default function ExperimentSheet({ onClose }) {
     >
       <div className="grid-2">
         <ReadValue label="Assigned to" value={<ExperimentName name={experiment} />} />
-        <ReadValue label="Started" value={formatDate(experimentMetadata?.created_at)} />
+        <ReadValue label="Started" value={formatDate(experimentMetadata?.started_at ?? experimentMetadata?.created_at)} />
       </div>
       {experimentMetadata?.description && <p className="description">{experimentMetadata.description}</p>}
     </Sheet>

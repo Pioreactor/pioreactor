@@ -332,7 +332,7 @@ function ModelStep({ onBack, onNext }) {
 }
 
 function ReadyStep({ summary, onBack, onDone }) {
-  const { unit, role, leaderHostname } = useKiosk();
+  const { unit } = useKiosk();
   const name = summary.name;
 
   const finish = async () => {

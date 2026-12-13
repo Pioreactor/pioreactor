@@ -40,11 +40,18 @@ def __getattr__(attr: str) -> Any:
     if attr == "leader_hostname":
         return get_leader_hostname()
     elif attr == "leader_address":
-        return _get_leader_address()
+        return get_leader_address()
     elif attr == "mqtt_address":
         return _get_mqtt_address()
     else:
-        raise AttributeError
+        raise AttributeError(f"module {__name__!r} has no attribute {attr!r}")
+
+
+def normalize_ini_text(code: str) -> str:
+    # https://github.com/Pioreactor/pioreactor/issues/539
+    code = code.replace(chr(8211), chr(45))
+    code = code.replace(chr(8212), chr(45))
+    return code
 
 
 class ConfigParserMod(configparser.ConfigParser):
@@ -58,13 +65,21 @@ class ConfigParserMod(configparser.ConfigParser):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, allow_no_value=True, **kwargs)
 
+    def as_dict(self) -> dict[str, dict[str, str]]:
+        """Serialize the merged config without reporting deprecated options as individual reads."""
+        return {
+            section: {
+                key: self.get(section, key) if value and "%" in value else value
+                for key, value in self.items(section, raw=True)
+            }
+            for section in self.sections()
+        }
+
     def invert_section(self, section: str) -> dict[str, str]:
         """
         creates an inverted lookup from a config section. Useful to find LEDs and PWM.
         """
-        section_without_empties = {k: v for k, v in self[section].items() if v != ""}
-        reversed_section = {v: k for k, v in section_without_empties.items()}
-        return reversed_section
+        return {v: k for k, v in self[section].items() if v != ""}
 
     def _get_conv(  # type: ignore[override]
         self,
@@ -141,7 +156,7 @@ class ConfigParserMod(configparser.ConfigParser):
             _warned_deprecated_options.add((section, option))
             from pioreactor.logging import create_logger
 
-            create_logger("read config").warning(_DEPRECATED_OPTIONS[(section, option)])
+            create_logger("read config").debug(_DEPRECATED_OPTIONS[(section, option)])  # warning is too noisy
 
         try:
             return super().get(section, option, *args, **kwargs)
@@ -394,13 +409,36 @@ def get_leader_hostname() -> str:
 
 
 @cache
-def _get_leader_address() -> str:
+def get_leader_address() -> str:
     return get_config().get("cluster.topology", "leader_address", fallback="localhost")
 
 
 @cache
 def _get_mqtt_address() -> str:
-    return get_config().get("mqtt", "broker_address", fallback=_get_leader_address()).split(";")[0]
+    return get_mqtt_connection()[0]
+
+
+def uses_local_mqtt_bridge() -> bool:
+    from pioreactor.whoami import get_unit_name
+
+    return (
+        config.getboolean("mqtt", "local_bridge", fallback=False) and get_unit_name() != get_leader_hostname()
+    )
+
+
+def get_upstream_mqtt_connection() -> tuple[str, int, bool]:
+    host = config.get("mqtt", "broker_address", fallback=get_leader_address()).split(";")[0].strip()
+    return (
+        host,
+        config.getint("mqtt", "broker_port", fallback=1883),
+        config.getboolean("mqtt", "use_tls", fallback=False),
+    )
+
+
+def get_mqtt_connection() -> tuple[str, int, bool]:
+    if uses_local_mqtt_bridge():
+        return "127.0.0.1", 1883, False
+    return get_upstream_mqtt_connection()
 
 
 def temporary_config_change(config: ConfigParserMod, section: str, parameter: str, new_value: str) -> Any:

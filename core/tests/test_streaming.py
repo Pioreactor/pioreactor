@@ -17,7 +17,7 @@ from pioreactor.utils.timing import current_utc_datetime
 
 def test_growth_rate_calculator_subscribes_to_od_and_dosing_on_its_existing_client() -> None:
     od_topic = "pioreactor/unit/experiment/od_reading/ods"
-    dosing_topic = "pioreactor/unit/experiment/dosing_events"
+    dosing_topic = "pioreactor/unit/experiment/events/dosing"
 
     with (
         patch(
@@ -64,7 +64,7 @@ def test_growth_rate_calculator_stream_preserves_raw_event_order_and_skip_contra
         timestamp=timestamp,
     )
     od_topic = "pioreactor/unit/experiment/od_reading/ods"
-    dosing_topic = "pioreactor/unit/experiment/dosing_events"
+    dosing_topic = "pioreactor/unit/experiment/events/dosing"
 
     with (
         patch(
@@ -135,7 +135,7 @@ def test_growth_rate_calculator_stream_recovers_from_malformed_payloads() -> Non
         source_of_event="test",
         timestamp=timestamp,
     )
-    dosing_topic = "pioreactor/unit/experiment/dosing_events"
+    dosing_topic = "pioreactor/unit/experiment/events/dosing"
 
     with (
         patch(

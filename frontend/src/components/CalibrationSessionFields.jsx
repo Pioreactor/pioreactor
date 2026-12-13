@@ -1,4 +1,3 @@
-import React from "react";
 import FormControl from "@mui/material/FormControl";
 import FormLabel from "@mui/material/FormLabel";
 import MenuItem from "@mui/material/MenuItem";
@@ -16,7 +15,7 @@ function shouldHideField(step, field) {
 }
 
 
-export default function CalibrationSessionFields({ step, values, onFieldChange }) {
+export default function CalibrationSessionFields({ step, values, onFieldChange, disabled = false }) {
   if (!Array.isArray(step?.fields) || step.fields.length === 0) {
     return null;
   }
@@ -30,7 +29,7 @@ export default function CalibrationSessionFields({ step, values, onFieldChange }
         if (field.field_type === "bool") {
           const options = field.options?.length > 0 ? field.options : ["yes", "no"];
           return (
-            <FormControl key={field.name} fullWidth size="small">
+            <FormControl key={field.name} fullWidth size="small" disabled={disabled}>
               <FormLabel>{field.label}</FormLabel>
               <Select
                 value={values[field.name] ?? "no"}
@@ -52,12 +51,13 @@ export default function CalibrationSessionFields({ step, values, onFieldChange }
               field={field}
               rows={values[field.name]}
               onChange={(rows) => onFieldChange(field.name, rows)}
+              disabled={disabled}
             />
           );
         }
         if (field.field_type === "choice") {
           return (
-            <FormControl key={field.name} fullWidth size="small">
+            <FormControl key={field.name} fullWidth size="small" disabled={disabled}>
               <FormLabel>{field.label}</FormLabel>
               <Select
                 value={values[field.name] ?? ""}
@@ -80,6 +80,7 @@ export default function CalibrationSessionFields({ step, values, onFieldChange }
             key={field.name}
             fullWidth
             size="small"
+            disabled={disabled}
             label={field.label}
             value={values[field.name] ?? ""}
             helperText={helperText || " "}

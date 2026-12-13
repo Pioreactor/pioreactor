@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 # test_export_experiment_data.py
+import csv
 import json
 import re
 import sqlite3
@@ -18,6 +19,7 @@ from pioreactor.actions.leader.export_experiment_data import ExportResourceLimit
 from pioreactor.actions.leader.export_experiment_data import source_exists
 from pioreactor.structs import Dataset
 from pioreactor.version import __version__
+from pioreactor.whoami import UNIVERSAL_EXPERIMENT
 
 
 def test_source_exists() -> None:
@@ -654,9 +656,9 @@ def test_export_experiment_data_with_experiment(temp_zipfile) -> None:
         "INSERT INTO test_table_with_experiment (id, experiment, timestamp) VALUES (1, 'test_export_experiment_data_with_experiment', '2021-09-02T00:00:00.000Z')"
     )
 
-    conn.execute("CREATE TABLE experiments (experiment TEXT, created_at TEXT)")
+    conn.execute("CREATE TABLE experiments (experiment TEXT, created_at TEXT, started_at TEXT NOT NULL)")
     conn.execute(
-        "INSERT INTO experiments (experiment, created_at) VALUES ('test_export_experiment_data_with_experiment', '2021-09-01T00:00:00.000Z')"
+        "INSERT INTO experiments (experiment, created_at, started_at) VALUES ('test_export_experiment_data_with_experiment', '2021-09-01T00:00:00.000Z', '2021-09-01T12:00:00.000Z')"
     )
     conn.commit()
 
@@ -688,7 +690,7 @@ def test_export_experiment_data_with_experiment(temp_zipfile) -> None:
         with zf.open(csv_filename) as csv_file:
             content = csv_file.read().decode("utf-8").strip()
             headers, rows = content.split("\r\n")
-            assert headers == "id,experiment,timestamp,timestamp_localtime,hours_since_experiment_created"
+            assert headers == "id,experiment,timestamp,timestamp_localtime,hours_since_experiment_started"
             values = rows.split(",")
             assert values[0] == "1"
             assert values[1] == "test_export_experiment_data_with_experiment"
@@ -696,7 +698,37 @@ def test_export_experiment_data_with_experiment(temp_zipfile) -> None:
             assert (
                 values[3][:4] == "2021"
             )  # can't compare exactly since it uses datetime(ts, 'locatime') in sqlite3, and the localtime will vary between CI servers.
-            assert values[4] == "24.0"
+            assert values[4] == "12.0"
+
+
+@pytest.mark.usefixtures("mock_load_exportable_datasets")
+def test_export_virtual_experiment_preserves_rows_without_elapsed_time(tmp_path: Path) -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE test_table_with_experiment (id INTEGER, experiment TEXT, timestamp TEXT)")
+    conn.execute("CREATE TABLE experiments (experiment TEXT, created_at TEXT, started_at TEXT NOT NULL)")
+    conn.executemany(
+        "INSERT INTO test_table_with_experiment VALUES (?, ?, ?)",
+        [
+            (1, UNIVERSAL_EXPERIMENT, "2021-09-02T00:00:00.000Z"),
+            (2, UNIVERSAL_EXPERIMENT, "2021-09-02T01:00:00.000Z"),
+        ],
+    )
+    conn.commit()
+    output = tmp_path / "virtual-experiment.zip"
+    with patch("sqlite3.connect", return_value=conn):
+        export_experiment_data(
+            experiment=UNIVERSAL_EXPERIMENT,
+            output=str(output),
+            partition_by_unit=False,
+            dataset_names=["test_table_with_experiment"],
+        )
+
+    with zipfile.ZipFile(output) as archive:
+        csv_name = next(name for name in archive.namelist() if name.endswith(".csv"))
+        rows = list(csv.DictReader(archive.read(csv_name).decode("utf-8").splitlines()))
+    assert [row["id"] for row in rows] == ["1", "2"]
+    assert all(row["experiment"] == UNIVERSAL_EXPERIMENT for row in rows)
+    assert all(row["hours_since_experiment_started"] == "" for row in rows)
 
 
 @pytest.mark.usefixtures("mock_load_exportable_datasets")
@@ -718,12 +750,12 @@ def test_export_experiment_data_with_partition_by_unit(temp_zipfile) -> None:
                                                                              ('pio02', 'exp2', 0.1,  '2021-10-01T00:00:15.000Z');
     """
     )
-    conn.execute("CREATE TABLE experiments (experiment TEXT, created_at TEXT)")
+    conn.execute("CREATE TABLE experiments (experiment TEXT, created_at TEXT, started_at TEXT NOT NULL)")
     conn.execute(
-        "INSERT INTO experiments (experiment, created_at) VALUES ('exp2', '2021-09-01T00:00:00.000Z')"
+        "INSERT INTO experiments (experiment, created_at, started_at) VALUES ('exp2', '2021-09-01T00:00:00.000Z', '2021-09-01T12:00:00.000Z')"
     )
     conn.execute(
-        "INSERT INTO experiments (experiment, created_at) VALUES ('exp1', '2021-09-01T00:00:00.000Z')"
+        "INSERT INTO experiments (experiment, created_at, started_at) VALUES ('exp1', '2021-09-01T00:00:00.000Z', '2021-09-01T12:00:00.000Z')"
     )
     conn.commit()
 
@@ -765,12 +797,12 @@ def test_export_experiment_data_with_partition_by_unit_if_pioreactor_unit_col_do
                                                                        ('exp2', 0.1,  '2021-10-01T00:00:15.000Z');
     """
     )
-    conn.execute("CREATE TABLE experiments (experiment TEXT, created_at TEXT)")
+    conn.execute("CREATE TABLE experiments (experiment TEXT, created_at TEXT, started_at TEXT NOT NULL)")
     conn.execute(
-        "INSERT INTO experiments (experiment, created_at) VALUES ('exp2', '2021-09-01T00:00:00.000Z')"
+        "INSERT INTO experiments (experiment, created_at, started_at) VALUES ('exp2', '2021-09-01T00:00:00.000Z', '2021-09-01T12:00:00.000Z')"
     )
     conn.execute(
-        "INSERT INTO experiments (experiment, created_at) VALUES ('exp1', '2021-09-01T00:00:00.000Z')"
+        "INSERT INTO experiments (experiment, created_at, started_at) VALUES ('exp1', '2021-09-01T00:00:00.000Z', '2021-09-01T12:00:00.000Z')"
     )
     conn.commit()
 
@@ -937,3 +969,50 @@ def test_export_experiment_data_normalizes_dst_fall_back_bounds_to_utc(temp_zipf
         manifest = json.loads(zf.read("manifest.json"))
         assert manifest["filters"]["start_time"] == "2025-11-02T06:30:00.000Z"
         assert manifest["filters"]["end_time"] == "2025-11-02T06:30:00.000Z"
+
+
+@pytest.mark.usefixtures("mock_load_exportable_datasets")
+@pytest.mark.parametrize("partition_by_unit", [False, True])
+def test_export_first_worker_assignments(tmp_path: Path, partition_by_unit: bool) -> None:
+    sql = Path(__file__).parents[2] / "packaging/shared-assets/sql"
+    db = sqlite3.connect(":memory:")
+    db.executescript((sql / "create_tables.sql").read_text(encoding="utf-8"))
+    db.executescript((sql / "create_triggers.sql").read_text(encoding="utf-8"))
+    db.executescript(
+        """
+        INSERT INTO experiments VALUES ('exp', '2025-01-01', '2025-01-02T00:00:00.000Z', NULL);
+        INSERT INTO workers (pioreactor_unit, added_at, model_name, model_version, software_version)
+        VALUES ('a', '2025-01-01', 'original', '1.0', '24.1'), ('b', '2025-01-01', 'late', '2.0', NULL);
+        INSERT INTO experiment_worker_assignments VALUES ('a', 'exp', '2025-01-02');
+        DELETE FROM experiment_worker_assignments;
+        UPDATE workers SET model_name = 'replacement', model_version = '2.0', software_version = '25.1' WHERE pioreactor_unit = 'a';
+        INSERT INTO experiment_worker_assignments VALUES ('a', 'exp', '2025-01-03'), ('b', 'exp', '2025-01-04');
+        DELETE FROM experiment_worker_assignments WHERE pioreactor_unit = 'b';
+        UPDATE workers SET software_version = '25.2' WHERE pioreactor_unit = 'b';
+        INSERT INTO od_readings VALUES ('exp', 'a', '2025-01-04T00:00:00.000Z', 0.1, 90, 1);
+        """
+    )
+    output = tmp_path / "export.zip"
+    with patch("sqlite3.connect", return_value=db):
+        export_experiment_data(
+            experiment="exp",
+            output=str(output),
+            dataset_names=["od_readings"],
+            partition_by_unit=partition_by_unit,
+            start_time="2025-01-03T00:00:00.000Z",
+        )
+    with zipfile.ZipFile(output) as archive:
+        assert json.loads(archive.read("manifest.json"))["workers_at_first_assignment"] == {
+            "a": {
+                "assigned_at": "2025-01-02",
+                "model_name": "original",
+                "model_version": "1.0",
+                "software_version": "24.1",
+            },
+            "b": {
+                "assigned_at": "2025-01-04",
+                "model_name": "late",
+                "model_version": "2.0",
+                "software_version": None,
+            },
+        }

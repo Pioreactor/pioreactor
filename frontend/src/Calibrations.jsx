@@ -1,3 +1,5 @@
+import CalibrationFilters from "./components/CalibrationFilters";
+import useDocumentTitle from "./hooks/useDocumentTitle";
 import PageHeader from "./components/PageHeader";
 import { NavigableTableRow } from "./components/TableRows";
 import { uiColors } from "./theme/colors";
@@ -5,8 +7,6 @@ import dayjs from 'dayjs';
 
 import React, { useEffect, useState } from 'react';
 import { useParams, useNavigate, useLocation, Link } from "react-router";
-import IconButton from '@mui/material/IconButton';
-import CloseIcon from '@mui/icons-material/Close';
 import {
   CircularProgress,
   FormControl,
@@ -24,10 +24,10 @@ import Card from '@mui/material/Card';
 import CardContent from '@mui/material/CardContent';
 import { fetchTaskResult, getSuccessfulUnitTaskResults } from "./utils/tasks";
 import { colors, ColorCycler, readyGreen } from "./utils/color";
+import { byUnit, compareNatural, sortNatural } from "./utils/naturalSort";
 import CalibrationChart from "./components/CalibrationChart"
 import FormLabel from '@mui/material/FormLabel';
 import FormControlLabel from '@mui/material/FormControlLabel';
-import Switch from '@mui/material/Switch';
 import { Table, TableBody, TableCell, TableHead, TableRow, TableContainer } from '@mui/material';
 import Chip from '@mui/material/Chip';
 import Button from '@mui/material/Button';
@@ -43,6 +43,8 @@ import 'prismjs/components/prism-yaml';
 import CheckIcon from '@mui/icons-material/Check';
 import ChecklistRtlOutlinedIcon from '@mui/icons-material/ChecklistRtlOutlined';
 import { copySelectedTableRowsAsTsv } from "./utils/tableCopy";
+import DialogCloseButton from "./components/DialogCloseButton";
+import { textIcon } from "./theme";
 
 export function getFailedCalibrationUploadUnits(taskPayload) {
   const result = taskPayload?.result;
@@ -53,7 +55,7 @@ export function getFailedCalibrationUploadUnits(taskPayload) {
   return Object.entries(result)
     .filter(([_unit, unitResult]) => !unitResult || unitResult.ok === false)
     .map(([unit]) => unit)
-    .sort((a, b) => a.localeCompare(b));
+    .sort(compareNatural);
 }
 
 export function buildCalibrationUploadFailureMessage(failedUnits) {
@@ -195,7 +197,7 @@ export function UploadCalibrationDialog({
           throw new Error(`HTTP error! Status: ${response.status}`);
         }
         const data = await response.json();
-        setWorkers(data.map(worker => worker.pioreactor_unit));
+        setWorkers(sortNatural(data.map(byUnit)));
         setSelectedWorker((currentWorker) => {
           if (currentWorker) {
             return currentWorker;
@@ -224,18 +226,7 @@ export function UploadCalibrationDialog({
       <DialogTitle>
       Upload calibration from a YAML description
 
-        <IconButton
-          aria-label="close"
-          onClick={onClose}
-          sx={{
-            position: 'absolute',
-            right: 8,
-            top: 8,
-            color: (theme) => theme.palette.grey[500],
-          }}
-        >
-          <CloseIcon />
-        </IconButton>
+        <DialogCloseButton onClick={onClose} />
 
       </DialogTitle>
       <DialogContent>
@@ -407,18 +398,6 @@ function CalibrationCard(){
 }
 
 
-const ActiveOrNotCheckBox = ({onlyActive, setOnlyActive}) => {
-  return (
-      <FormControl sx={{mt: 3, ml: 1}}>
-          <FormControlLabel
-            checked={onlyActive}
-            control={<Switch color="primary"  onChange={setOnlyActive}  size="small" />}
-            label="Only Active calibrations"
-          />
-      </FormControl>
-)}
-
-
 function CalibrationData({ loading, rawData }) {
   const { pioreactorUnit, device } = useParams();
 
@@ -449,7 +428,7 @@ function CalibrationData({ loading, rawData }) {
     const deviceSet = new Set();
     const deviceMap = {}; // deviceName -> array of calibrations
 
-    setWorkers(Object.keys(allMachines))
+    setWorkers(sortNatural(Object.keys(allMachines)))
     //    Keys like media_pump, waste_pump, od, stirring, alt_media_pump, etc.
     Object.values(allMachines).forEach((machine) => {
       // machine is an object like:
@@ -546,7 +525,7 @@ function CalibrationData({ loading, rawData }) {
         return bTime - aTime; // newest first
       }
 
-      const unitCmp = a.pioreactor_unit.localeCompare(b.pioreactor_unit);
+      const unitCmp = compareNatural(a.pioreactor_unit, b.pioreactor_unit);
       if (unitCmp !== 0) return unitCmp;
 
       return a.calibration_name.localeCompare(b.calibration_name);
@@ -581,65 +560,26 @@ function CalibrationData({ loading, rawData }) {
 
   return (
     <Box>
-      <Box >
-        <Box sx={{display: "flex", justifyContent: "space-between" }}>
-          <Box>
-            <FormControl size="small" sx={{ mb: '1rem', mr: 4}}>
-              <FormLabel id="pioreactor-select-label">Pioreactor</FormLabel>
-              <Select
-                labelId="pioreactor-select-label"
-                label="Pioreactor"
-                variant="standard"
-                value={selectedUnit}
-                onChange={handleSelectUnitChange}
-                sx={{width: "200px"}}
-              >
-                {workers.map((worker) => (
-                  <MenuItem key={worker} value={worker}>
-                    {worker}
-                  </MenuItem>
-                ))}
-                {hasMultipleWorkers && (
-                  <MenuItem  value={"$broadcast"}>
-                    <PioreactorsIcon fontSize="small" sx={{verticalAlign: "middle", m: "0px 4px"}} /> All Pioreactors
-                  </MenuItem>
-                )}
-              </Select>
-            </FormControl>
-            <FormControl size="small" sx={{ mb: '1rem', mr: 4}}>
-              <FormLabel id="device-select-label">Device</FormLabel>
-              <Select
-                labelId="device-select-label"
-                label="Device"
-                variant="standard"
-                value={selectedDevice}
-                onChange={handleSelectDeviceChange}
-                sx={{width: "200px"}}
-              >
-                {devices.map((device) => (
-                  <MenuItem key={device} value={device}>
-                    {device}
-                  </MenuItem>
-                  ))}
-              </Select>
-            </FormControl>
-          </Box>
-          <Box>
-            <ActiveOrNotCheckBox onlyActive={onlyActive} setOnlyActive={handleOnlyActiveChange}/>
-          </Box>
-        </Box>
+      <CalibrationFilters
+        workers={workers}
+        selectedUnit={selectedUnit}
+        onUnitChange={handleSelectUnitChange}
+        devices={devices}
+        selectedDevice={selectedDevice}
+        onDeviceChange={handleSelectDeviceChange}
+        onlyActive={onlyActive}
+        onActiveChange={handleOnlyActiveChange}
+        activeLabel="Only active calibrations"
+      />
+      <CalibrationChart
+        highlightedModel={highlightedModel}
+        calibrations={visibleCalibrations}
+        deviceName={selectedDevice}
+        unitsColorMap={unitsColorMap}
+        title={`Calibrations for ${selectedDevice}`}
+      />
 
-          <CalibrationChart
-            highlightedModel={highlightedModel}
-            calibrations={visibleCalibrations}
-            deviceName={selectedDevice}
-            unitsColorMap={unitsColorMap}
-            title={`Calibrations for ${selectedDevice}`}
-          />
-
-      </Box>
-
-      <TableContainer onCopy={copySelectedTableRowsAsTsv} sx={{px: 5, mt: 1, mb: 1,  width: "100%", overflowY: "auto", overflowX: 'auto',}}>
+      <TableContainer onCopy={copySelectedTableRowsAsTsv} sx={{ px: { xs: 0, sm: 5 }, my: 1 }}>
         <Table size="small">
           <TableHead>
             <TableRow>
@@ -678,7 +618,7 @@ function CalibrationData({ loading, rawData }) {
                 <NavigableTableRow
                   onMouseOver={(e) => onMouseOverRow(e, cal) }
                   onMouseOut={(e) => onMouseExitRow(e)}
-                  to={`/calibrations/${unitName}/${selectedDevice}/${calName}`}
+                  to={`/calibrations/${unitName}/${selectedDevice}/${encodeURIComponent(calName)}`}
                   key={i}
                   >
                   <TableCell data-copy-value={unitName} sx={{padding: "6px 6px", display: "flex"}}>
@@ -715,7 +655,7 @@ function CalibrationData({ loading, rawData }) {
                         data-calibration-name={calName}
                         clickable
                         component={Link}
-                        to={`/calibrations/${unitName}/${selectedDevice}/${calName}`}
+                        to={`/calibrations/${unitName}/${selectedDevice}/${encodeURIComponent(calName)}`}
                         />
                   </TableCell>
                   <TableCell align="left" data-copy-value={cal.is_active ? "Active" : ""} sx={{padding: "6px 0px"}}>
@@ -797,17 +737,17 @@ function CalibrationsContainer() {
               component={Link}
               to="/calibration-coverage"
             >
-              <ChecklistRtlOutlinedIcon fontSize="small" sx={{ verticalAlign: "middle", m: "0px 3px" }}/>
+              <ChecklistRtlOutlinedIcon fontSize="small" sx={textIcon}/>
               Calibration status
             </Button>
             <Button sx={{ mr: "0px"}}
                     color="primary"
                     onClick={() => setOpenUploadDialog(true)}
             >
-              <UploadIcon fontSize="small" sx={{ verticalAlign: "middle", m: "0px 3px" }}/> Upload calibration
+              <UploadIcon fontSize="small" sx={textIcon}/> Upload calibration
             </Button>
             <Button color="primary" onClick={handleDownloadCalibrations} loading={downloading}>
-              <DownloadIcon fontSize="small" sx={{ verticalAlign: "middle", m: "0px 3px" }}/> Download all calibrations
+              <DownloadIcon fontSize="small" sx={textIcon}/> Download all calibrations
             </Button>
           </>
         )}
@@ -835,9 +775,7 @@ function CalibrationsContainer() {
 }
 
 function Calibrations(props) {
-    React.useEffect(() => {
-      document.title = props.title;
-    }, [props.title]);
+    useDocumentTitle(props.title);
     return (
       <Grid container spacing={2} >
         <Grid

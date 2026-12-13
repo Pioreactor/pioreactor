@@ -2,6 +2,7 @@
 # types
 import datetime
 import typing as t
+from threading import Event
 
 from msgspec import Meta
 
@@ -17,6 +18,9 @@ type Experiment = str
 class DosingProgram(t.Protocol):
     """
     Should return a non-negative float representing (approx) how much liquid was moved, in ml.
+
+    Forward cancel_event to built-in pump actions, or observe it when controlling hardware directly.
+    Cancellation is permanent for this operation, including across an automation pause/resume.
     """
 
     def __call__(
@@ -27,6 +31,8 @@ class DosingProgram(t.Protocol):
         source_of_event: str,
         mqtt_client: "Client",
         logger: "CustomLogger",
+        *,
+        cancel_event: Event,
     ) -> float:
         # don't forget to return a float!
         ...
@@ -66,8 +72,12 @@ class PublishableSetting(t.TypedDict, total=False):
     settable:
         a bool representing if the attribute can be changed over MQTT
 
+    retain (optional):
+        By default MQTT keeps the latest value and the job republishes it on reconnect.
+        Set False for live updates that should skip retention and reconnect replay.
+
     persist (optional):
-        a bool representing if the attr should be cleared when the job cleans up. Default False.
+        Set True to keep the setting when the job cleans up. Default False.
 
     """
 
@@ -94,6 +104,7 @@ class PublishableSetting(t.TypedDict, total=False):
     ]
     unit: t.NotRequired[str]
     settable: t.Required[bool]
+    retain: t.NotRequired[bool]
     persist: t.NotRequired[bool]
 
 

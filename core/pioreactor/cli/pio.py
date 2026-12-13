@@ -1,10 +1,8 @@
 # -*- coding: utf-8 -*-
 import ast
-import json
 import os
 import re
 import shutil
-import sqlite3
 import subprocess
 import tempfile
 import typing as t
@@ -14,7 +12,6 @@ from pathlib import Path
 from shlex import join
 from shlex import quote
 from typing import Any
-from uuid import uuid4
 
 import click
 from pioreactor import exc
@@ -23,6 +20,7 @@ from pioreactor.cli import resume_garbage_collection
 from pioreactor.cli.lazy_group import LazyGroup
 from pioreactor.config import get_config
 from pioreactor.config import set_config_value_in_file
+from pioreactor.config import uses_local_mqtt_bridge
 from pioreactor.paths import get_dot_pioreactor_path
 from pioreactor.paths import get_pio_venv_path
 
@@ -109,8 +107,17 @@ def update_command(command: list[str], priority: float, allow_failure: bool = Fa
 
 
 def build_staged_release_archive_location(release_filename: str) -> str:
+    from uuid import uuid4
+
     return str(
         Path(tempfile.gettempdir()) / f"{STAGED_RELEASE_ARCHIVE_PREFIX}{uuid4().hex}_{release_filename}"
+    )
+
+
+def is_staged_release_archive(path: str) -> bool:
+    """Staged archives are temporary copies made for one update; anything else (e.g. on a USB drive) is the user's."""
+    return Path(path).parent == Path(tempfile.gettempdir()) and Path(path).name.startswith(
+        STAGED_RELEASE_ARCHIVE_PREFIX
     )
 
 
@@ -334,7 +341,7 @@ def restart_inactive_pioreactor_web_services(tools: dict[str, str]) -> list[str]
 
 def get_inactive_pioreactor_startup_run_services(systemctl_path: str) -> list[str]:
     job_names = ["monitor"]
-    if whoami.am_I_leader():
+    if whoami.am_I_leader() or uses_local_mqtt_bridge():
         job_names.append("mqtt_to_db_streaming")
 
     inactive_services: list[str] = []
@@ -404,6 +411,23 @@ def get_update_app_commands(
                 -99.5,
             ),
             update_command(["sudo", "rm", "-rf", tmp_rls_dir], -99),
+            # /tmp is RAM-backed on trixie: remove archives left behind by earlier or failed updates.
+            update_command(
+                [
+                    "sudo",
+                    "find",
+                    tmp_dir,
+                    "-maxdepth",
+                    "1",
+                    "-name",
+                    f"{STAGED_RELEASE_ARCHIVE_PREFIX}*",
+                    "!",
+                    "-path",
+                    archive_location,
+                    "-delete",
+                ],
+                -99,
+            ),
             update_command(["unzip", "-o", archive_location, "-d", tmp_rls_dir], 0),
             update_command(
                 ["unzip", "-o", f"{tmp_rls_dir}/wheels_{release_version}.zip", "-d", f"{tmp_rls_dir}/wheels"],
@@ -446,20 +470,25 @@ def get_update_app_commands(
             )
         )
 
-        if whoami.am_I_leader():
+        # Migrate on any unit that has the database, not only the leader: a leader-worker that joined
+        # another cluster keeps its own database for when it leaves. Check first, as sqlite3 would create it.
+        if Path(database_path).exists():
             release_commands.extend(
                 [
                     update_command(
                         [
                             "sudo",
                             "sqlite3",
+                            # Stop before any later COMMIT can persist a failed migration.
+                            "-bail",
                             "-cmd",
                             ".timeout 15000",
                             database_path,
                             f".read {tmp_rls_dir}/update.sql",
                         ],
-                        10,
-                        allow_failure=True,
+                        # Before the pip install: a failed migration leaves the old app in place,
+                        # so rerunning the same update retries it.
+                        2.5,
                     ),
                     update_command(
                         [
@@ -486,8 +515,11 @@ def get_update_app_commands(
         # download production
         if RELEASE_ARCHIVE_PATTERN.search(source):
             # provided a release archive
-            version_installed = re.search(r"release_(.*).zip$", source).groups()[0]  # type: ignore
+            version_installed = re.search(r"release_(.*).zip$", Path(source).name).groups()[0]  # type: ignore
             commands_and_priority.extend(create_commands_for_release_archive(source, version_installed))
+            # The leader reuses its staged archive to update workers, so its update task removes it instead.
+            if is_staged_release_archive(source) and not whoami.am_I_leader():
+                commands_and_priority.append(update_command(["sudo", "rm", "-f", source], 97))
         elif source.endswith(".whl"):
             version_installed = source
             commands_and_priority.append(
@@ -910,11 +942,18 @@ def kill(
     if not (job_name or experiment or job_source or all_jobs or job_id):
         raise click.Abort("Provide an option to kill. See --help")
 
-    with JobManager() as jm:
-        count = jm.kill_jobs(
-            all_jobs=all_jobs, job_name=job_name, experiment=experiment, job_source=job_source, job_id=job_id
-        )
-    click.echo(f"Killed {count} job{'s' if count != 1 else ''}.")
+    try:
+        with JobManager() as jm:
+            count = jm.kill_jobs(
+                all_jobs=all_jobs,
+                job_name=job_name,
+                experiment=experiment,
+                job_source=job_source,
+                job_id=job_id,
+            )
+    except OSError as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(f"Requested stop for {count} job{'s' if count != 1 else ''}.")
 
 
 @pio.group(name="jobs", short_help="job-related commands")
@@ -1165,19 +1204,39 @@ def version(verbose: bool) -> None:
 
 
 @pio.command(name="status", short_help="show local system status")
+@click.argument("field", required=False)
 @click.option("--json", "json_output", is_flag=True, help="output as json")
-def status(json_output: bool) -> None:
+def status(field: str | None, json_output: bool) -> None:
     """
     Show a quick, local-only status report for this unit.
+
+    Provide FIELD (for example, identity:unit) to print only its value.
+    Field queries exit with code 1 for WARN or FAIL; use --json to inspect the status.
     """
-    from msgspec import to_builtins
     from pioreactor.cli.status_checks import collect_status_checks
     from pioreactor.cli.status_checks import worst_status
 
     checks = collect_status_checks()
 
+    if field is not None:
+        checks = [check for check in checks if check.name == field]
+        if not checks:
+            raise click.BadParameter(f"Unknown status field: {field}", param_hint="FIELD")
+
     if json_output:
+        import json
+
+        from msgspec import to_builtins
+
         click.echo(json.dumps({"status": worst_status(checks), "checks": to_builtins(checks)}))
+        if field is not None and checks[0].status != "OK":
+            raise click.exceptions.Exit(1)
+        return
+
+    if field is not None:
+        click.echo(checks[0].details)
+        if checks[0].status != "OK":
+            raise click.exceptions.Exit(1)
         return
 
     status_colors = {"OK": "green", "WARN": "yellow", "FAIL": "red"}
@@ -1239,6 +1298,8 @@ def cache() -> None:
 @cache.command(name="list", short_help="list local cache names")
 def list_caches() -> None:
     """Print sorted, unique cache names from persistent and intermittent storage."""
+    import sqlite3
+
     config = get_config()
     cache_names: set[str] = set()
     for storage in ("temporary_cache", "persistent_cache"):
@@ -1524,6 +1585,11 @@ def update_app(
         if p.stderr:
             logger.debug("Update step %s stderr: %s", index, p.stderr)
 
+    # The update target can be a branch or wheel path. This process still has the old module loaded.
+    from importlib.metadata import version as installed_version
+
+    if not whoami.is_testing_env():
+        version_installed = installed_version("pioreactor")
     logger.notice(f"Updated Pioreactor app to version {version_installed}.")
     # everything work? Let's publish to MQTT. This is a terrible hack, as monitor should do this.
     from pioreactor.pubsub import publish
@@ -1594,7 +1660,7 @@ def update_firmware(version: str | None) -> None:
     logger.info(f"Updated Pioreactor firmware to version {version_installed}.")
 
 
-if whoami.am_I_leader():
+if whoami.am_I_leader() or uses_local_mqtt_bridge():
 
     @pio.command(short_help="access the database's CLI")
     def db() -> None:
@@ -1614,10 +1680,17 @@ if whoami.am_I_leader():
     @click.option("--topic", "-t", default="pioreactor/#")
     def mqtt(topic: str) -> None:
         from pioreactor.config import config
+        from pioreactor.config import get_mqtt_connection
 
+        host, port, tls = get_mqtt_connection()
         with subprocess.Popen(
             [
                 "mosquitto_sub",
+                "-h",
+                host,
+                "-p",
+                str(port),
+                *(["--capath", "/etc/ssl/certs"] if tls else []),
                 "-v",
                 "-t",
                 topic,

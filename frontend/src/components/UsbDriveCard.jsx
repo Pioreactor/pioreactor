@@ -10,6 +10,7 @@ import CircularProgress from "@mui/material/CircularProgress";
 import Table from "@mui/material/Table";
 import TableBody from "@mui/material/TableBody";
 import TableCell from "@mui/material/TableCell";
+import TableContainer from "@mui/material/TableContainer";
 import TableHead from "@mui/material/TableHead";
 import TableRow from "@mui/material/TableRow";
 import Typography from "@mui/material/Typography";
@@ -261,7 +262,7 @@ export default function UsbDriveCard({unit}) {
             )}
 
             {usbRows.length > 0 && (
-              <Box sx={{mt: 1}}>
+              <TableContainer sx={{mt: 1}}>
                 <Table size="small">
                   <TableHead>
                     <TableRow>
@@ -291,7 +292,7 @@ export default function UsbDriveCard({unit}) {
                     ))}
                   </TableBody>
                 </Table>
-              </Box>
+              </TableContainer>
             )}
 
             {usbRows.some((partition) => partition.unsupported_reason) && (

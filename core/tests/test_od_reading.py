@@ -4,6 +4,7 @@ import signal as signal_module
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from queue import Queue
 from threading import Event
 from typing import Any
 
@@ -35,11 +36,13 @@ from pioreactor.config import temporary_config_change
 from pioreactor.config import temporary_config_changes
 from pioreactor.exc import JobPresentError
 from pioreactor.pubsub import collect_all_logs_of_level
+from pioreactor.pubsub import create_client
 from pioreactor.pubsub import subscribe
 from pioreactor.utils import local_intermittent_storage
 from pioreactor.utils import local_persistent_storage
 from pioreactor.utils.adcs import ADS1114_ADC
 from pioreactor.utils.adcs import ADS1115_ADC
+from pioreactor.utils.job_manager import JobManager
 from pioreactor.utils.od_fusion import compute_fused_od
 from pioreactor.utils.od_fusion import fit_fusion_model
 from pioreactor.utils.od_fusion import FUSION_ANGLES
@@ -844,7 +847,7 @@ def test_adc_overvoltage_safety_does_not_require_an_assigned_experiment(
     ]
     assert published == [
         (
-            "pioreactor/unit1/$experiment/monitor/flicker_led_with_error_code",
+            "pioreactor/unit1/$experiment/monitor/commands/blink_error",
             od_reading_module.error_codes.ADC_INPUT_TOO_HIGH,
         )
     ]
@@ -1454,7 +1457,10 @@ def test_calibration_simple_linear_calibration_positive_slope() -> None:
         with collect_all_logs_of_level("warning", unit=get_unit_name(), experiment=experiment) as bucket:
             voltage = 10.0
             assert od.calibration_transformer.models["2"](voltage) == max(cal.recorded_data["x"])
-            assert wait_for(lambda: any("Signal above" in log["message"] for log in bucket), timeout=3.0)
+            assert wait_for(
+                lambda: any("above the calibrated OD bound of 2" in log["message"] for log in bucket),
+                timeout=3.0,
+            )
 
 
 def test_calibration_simple_linear_calibration_negative_slope() -> None:
@@ -1493,14 +1499,16 @@ def test_calibration_simple_linear_calibration_negative_slope() -> None:
         with collect_all_logs_of_level(
             "warning",
             unit=get_unit_name(),
-            experiment="test_calibration_simple_linear_calibration_negative_slope",
+            experiment=experiment,
         ) as bucket:
             voltage = 12.0
             assert voltage > maximum_voltage
 
             assert od.calibration_transformer.models["2"](voltage) == 0.0
-            assert wait_for(lambda: len(bucket) > 0, timeout=3.0)
-            assert any("suggested" in log["message"] for log in bucket)
+            assert wait_for(
+                lambda: any("below the calibrated OD bound of 0" in log["message"] for log in bucket),
+                timeout=3.0,
+            )
 
 
 def test_calibration_simple_quadratic_calibration() -> None:
@@ -1636,6 +1644,39 @@ def test_estimator_intensity_mismatch_skips_od_fused_but_starts(
         ) as od:
             assert od.estimator_transformer.estimator is None
             assert od.record_from_adc() is not None
+
+
+@pytest.mark.parametrize("contents", [None, "estimator_name: [\n"])
+def test_unreadable_active_estimator_skips_od_fused_but_starts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, contents: str | None
+) -> None:
+    from pioreactor import estimators as estimators_module
+
+    monkeypatch.setattr(estimators_module, "ESTIMATOR_PATH", tmp_path)
+    if contents is not None:
+        (tmp_path / pt.OD_FUSED_DEVICE).mkdir()
+        (tmp_path / pt.OD_FUSED_DEVICE / "broken.yaml").write_text(contents, encoding="utf-8")
+
+    with local_persistent_storage("active_estimators") as c:
+        previous = c.get(pt.OD_FUSED_DEVICE)
+        c[pt.OD_FUSED_DEVICE] = "broken"
+    try:
+        with start_od_reading(
+            {"1": "45", "2": "90", "3": "135"},
+            interval=None,
+            fake_data=True,
+            experiment="test_unreadable_active_estimator_skips_od_fused_but_starts",
+            calibration=False,
+            estimator=True,
+        ) as od:
+            assert od.estimator_transformer.estimator is None
+            assert od.record_from_adc() is not None
+    finally:
+        with local_persistent_storage("active_estimators") as c:
+            if previous is None:
+                c.pop(pt.OD_FUSED_DEVICE)
+            else:
+                c[pt.OD_FUSED_DEVICE] = previous
 
 
 def test_non_numeric_ir_led_intensity_errors_before_hardware_setup(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2281,6 +2322,26 @@ def test_CachedCalibrationTransformer_with_real_calibration() -> None:
     assert abs(cal_transformer(float_to_od_readings_struct("2", 0.096)).ods["2"].od - 0.06) < 0.01
 
 
+def test_calibration_warning_reports_fitted_voltage_at_od_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    calibration = structs.OD600Calibration(
+        calibration_name="ypd",
+        calibrated_on_pioreactor_unit="pioxr04",
+        created_at=current_utc_datetime(),
+        curve_data_=structs.SplineFitData(knots=[0, 1.52], coefficients=[[-0.006294, 0.06349, 0, 0]]),
+        recorded_data={"x": [0, 1.52], "y": [0.000923, 0.098]},
+        ir_led_intensity=80,
+        angle="90",
+        pd_channel="2",
+    )
+    transformer = CachedCalibrationTransformer()
+    transformer.hydate_models(calibration)
+    warnings: list[str] = []
+    monkeypatch.setattr(transformer.logger, "warning", warnings.append)
+
+    assert transformer.models["2"](0.097) == 1.52
+    assert "above the calibrated OD bound of 1.52 (fitted voltage at this bound: 0.09021 V)" in warnings[0]
+
+
 def test_calibration_trims_to_voltage_extrema() -> None:
     # recorded voltages do not correspond to max/min ODs; ensure we clamp using the paired OD values
     calibration = structs.OD600Calibration(
@@ -2795,31 +2856,64 @@ def test_fused_od_is_cleared_when_estimator_returns_none(monkeypatch) -> None:
         ]
 
 
-def test_relative_intensity_topic_publishes_a_json_payload(monkeypatch) -> None:
-    experiment = "test_relative_intensity_topic_publishes_a_json_payload"
-
+def test_od_samples_are_live_only_and_aggregate_is_retained(monkeypatch: pytest.MonkeyPatch) -> None:
+    experiment = "test_od_samples_are_live_only_and_aggregate_is_retained"
+    root = f"pioreactor/{get_unit_name()}/{experiment}/od_reading"
+    diagnostic = "relative_intensity_of_ir_led"
+    live_settings = {diagnostic} | {
+        f"{prefix}{channel}" for prefix in ("od", "raw_od", "calibrated_od") for channel in range(1, 5)
+    }
     monkeypatch.setattr("pioreactor.background_jobs.od_reading.random.random", lambda: 0.0)
 
     with start_od_reading(
-        make_channels("45", "REF"),
+        make_channels("90", "REF"),
         interval=None,
         fake_data=True,
         experiment=experiment,
-        calibration=False,
+        calibration=_linear_od90_calibration("1"),
         estimator=False,
+        ir_led_intensity=90.0,
     ) as od_job:
-        assert od_job.published_settings["relative_intensity_of_ir_led"]["datatype"] == "json"
+        assert all(od_job.published_settings[name]["retain"] is False for name in live_settings)
+        messages: Queue[pt.MQTTMessage] = Queue()
+        subscribed = Event()
+        with create_client(
+            on_subscribe=lambda *_: subscribed.set(),
+            on_message=lambda _client, _userdata, msg: messages.put(msg),
+        ) as listener:
+            listener.subscribe([(f"{root}/{name}", 2) for name in live_settings])
+            assert subscribed.wait(2)
+            sample = od_job.record_from_adc()
+            assert sample is not None
+            readings = [messages.get(timeout=2) for _ in range(4)]
+            by_topic = {msg.topic: msg.payload for msg in readings}
+            assert (
+                decode(by_topic[f"{root}/calibrated_od1"], type=structs.CalibratedODReading)
+                == sample.ods["1"]
+            )
+            assert by_topic[f"{root}/od1"] == by_topic[f"{root}/calibrated_od1"]
+            assert decode(by_topic[f"{root}/raw_od1"], type=structs.RawODReading) == od_job.raw_od1
+            payload = decode(by_topic[f"{root}/{diagnostic}"])
+            assert diagnostic in payload and "timestamp" in payload
+            with JobManager() as jm:
+                assert decode(jm.get_setting_from_running_job("od_reading", diagnostic)) == payload
 
-        od_job.record_from_adc()
+            # Job state is published last on reconnect, after the job restores its retained settings.
+            state_topic = f"{root}/$state"
+            listener.subscribe(state_topic, qos=2)
+            state = messages.get(timeout=2)
+            assert state.topic == state_topic and state.retain
+            od_job.sub_client.disconnect()
+            od_job.sub_client.loop_stop()
+            od_job.sub_client.reconnect()
+            od_job.sub_client.loop_start()
+            state = messages.get(timeout=5)
+            assert state.topic == state_topic and not state.retain
 
-        msg = subscribe(
-            f"pioreactor/{get_unit_name()}/{experiment}/od_reading/relative_intensity_of_ir_led",
-            timeout=1.0,
-        )
-        assert msg is not None
-        payload = decode(msg.payload, type=dict[str, object])
-        assert "relative_intensity_of_ir_led" in payload
-        assert "timestamp" in payload
+        assert subscribe([f"{root}/{name}" for name in live_settings], timeout=0.5) is None
+        aggregate = subscribe(f"{root}/ods", timeout=2)
+        assert aggregate is not None and aggregate.retain
+        assert decode(aggregate.payload, type=structs.ODReadings) == sample
 
 
 def test_average_over_raw_pd_readings_uses_per_channel_counts() -> None:
@@ -2875,3 +2969,56 @@ def test_average_over_od_readings_uses_per_channel_counts() -> None:
 
     assert averaged.ods["1"].od == pytest.approx(3.0)
     assert averaged.ods["2"].od == pytest.approx(3.0)
+
+
+def _linear_od90_calibration(pd_channel: pt.PdChannel) -> structs.OD600Calibration:
+    return structs.OD600Calibration(
+        created_at=current_utc_datetime(),
+        curve_data_=_poly_curve([2.0, 0.0]),
+        calibration_name="linear",
+        ir_led_intensity=90.0,
+        angle="90",
+        recorded_data={"x": [0, 2], "y": [0, 4]},
+        pd_channel=pd_channel,
+        calibrated_on_pioreactor_unit=get_unit_name(),
+    )
+
+
+def test_start_od_reading_rejects_calibration_for_a_channel_now_at_another_angle() -> None:
+    # calibrated at 90° on channel 2, but channel 2 has since been configured as 45°.
+    with pytest.raises(exc.CalibrationError, match="now configured as 45"):
+        start_od_reading(
+            make_channels("REF", "45"),
+            interval=None,
+            fake_data=True,
+            experiment="test_start_od_reading_rejects_calibration_for_a_channel_now_at_another_angle",
+            unit=get_unit_name(),
+            calibration=_linear_od90_calibration("2"),
+            estimator=False,
+            ir_led_intensity=90.0,
+        )
+
+
+def test_start_od_reading_with_two_channels_at_the_same_angle_loads_calibration_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loaded_devices: list[str] = []
+
+    def fake_load_active_calibration(device: str) -> structs.OD600Calibration:
+        loaded_devices.append(device)
+        return _linear_od90_calibration("1")
+
+    monkeypatch.setattr("pioreactor.calibrations.load_active_calibration", fake_load_active_calibration)
+
+    with start_od_reading(
+        make_channels("90", "90"),
+        interval=None,
+        fake_data=True,
+        experiment="test_start_od_reading_with_two_channels_at_the_same_angle_loads_calibration_once",
+        unit=get_unit_name(),
+        calibration=True,
+        estimator=False,
+        ir_led_intensity=90.0,
+    ) as od:
+        assert loaded_devices == ["od90"]
+        assert list(od.calibration_transformer.models) == ["1"]

@@ -152,7 +152,7 @@ class GrowthRateCalculator(BackgroundJob):
             if self._use_fused_od
             else f"pioreactor/{unit}/{experiment}/od_reading/ods"
         )
-        self._dosing_topic = f"pioreactor/{unit}/{experiment}/dosing_events"
+        self._dosing_topic = f"pioreactor/{unit}/{experiment}/events/dosing"
         self._growth_rate_event_messages: Queue[pt.MQTTMessage] = Queue()
 
     def start_passive_listeners(self) -> None:
@@ -213,7 +213,6 @@ class GrowthRateCalculator(BackgroundJob):
         from grpredict import CultureGrowthEKF
         import numpy as np
 
-        self.logger.info("Initializing growth-rate filter from warmup observations.")
         observation_noise_covariance = self._create_obs_noise_covariance_from_warmup_observations(
             warmup_observations
         )
@@ -354,6 +353,7 @@ class GrowthRateCalculator(BackgroundJob):
     def _get_precomputed_normalization_factors(
         self, warmup_events: list[structs.ODReadings]
     ) -> dict[pt.PdChannel, float]:
+        from_cache = True
         try:
             od_normalization_factors = self._get_od_normalization_from_cache()
             if not od_normalization_factors:
@@ -362,21 +362,73 @@ class GrowthRateCalculator(BackgroundJob):
             warmup_channels = {channel for event in warmup_events for channel in event.ods}
             if warmup_channels and set(od_normalization_factors) != warmup_channels:
                 raise KeyError("Cached normalization statistics are for different PD channels.")
-            self.logger.debug("Loaded OD normalization factors from cache.")
+            self.logger.debug("Loaded OD normalization metrics from cache.")
         except KeyError:
-            self.logger.info("OD normalization factors not found in cache. Computing them now.")
+            from_cache = False
             od_normalization_factors, od_variances = self._compute_od_statistics_from_warmup_events(
                 warmup_events
             )
-            with local_persistent_storage("od_normalization_mean") as cache:
-                cache[self.experiment] = dumps(od_normalization_factors)
-            self.logger.debug("Cached OD normalization factors computed from warmup observations.")
             if any(v == 0.0 for v in od_variances.values()):
                 self.logger.error(
                     "OD variance is zero - this suggests that the OD sensor is not working properly, or a calibration is wrong."
                 )
 
+        invalid = {ch: value for ch, value in od_normalization_factors.items() if value <= 0}
+        if invalid:
+            source = "saved baseline" if from_cache else "warmup median"
+            values = " ".join(
+                f"Channel {ch}’s starting OD was {float(value)} ({source})." for ch, value in invalid.items()
+            )
+            context = self._describe_od_baseline_inputs(warmup_events, invalid)
+            recovery = (
+                f"Once readings are positive, run `pio run growth_rate_calculating clear_cache` on `{self.unit}` "
+                "and restart growth-rate calculation."
+                if from_cache
+                else "Restart growth-rate calculation once readings are positive."
+            )
+            raise ValueError(f"{values} {context} {recovery}")
+
+        if not from_cache:
+            with local_persistent_storage("od_normalization_mean") as cache:
+                cache[self.experiment] = dumps(od_normalization_factors)
+
         return od_normalization_factors
+
+    def _describe_od_baseline_inputs(
+        self, warmup_events: list[structs.ODReadings], invalid: dict[pt.PdChannel, float]
+    ) -> str:
+        if self._use_fused_od:
+            return "Check the fused OD readings and estimator logs for this warmup."
+
+        with local_persistent_storage("od_blank") as cache:
+            blanks = cast(dict[pt.PdChannel, float], cache.getjson(self.experiment, {}))
+
+        details = []
+        for channel in invalid:
+            names = sorted(
+                {
+                    reading.calibration_name
+                    for event in warmup_events
+                    for ch, reading in event.ods.items()
+                    if ch == channel and isinstance(reading, structs.CalibratedODReading)
+                }
+            )
+            if names:
+                calibrations = ", ".join(f"calibration `{name}`" for name in names)
+                details.append(
+                    f"Check channel {channel}’s raw voltage against {calibrations} used in this warmup."
+                )
+            elif channel in blanks:
+                details.append(
+                    f"The stored blank for channel {channel} is {blanks[channel]} V. "
+                    "Check the OD reading logs for below-blank warnings."
+                )
+            else:
+                details.append(
+                    f"Check the raw OD signal on channel {channel}. This warmup used uncalibrated readings "
+                    "and this channel has no stored experiment blank."
+                )
+        return " ".join(details)
 
     def _get_od_normalization_from_cache(self) -> dict[pt.PdChannel, float]:
         with local_persistent_storage("od_normalization_mean") as cache:
@@ -386,19 +438,10 @@ class GrowthRateCalculator(BackgroundJob):
         return tuple(sorted(self.od_normalization_factors, reverse=True))
 
     def scale_raw_observations(self, od_readings: structs.ODReadings) -> dict[pt.PdChannel, float]:
-        zero_reference_channels = [
-            channel
-            for channel in self._ordered_pd_channels()
-            if self.od_normalization_factors[channel] <= 0.0
-        ]
-        if zero_reference_channels:
-            raise ValueError(
-                f"Non-positive OD normalization factor(s) for channel(s) {zero_reference_channels}: {self.od_normalization_factors}"
-            )
-
+        ordered_channels = self._ordered_pd_channels()
         scaled_signals = {
             channel: od_readings.ods[channel].od / self.od_normalization_factors[channel]
-            for channel in self._ordered_pd_channels()
+            for channel in ordered_channels
         }
 
         if any(v <= 0.0 for v in scaled_signals.values()):
@@ -469,15 +512,13 @@ class GrowthRateCalculator(BackgroundJob):
             return
 
         self.logger.debug(f"Collected {len(warmup_events)} warmup OD observations.")
-        self.od_normalization_factors = self._get_precomputed_normalization_factors(warmup_events)
-        self.logger.debug(f"od_normalization_mean={self.od_normalization_factors}")
-
         try:
-            self.logger.debug("Replaying warmup OD observations into the live stream.")
+            self.od_normalization_factors = self._get_precomputed_normalization_factors(warmup_events)
+            self.logger.debug(f"od_normalization_mean={self.od_normalization_factors}")
             warmup_observations = [self.scale_raw_observations(event) for event in warmup_events]
             self.logger.debug(f"Warmup OD observations: {warmup_observations}")
         except ValueError as error:
-            self.logger.error(f"Error processing warmup OD readings: {error}", exc_info=True)
+            self.logger.error(str(error), exc_info=True)
             raise
         self.ekf = self._initialize_extended_kalman_filter(warmup_observations)
 

@@ -26,7 +26,6 @@ const WINDOWS = [
 
 function evaluateTransformation(expression) {
   try {
-    // eslint-disable-next-line no-new-func
     const fn = new Function(`return (${expression || "(y) => y"});`)();
     return typeof fn === "function" ? fn : (y) => y;
   } catch (_error) {
@@ -137,7 +136,7 @@ export default function Charts({ tabs = null }) {
           key={`${chart.chart_key}-${experiment}-${lookbackHours}`}
           chart={chart}
           experiment={experiment}
-          startMs={parseUtc(experimentMetadata?.created_at || new Date().toISOString())}
+          startMs={parseUtc(experimentMetadata?.started_at ?? experimentMetadata?.created_at ?? new Date().toISOString())}
           lookbackHours={lookbackHours}
         />
       )}

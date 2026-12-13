@@ -4,6 +4,9 @@ import sys
 
 import numpy as np
 import pytest
+from hypothesis import given
+from hypothesis import settings
+from hypothesis import strategies as st
 from pioreactor import structs
 from pioreactor.utils.polys import poly_eval
 from pioreactor.utils.polys import poly_fit
@@ -14,6 +17,18 @@ def test_poly_eval_matches_numpy() -> None:
     coef = [2.0, -3.0, 1.0]
     x = 1.5
     assert poly_eval(structs.PolyFitCoefficients(coefficients=coef), x) == pytest.approx(np.polyval(coef, x))
+
+
+@settings(max_examples=100)
+@given(
+    coefficients=st.lists(
+        st.floats(-100, 100, allow_nan=False, allow_infinity=False), min_size=1, max_size=6
+    ),
+    x=st.floats(-10, 10, allow_nan=False, allow_infinity=False),
+)
+def test_property_poly_eval_matches_numpy(coefficients: list[float], x: float) -> None:
+    curve = structs.PolyFitCoefficients(coefficients=coefficients)
+    assert poly_eval(curve, x) == pytest.approx(float(np.polyval(coefficients, x)), rel=1e-12, abs=1e-12)
 
 
 def test_poly_fit_matches_numpy() -> None:
@@ -37,12 +52,19 @@ def test_poly_solve_matches_numpy_roots(y: float) -> None:
     assert coef == [1.0, 0.0, -4.0]
 
 
-def test_poly_solve_real_root_tolerance_scales_with_root_magnitude(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(np, "roots", lambda _: np.array([complex(1e9, 5e-2), complex(2.0, 5e-9)]))
-
-    roots = poly_solve(structs.PolyFitCoefficients(coefficients=[1.0, 0.0, 1.0]), 0.0)
-
-    assert roots == [1e9]
+@pytest.mark.parametrize("scale", [1.0, 1e9])
+def test_poly_solve_distinguishes_close_real_roots_from_complex_pairs(scale: float) -> None:
+    gap = 1e-5 * scale
+    # (x + scale) * ((x - scale)**2 + offset). The sign of offset determines
+    # whether the two roots near scale are real or complex conjugates.
+    for offset, expected in (
+        (gap**2, [-scale]),
+        (-(gap**2), [-scale, scale - gap, scale + gap]),
+    ):
+        curve = structs.PolyFitCoefficients(
+            coefficients=[1.0, -scale, offset - scale**2, scale * (scale**2 + offset)]
+        )
+        assert poly_solve(curve, 0.0) == pytest.approx(expected, rel=1e-8)
 
 
 def test_poly_fit_rejects_bad_inputs() -> None:

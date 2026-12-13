@@ -13,7 +13,11 @@ export const LogTableCell = styled(TableCell, {
     level === "WARNING" ? WARNING_COLOR :
     level === "NOTICE" ? NOTICE_COLOR : "inherit",
   whiteSpace: "normal",
+  overflowWrap: "anywhere",
   "&.MuiTableCell-head": { backgroundColor: uiColors.surface },
 }));
 
 export const LogTimeTableCell = styled(LogTableCell)({ whiteSpace: "pre" });
+
+// Sources are short job names; keep them on one line instead of letting long messages squeeze them.
+export const LogSourceTableCell = styled(LogTableCell)({ whiteSpace: "nowrap" });

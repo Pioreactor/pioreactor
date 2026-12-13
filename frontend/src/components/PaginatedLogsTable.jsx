@@ -1,14 +1,18 @@
 import { ZebraTableRow } from "./TableRows";
-import { LogTableCell as StyledTableCell, LogTimeTableCell as StyledTimeTableCell } from "./LogTableCells";
+import { LogTableCell as StyledTableCell, LogTimeTableCell as StyledTimeTableCell, LogSourceTableCell as StyledSourceTableCell } from "./LogTableCells";
 import { uiColors } from "../theme/colors";
-import React, { useState, useEffect, useMemo, useEffectEvent } from 'react';
+import { memo, useRef, useCallback, useState, useEffect, useMemo, useEffectEvent } from 'react';
 import { useMQTT } from '../providers/MQTTContext'; // Import the useMQTT hook
 import dayjs from 'dayjs';
 import utc from 'dayjs/plugin/utc';
 import Button from "@mui/material/Button";
+import Alert from "@mui/material/Alert";
+import EmptyState from "./EmptyState";
+import LoadingState from "./LoadingState";
 import Card from '@mui/material/Card';
 import CardContent from '@mui/material/CardContent';
 import Box from '@mui/material/Box';
+import Typography from '@mui/material/Typography';
 import Table from '@mui/material/Table';
 import TableBody from '@mui/material/TableBody';
 import FormControlLabel from '@mui/material/FormControlLabel';
@@ -47,6 +51,7 @@ const getLiveLogTopics = (pioreactorUnit, experiment, logLevel) => {
   );
 };
 const HIGHLIGHTABLE_CHIP_SX = {
+  maxWidth: "none",
   userSelect: "text",
   WebkitUserSelect: "text",
   "& .MuiChip-icon": {
@@ -67,10 +72,40 @@ const EMPTY_STATE_ILLUSTRATIONS = [
   "/static/svgs/bacteria-three-bacillus-touching.svg",
 ];
 
+const LogRow = memo(function LogRow({ log, unitLabel, experiment, clusterUnits }) {
+  const unit = log.pioreactor_unit;
+  // An explicit input format rejects timestamps without milliseconds when customParseFormat is loaded.
+  const localTime = dayjs.utc(log.timestamp).local().format('YYYY-MM-DD HH:mm:ss');
+
+  return (
+    <ZebraTableRow>
+      <StyledTimeTableCell level={log.level}>{localTime}</StyledTimeTableCell>
+      <StyledTableCell level={log.level}>
+        <Chip
+          size="small"
+          icon={<PioreactorIcon/>}
+          label={unitLabel ? `${unitLabel} / ${unit}` : unit}
+          clickable
+          component={Link}
+          to={"/pioreactors/" + unit}
+          data-pioreactor-unit={unit}
+          sx={HIGHLIGHTABLE_CHIP_SX}
+        />
+      </StyledTableCell>
+      <StyledSourceTableCell level={log.level}>{log.task.replace(/_/g, ' ')}</StyledSourceTableCell>
+      <StyledTableCell level={log.level}>
+        <LogMessage message={log.message} units={clusterUnits} experiment={experiment} unit={unit} />
+      </StyledTableCell>
+    </ZebraTableRow>
+  );
+});
+
 function PaginatedLogTable({pioreactorUnit, experiment, relabelMap, logLevel }) {
   const [listOfLogs, setListOfLogs] = useState([]);
   const [skip, setSkip] = useState(0); // Tracks the number of logs already loaded
-  const [loading, setLoading] = useState(false); // Tracks if the logs are currently loading
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const request = useRef(null);
   const [onlyAssignedLogs, setOnlyAssignedLogs] = useState(true);
   const emptyStateIllustration = useMemo(() => {
     const randomIndex = Math.floor(Math.random() * EMPTY_STATE_ILLUSTRATIONS.length);
@@ -93,61 +128,41 @@ function PaginatedLogTable({pioreactorUnit, experiment, relabelMap, logLevel }) 
     }
   }
 
-  useEffect(() => {
-    const getData = async () => {
-      if (!experiment) return;
-      setLoading(true);
-      try {
-        const response = await fetch(getAPIURL(pioreactorUnit, onlyAssignedLogs, experiment) + "?min_level=" + logLevel);
-        const logs = await response.json();
-        setListOfLogs(
-          logs.map((log, index) => ({
-            ...log,
-            key: `${log.timestamp}-${log.pioreactor_unit}-${log.level}-${log.message}-${index}`,
-          }))
-        );
-        setSkip(logs.length); // Set the initial skip value
-      } catch (error) {
-        console.error("Failed to fetch logs:", error);
-      } finally {
-        setLoading(false);
-      }
-    };
+  const endpoint = experiment ? getAPIURL(pioreactorUnit, onlyAssignedLogs, experiment) : null;
 
-    setSkip(0)
-    getData();
-
-  }, [experiment, pioreactorUnit, onlyAssignedLogs, logLevel]);
-
-  const loadMoreLogs = async () => {
+  const loadLogs = useCallback(async (offset) => {
+    if (!endpoint) return;
+    const controller = new AbortController();
+    request.current = controller;
     setLoading(true);
+    setError("");
     try {
-      const response = await fetch(`${getAPIURL(pioreactorUnit, onlyAssignedLogs, experiment)}?skip=${skip}&min_level=${logLevel}`);
+      const pagination = offset ? `skip=${offset}&` : "";
+      const response = await fetch(`${endpoint}?${pagination}min_level=${logLevel}`, { signal: controller.signal });
+      if (!response.ok) throw new Error(response.statusText);
       const logs = await response.json();
-      if (logs.length > 0) {
-        setListOfLogs((prevLogs) => [
-          ...prevLogs,
-          ...logs.map((log, index) => ({
-            ...log,
-            key: `${log.timestamp}-${log.pioreactor_unit}-${log.level}-${log.message}-${index}`,
-          })),
-        ]);
-        setSkip((prevSkip) => prevSkip + logs.length);
+      if (controller.signal.aborted) return;
+      const rows = logs.map((log, index) => ({
+        ...log,
+        key: `${log.timestamp}-${log.pioreactor_unit}-${log.level}-${log.message}-${offset + index}`,
+      }));
+      setListOfLogs(current => offset ? [...current, ...rows] : rows);
+      setSkip(offset + rows.length);
+    } catch {
+      if (!controller.signal.aborted) {
+        setError(offset ? "Could not load older logs." : "Could not load logs.");
       }
-    } catch (error) {
-      console.error("Failed to load more logs:", error);
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
-  };
+  }, [endpoint, logLevel]);
 
-  const toTimestampObject = (timestamp) => {
-    // Parse ISO 8601 without a format string: when customParseFormat is loaded, a format
-    // makes parsing strict and rejects dayjs objects and timestamps without milliseconds.
-    return dayjs.utc(timestamp);
-  };
-
-
+  useEffect(() => {
+    setListOfLogs([]);
+    setSkip(0);
+    loadLogs(0);
+    return () => request.current?.abort();
+  }, [loadLogs]);
 
   const onLiveLogMessage = useEffectEvent((topic, message, _packet) => {
     if (!message || !topic) return;
@@ -158,7 +173,7 @@ function PaginatedLogTable({pioreactorUnit, experiment, relabelMap, logLevel }) 
     setListOfLogs((currentLogs) =>
       [
         {
-          timestamp: toTimestampObject(payload.timestamp),
+          timestamp: dayjs.utc(payload.timestamp),
           pioreactor_unit: unit,
           experiment: topic.toString().split('/')[2],
           message: String(payload.message),
@@ -188,18 +203,11 @@ function PaginatedLogTable({pioreactorUnit, experiment, relabelMap, logLevel }) 
     setOnlyAssignedLogs(!event.target.checked)
   }
 
-  const relabelUnit = (unit) => {
-    return relabelMap && relabelMap[unit] ? `${relabelMap[unit]} / ${unit}` : unit;
-  };
-
-  const timestampCell = (timestamp) => {
-    const ts = toTimestampObject(timestamp);
-    const localTs = ts.local();
-    return localTs.format('YYYY-MM-DD HH:mm:ss');
-  };
-
   const hasLogs = listOfLogs.length > 0;
-  const showEmptyState = !hasLogs && !loading;
+  if (!experiment) {
+    return <EmptyState><Link to="/experiments">Select an experiment</Link> to view its logs.</EmptyState>;
+  }
+  const showEmptyState = !hasLogs && !loading && !error;
 
   return (
     <>
@@ -207,7 +215,7 @@ function PaginatedLogTable({pioreactorUnit, experiment, relabelMap, logLevel }) 
         <CardContent sx={{ width: "100%" }}>
           {hasLogs ? (
             <TableContainer sx={{ maxHeight: "500px", minHeight: "200px", width: "100%", overflowY: "auto", overflowX: 'auto', }}>
-              <Table sx={{tableLayout: { xs: 'auto', lg: 'fixed' }, minWidth: 600}} stickyHeader size="small" aria-label="log table">
+              <Table sx={{ minWidth: 600 }} stickyHeader size="small" aria-label="log table">
                 <colgroup>
                   <Box component="col" sx={{width:'15%'}}/>
                   <Box component="col" sx={{width:'10%'}}/>
@@ -224,27 +232,13 @@ function PaginatedLogTable({pioreactorUnit, experiment, relabelMap, logLevel }) 
                 </TableHead>
                 <TableBody>
                   {listOfLogs.map((log) => (
-                    <ZebraTableRow key={log.key}>
-                      <StyledTimeTableCell level={log.level}>
-                        {timestampCell(log.timestamp)}
-                      </StyledTimeTableCell>
-                      <StyledTableCell level={log.level}>
-                        <Chip
-                          size="small"
-                          icon={<PioreactorIcon/>}
-                          label={relabelUnit(log.pioreactor_unit)}
-                          clickable
-                          component={Link}
-                          to={"/pioreactors/" + log.pioreactor_unit}
-                          data-pioreactor-unit={log.pioreactor_unit}
-                          sx={HIGHLIGHTABLE_CHIP_SX}
-                        />
-                      </StyledTableCell>
-                      <StyledTableCell level={log.level}>{log.task.replace(/_/g, ' ')}</StyledTableCell>
-                      <StyledTableCell level={log.level}>
-                        <LogMessage message={log.message} units={clusterUnits} experiment={log.experiment ?? experiment} unit={log.pioreactor_unit} />
-                      </StyledTableCell>
-                    </ZebraTableRow>
+                    <LogRow
+                      key={log.key}
+                      log={log}
+                      unitLabel={relabelMap?.[log.pioreactor_unit]}
+                      experiment={log.experiment ?? experiment}
+                      clusterUnits={clusterUnits}
+                    />
                   ))}
                 </TableBody>
               </Table>
@@ -252,17 +246,26 @@ function PaginatedLogTable({pioreactorUnit, experiment, relabelMap, logLevel }) 
           ) : showEmptyState ? (
             <Box sx={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", minHeight: "350px", gap: 2, textAlign: "center" }}>
               <Box component="img" src={emptyStateIllustration} alt="No logs illustration" sx={{ maxWidth: "350px", width: "100%", opacity: 0.8 }} />
-              <Box sx={{ color: "text.secondary", fontSize: "14px" }}>
+              <Typography variant="body2" component="p" color="text.secondary">
                 No logs yet. They will appear here once your Pioreactor starts reporting activity.
-              </Box>
+              </Typography>
             </Box>
-          ) : (
-            <Box sx={{ minHeight: "350px" }} />
+          ) : loading ? (
+            <Box sx={{ minHeight: 350, display: "grid", placeItems: "center" }}>
+              <LoadingState label="Loading logs" />
+            </Box>
+          ) : null}
+          {error && (
+            <Alert
+              severity="error"
+              action={<Button color="inherit" size="small" onClick={() => loadLogs(skip)}>Retry</Button>}
+            >
+              {error}
+            </Alert>
           )}
-          <Box sx={{ display: "flex", justifyContent: "space-between", mt: 2 }}>
-            <Box sx={{width: 300}}/>
-            <Button onClick={loadMoreLogs} disabled={loading || (skip % 50 !== 0) || (skip === 0) }>
-              {loading ? "Loading..." : "Load older logs"}
+          <Box sx={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 1, mt: 2 }}>
+            <Button onClick={() => loadLogs(skip)} disabled={!!error || loading || (skip % 50 !== 0) || (skip === 0) }>
+              {loading && skip > 0 ? "Loading..." : "Load older logs"}
             </Button>
             <FormControlLabel
               checked={!onlyAssignedLogs}

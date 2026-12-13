@@ -255,7 +255,10 @@ export default function CalibrationSession({ protocol, sessionId: resumeId, onCl
     setError(null);
     try {
       // Steps run as a task on the unit (202), since they can wait minutes on hardware.
-      const reply = await unitApi(`/calibrations/sessions/${enc(sessionId)}/inputs`, { method: "POST", body: { inputs } });
+      const reply = await unitApi(`/calibrations/sessions/${enc(sessionId)}/inputs`, {
+        method: "POST",
+        body: { inputs, expected_step_id: step.step_id },
+      });
       apply(reply?.result_url_path ? await waitForTask(reply.result_url_path) : reply);
     } catch (err) {
       setError(err.message);

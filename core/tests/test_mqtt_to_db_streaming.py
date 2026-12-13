@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 import sqlite3
+from collections.abc import Iterator
+from contextlib import closing
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
@@ -11,8 +13,10 @@ import pytest
 from msgspec.json import encode
 from pioreactor import structs
 from pioreactor.automations import temperature  # noqa: F401
+from pioreactor.automations.base import AutomationJob
 from pioreactor.background_jobs.base import BackgroundJob
 from pioreactor.config import config
+from pioreactor.config import temporary_config_change
 from pioreactor.pubsub import collect_all_logs_of_level
 from pioreactor.pubsub import publish
 from pioreactor.utils import local_intermittent_storage
@@ -49,14 +53,54 @@ def test_pwm_channels_parse_without_leader_hardware_or_model(
     }
 
 
-def seed_experiment(cursor: sqlite3.Cursor, experiment: str) -> None:
+@pytest.fixture
+def streaming_database(
+    tmp_path: Path, request: pytest.FixtureRequest
+) -> Iterator[tuple[sqlite3.Cursor, str]]:
+    database = tmp_path / "pioreactor.sqlite"
+    experiment = request.node.name
+    with (
+        temporary_config_change(config, "storage", "database", str(database)),
+        closing(sqlite3.connect(database, autocommit=True)) as connection,
+    ):
+        connection.executescript((SHARED_SQL_DIR / "create_tables.sql").read_text())
+        connection.executescript((SHARED_SQL_DIR / "create_triggers.sql").read_text())
+        connection.execute(
+            "INSERT INTO experiments (experiment, created_at, started_at) VALUES (?1, ?2, ?2)",
+            (experiment, current_utc_datetime().isoformat()),
+        )
+        yield connection.cursor(), experiment
+
+
+def test_activity_triggers_merge_readings_without_rowid(
+    streaming_database: tuple[sqlite3.Cursor, str],
+) -> None:
+    cursor, experiment = streaming_database
+    assert cursor.execute(
+        "SELECT wr FROM pragma_table_list WHERE name = 'pioreactor_unit_activity_data'"
+    ).fetchone() == (1,)
+
+    key = (experiment, "unit-a", "2026-01-01T12:00:00.000Z")
     cursor.execute(
-        "INSERT OR IGNORE INTO experiments (experiment, created_at) VALUES (?, ?)",
-        (experiment, current_utc_datetime().isoformat()),
+        "INSERT INTO temperature_readings (experiment, pioreactor_unit, timestamp, temperature_c) "
+        "VALUES (?, ?, ?, 25.0)",
+        key,
+    )
+    cursor.execute(
+        "INSERT INTO growth_rates (experiment, pioreactor_unit, timestamp, rate) VALUES (?, ?, ?, 0.1)",
+        key,
     )
 
+    assert cursor.execute(
+        "SELECT temperature_c, growth_rate FROM pioreactor_unit_activity_data"
+    ).fetchall() == [(25.0, 0.1)]
 
-def test_start_passive_listeners_resubscribes_to_database_topics() -> None:
+
+@pytest.mark.parametrize("leader", [True, False])
+def test_start_passive_listeners_resubscribes_to_database_topics(
+    monkeypatch: pytest.MonkeyPatch, leader: bool
+) -> None:
+    monkeypatch.setattr(m2db, "am_I_leader", lambda: leader)
     topic = "pioreactor/+/+/od_reading/od2"
     client = FakeMQTTClient()
     job = object.__new__(m2db.MqttToDBStreamer)
@@ -70,7 +114,8 @@ def test_start_passive_listeners_resubscribes_to_database_topics() -> None:
     job.start_passive_listeners()
     job.start_passive_listeners()
 
-    assert client.subscriptions == [topic, topic]
+    expected = ["pioreactor/+/$experiment/monitor/versions", topic] if leader else [topic]
+    assert client.subscriptions == expected * 2
 
 
 def test_testing_data_is_filtered() -> None:
@@ -110,67 +155,20 @@ def test_testing_data_is_filtered() -> None:
         assert len(bucket) == 0
 
 
-def test_updated_heater_dc() -> None:
-    unit = get_unit_name()
-    exp = "test_updated_heater_dc"
-    connection = sqlite3.connect(config["storage"]["database"])
-    cursor = connection.cursor()
-
-    cursor.executescript("DROP TABLE IF EXISTS temperature_automation_events;")
-    cursor.executescript((SHARED_SQL_DIR / "create_tables.sql").read_text())
-    seed_experiment(cursor, "test")
-
-    connection.commit()
-
-    parsers = [
-        m2db.TopicToParserToTable(
-            "pioreactor/+/+/temperature_automation/latest_event",
-            m2db.parse_automation_event,
-            "temperature_automation_events",
-        ),
-    ]
-
-    with m2db.MqttToDBStreamer(unit, exp, parsers):
-        sleep(1)
-        publish(
-            f"pioreactor/{unit}/test/temperature_automation/latest_event",
-            '{"event_name":"UpdatedHeaterDC","message":"delta_dc=3.28125","data":{"current_dc":null,"delta_dc":3.28125},"timestamp":"2026-01-01T12:00:00.000Z"}',
-        )
-        assert wait_for(
-            lambda: cursor.execute(
-                "SELECT COUNT(*) FROM temperature_automation_events WHERE pioreactor_unit=?", (unit,)
-            ).fetchone()[0]
-            == 1
-        )
-
-    cursor.execute("SELECT timestamp FROM temperature_automation_events WHERE pioreactor_unit=?", (unit,))
-    results = cursor.fetchall()
-    assert results == [("2026-01-01T12:00:00.000Z",)]
-
-
-def test_dosing_events_land_in_db() -> None:
+def test_dosing_and_led_change_events_land_in_db(
+    streaming_database: tuple[sqlite3.Cursor, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pioreactor.actions.led_intensity import led_intensity
     from pioreactor.actions.pump import add_media
 
     unit = get_unit_name()
-    exp = "test_dosing_events_land_in_db"
-    connection = sqlite3.connect(config["storage"]["database"])
-    cursor = connection.cursor()
+    cursor, exp = streaming_database
 
-    cursor.executescript("DROP TABLE IF EXISTS dosing_events;")
-    cursor.executescript("DROP TRIGGER IF EXISTS update_pioreactor_unit_activity_data_from_dosing_events;")
-    cursor.executescript((SHARED_SQL_DIR / "create_tables.sql").read_text())
-    cursor.executescript((SHARED_SQL_DIR / "create_triggers.sql").read_text())
-    seed_experiment(cursor, exp)
-
-    connection.commit()
-
-    parsers = [
-        m2db.TopicToParserToTable("pioreactor/+/+/dosing_events", m2db.parse_dosing_events, "dosing_events"),
-    ]
-
-    with m2db.MqttToDBStreamer(unit, exp, parsers) as job:
+    monkeypatch.setattr(m2db, "source_to_sinks", [])
+    with m2db.start_mqtt_to_db_streaming() as job:
 
         sleep(1)
+        assert led_intensity({"A": 25.0}, unit=unit, experiment=exp, source_of_event="test_suite")
         add_media(
             unit,
             exp,
@@ -189,16 +187,51 @@ def test_dosing_events_land_in_db() -> None:
             logger=job.logger,
             mqtt_client=job.pub_client,
         )
+        # add_media publishes progress events while dosing, so the event count is timing-dependent.
         assert wait_for(
-            lambda: cursor.execute(
-                "SELECT COUNT(*) FROM dosing_events WHERE pioreactor_unit=?", (unit,)
-            ).fetchone()[0]
-            == 2
+            lambda: (
+                cursor.execute(
+                    "SELECT SUM(volume_change_ml) FROM dosing_events WHERE pioreactor_unit=? AND experiment=?",
+                    (unit, exp),
+                ).fetchone()[0]
+                or 0.0
+            )
+            == pytest.approx(1.0)
         )
 
-    cursor.execute("SELECT * FROM dosing_events WHERE pioreactor_unit=?", (unit,))
+    cursor.execute("SELECT event FROM dosing_events WHERE pioreactor_unit=? AND experiment=?", (unit, exp))
     results = cursor.fetchall()
-    assert len(results) == 2
+    assert results and all(event == "add_media" for (event,) in results)
+    assert cursor.execute(
+        "SELECT channel, intensity, source_of_event FROM led_change_events WHERE pioreactor_unit=? AND experiment=?",
+        (unit, exp),
+    ).fetchall() == [("A", 25.0, "test_suite")]
+
+
+@pytest.mark.parametrize("family", ["dosing", "led", "temperature"])
+def test_automation_events_and_settings_changes_land_in_family_history(
+    family: str, streaming_database: tuple[sqlite3.Cursor, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class DemoAutomation(AutomationJob):
+        job_name = f"{family}_automation"
+        automation_name = "demo"
+        published_settings = {"target": {"datatype": "float", "settable": True}}
+
+    cursor, experiment = streaming_database
+    monkeypatch.setattr(m2db, "source_to_sinks", [])
+    with (
+        m2db.start_mqtt_to_db_streaming(),
+        DemoAutomation(unit=get_unit_name(), experiment=experiment) as job,
+    ):
+        job.target = 1.5
+        job.run_once()
+        assert wait_for(
+            lambda: cursor.execute(f"SELECT event_name FROM {family}_automation_events").fetchall()
+            == [("NoEvent",)]
+        )
+        assert cursor.execute(f"SELECT automation_name FROM {family}_automation_settings").fetchall() == [
+            ("demo",)
+        ]
 
 
 def test_parse_dosing_events_normalizes_timestamp_for_text_comparison() -> None:
@@ -220,23 +253,14 @@ def test_parse_dosing_events_normalizes_timestamp_for_text_comparison() -> None:
         )
     )
 
-    row = m2db.parse_dosing_events("pioreactor/unit/experiment/dosing_events", payload)
+    row = m2db.parse_dosing_events("pioreactor/unit/experiment/events/dosing", payload)
 
     assert row["timestamp"] == "2026-01-01T17:00:00.123Z"
 
 
-def test_bioreactor_topics_land_in_db() -> None:
+def test_bioreactor_topics_land_in_db(streaming_database: tuple[sqlite3.Cursor, str]) -> None:
     unit = get_unit_name()
-    exp = "test_bioreactor_topics_land_in_db"
-    connection = sqlite3.connect(config["storage"]["database"])
-    cursor = connection.cursor()
-
-    cursor.executescript("DROP TABLE IF EXISTS liquid_volumes;")
-    cursor.executescript("DROP TABLE IF EXISTS alt_media_fractions;")
-    cursor.executescript((SHARED_SQL_DIR / "create_tables.sql").read_text())
-    seed_experiment(cursor, exp)
-
-    connection.commit()
+    cursor, exp = streaming_database
 
     parsers = [
         m2db.TopicToParserToTable(
@@ -418,3 +442,27 @@ def test_database_write_error_stats_reset() -> None:
     with local_intermittent_storage("mqtt_to_db_streaming") as cache:
         assert cache.get("database_write_errors_in_last_60s") == 0
         assert cache.get("latest_database_write_error") is None
+
+
+def test_worker_software_version(
+    streaming_database: tuple[sqlite3.Cursor, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cursor, _ = streaming_database
+    monkeypatch.setattr(m2db, "source_to_sinks", [])
+    topic = "pioreactor/history-test/$experiment/monitor/versions"
+
+    cursor.execute("INSERT INTO workers (pioreactor_unit, added_at) VALUES ('history-test', '2026-01-01')")
+
+    def version() -> str | None:
+        return cursor.execute(
+            "SELECT software_version FROM workers WHERE pioreactor_unit = 'history-test'"
+        ).fetchone()[0]
+
+    try:
+        publish(topic, encode({"app": "26.1"}), retain=True)
+        with m2db.start_mqtt_to_db_streaming():
+            assert wait_for(lambda: version() == "26.1")
+            publish(topic, encode({"app": "26.2"}), retain=True)
+            assert wait_for(lambda: version() == "26.2")
+    finally:
+        publish(topic, None, retain=True)

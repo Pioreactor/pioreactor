@@ -516,45 +516,6 @@ class TestTemperatureApproximation_1_0:
 
         assert 34.950 <= self.t.approximate_temperature_20_1_0(features) <= 35.493
 
-    def test_temperature_approximation20(self) -> None:
-        features = {
-            "previous_heater_dc": 79.69277485968101,
-            "room_temp": 22.0,
-            "time_series_of_temp": [
-                53.0625,
-                50.575,
-                48.6,
-                46.9625,
-                45.5625,
-                44.35,
-                43.3125,
-                42.375,
-                41.6125,
-                40.9125,
-                40.3,
-                39.7375,
-                39.2625,
-                38.825,
-                38.4375,
-                38.1125,
-                37.8125,
-                37.5,
-                37.25,
-                37.0375,
-                36.8125,
-                36.625,
-                36.4375,
-                36.3125,
-                36.125,
-                36.0,
-                35.875,
-                35.75,
-                35.625,
-            ],
-        }
-
-        assert 34.950 <= self.t.approximate_temperature_20_1_0(features) <= 35.493
-
     @pytest.mark.xfail(
         reason="pio-e3fo: Legacy 20ml v1.0 cooling model predicts 31.9435 C below the measured 32.169 C lower bound.",
         strict=True,

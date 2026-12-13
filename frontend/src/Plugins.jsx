@@ -1,3 +1,4 @@
+import useDocumentTitle from "./hooks/useDocumentTitle";
 import { uiColors } from "./theme/colors";
 import React from "react";
 import UnderlineSpan from "./components/UnderlineSpan";
@@ -16,33 +17,45 @@ import List from "@mui/material/List";
 import ListItem from "@mui/material/ListItem";
 import Avatar from "@mui/material/Avatar";
 import ListItemAvatar from "@mui/material/ListItemAvatar";
-import ListItemSecondaryAction from "@mui/material/ListItemSecondaryAction";
 import ListItemText from "@mui/material/ListItemText";
 import DeleteIcon from "@mui/icons-material/DeleteOutlined";
+import DownloadIcon from "@mui/icons-material/Download";
 import CircularProgress from "@mui/material/CircularProgress";
 import { Link, useParams, useNavigate } from "react-router";
 import { fetchTaskResult, getUnitTaskResult } from "./utils/tasks";
+import { byUnit, sortNatural } from "./utils/naturalSort";
 import { styled } from "@mui/material/styles";
 import PioreactorsIcon from "./components/PioreactorsIcon";
 import PluginIcon from "./components/PluginIcon";
+import { textIcon } from "./theme";
 
 const BROADCAST_TARGET = "$broadcast";
-const PLUGIN_ROW_CONTENT_INSET = "2%";
-const PLUGIN_ROW_ACTION_SX = {
-  display: { xs: "contents", md: "block" },
-  right: { md: `calc(${PLUGIN_ROW_CONTENT_INSET} + 16px)` },
-};
-const textIcon = { verticalAlign: "middle", margin: "0px 3px" };
+const PluginActions = styled(Box)(({ theme }) => ({
+  display: "flex",
+  flexWrap: "wrap",
+  alignItems: "center",
+  gap: theme.spacing(1),
+  gridColumn: "1 / -1",
+  [theme.breakpoints.up("sm")]: {
+    gridColumn: "auto",
+    justifyContent: "flex-end",
+  },
+}));
 
-const ListItemStyled = styled(ListItem)(() => ({
+const ListItemStyled = styled(ListItem)(({ theme }) => ({
+  display: "grid",
+  gridTemplateColumns: "auto minmax(0, 1fr)",
+  overflowWrap: "anywhere",
+  [theme.breakpoints.up("sm")]: {
+    gridTemplateColumns: "auto minmax(0, 1fr) auto",
+    columnGap: theme.spacing(1),
+  },
   "&:nth-of-type(odd)": {
     backgroundColor: uiColors.stripe,
   },
   "&:nth-of-type(even)": {
     backgroundColor: uiColors.surface,
   },
-  paddingLeft: `calc(${PLUGIN_ROW_CONTENT_INSET} + 16px)`,
-  paddingRight: `calc(${PLUGIN_ROW_CONTENT_INSET} + 16px)`,
 }));
 
 function PageHeader({ units, selectedTarget, onSelectionChange }) {
@@ -184,7 +197,7 @@ function InstallButton({
 
   return (
     <Button
-      variant="outlined"
+      variant="text"
       color="primary"
       size="small"
       aria-label={ariaLabel}
@@ -192,7 +205,9 @@ function InstallButton({
       disabled={disabled}
       sx={{ ml: "3px",  minWidth: 92 }}
     >
-      {isRunning && <CircularProgress color="inherit" size={14} sx={textIcon} />}
+      {isRunning
+        ? <CircularProgress color="inherit" size={14} sx={textIcon} />
+        : <DownloadIcon fontSize="small" sx={textIcon} />}
       {buttonText}
     </Button>
   );
@@ -313,7 +328,7 @@ function ListSuggestedPlugins({
                     }
                     sx={{ maxWidth: "525px" }}
                   />
-                  <ListItemSecondaryAction sx={PLUGIN_ROW_ACTION_SX}>
+                  <PluginActions>
                     <InstallButton
                       pluginName={plugin.name}
                       selectedTarget={selectedTarget}
@@ -333,14 +348,11 @@ function ListSuggestedPlugins({
                         variant="text"
                         size="small"
                         color="primary"
-                        aria-label="view homepage"
-                        endIcon={<OpenInNewIcon />}
-                        sx={{ ml: "15px" }}
                       >
-                        View homepage
+                        <OpenInNewIcon fontSize="small" sx={textIcon} /> View homepage
                       </Button>
                     )}
-                  </ListItemSecondaryAction>
+                  </PluginActions>
                 </ListItemStyled>
               );
             })}
@@ -420,21 +432,7 @@ function ListInstalledPlugins({ selectedTarget, installedPlugins, getTask, onUni
                 }
                 sx={{ maxWidth: "525px" }}
               />
-              <ListItemSecondaryAction sx={PLUGIN_ROW_ACTION_SX}>
-                <Button
-                  onClick={() => onUninstall(uninstallName, plugin.name)}
-                  variant="text"
-                  size="small"
-                  color="secondary"
-                  aria-label={`uninstall ${plugin.name}`}
-                  disabled={isRunning}
-                  sx={{ ml: "3px" }}
-                >
-                  {isRunning
-                    ? <CircularProgress color="inherit" size={14} sx={textIcon} />
-                    : <DeleteIcon fontSize="small" sx={textIcon} />}
-                  {isRunning ? "Uninstalling" : task?.status === "failed" ? "Retry" : "Uninstall"}
-                </Button>
+              <PluginActions>
                 {homepage && homepage !== "Unknown" && (
                   <Button
                     component={Link}
@@ -444,14 +442,24 @@ function ListInstalledPlugins({ selectedTarget, installedPlugins, getTask, onUni
                     variant="text"
                     size="small"
                     color="primary"
-                    aria-label="view homepage"
-                    endIcon={<OpenInNewIcon />}
-                    sx={{ ml: "15px" }}
                   >
-                    View homepage
+                    <OpenInNewIcon fontSize="small" sx={textIcon} /> View homepage
                   </Button>
                 )}
-              </ListItemSecondaryAction>
+                <Button
+                  onClick={() => onUninstall(uninstallName, plugin.name)}
+                  variant="text"
+                  size="small"
+                  color="secondary"
+                  aria-label={`uninstall ${plugin.name}`}
+                  disabled={isRunning}
+                >
+                  {isRunning
+                    ? <CircularProgress color="inherit" size={14} sx={textIcon} />
+                    : <DeleteIcon fontSize="small" sx={textIcon} />}
+                  {isRunning ? "Uninstalling" : task?.status === "failed" ? "Retry" : "Uninstall"}
+                </Button>
+              </PluginActions>
             </ListItemStyled>
           );
         })}
@@ -644,7 +652,7 @@ function ListUsbPlugins({
                   }
                   sx={{ maxWidth: "525px" }}
                 />
-                <ListItemSecondaryAction sx={PLUGIN_ROW_ACTION_SX}>
+                <PluginActions>
                   <InstallButton
                     pluginName={plugin.name}
                     selectedTarget={selectedTarget}
@@ -654,7 +662,7 @@ function ListUsbPlugins({
                     onInstall={() => onInstall(plugin)}
                     ariaLabel="install USB plugin"
                   />
-                </ListItemSecondaryAction>
+                </PluginActions>
               </ListItemStyled>
             );
           })}
@@ -759,7 +767,7 @@ function PluginContainer() {
         }
 
         const data = await response.json();
-        const nextUnits = Array.isArray(data) ? data.map((unit) => unit.pioreactor_unit) : [];
+        const nextUnits = Array.isArray(data) ? sortNatural(data.map(byUnit)) : [];
 
         if (!isActive) {
           return;
@@ -1073,9 +1081,7 @@ function PluginContainer() {
 }
 
 function Plugins(props) {
-  React.useEffect(() => {
-    document.title = props.title;
-  }, [props.title]);
+  useDocumentTitle(props.title);
   return (
     <Grid container spacing={2}>
       <Grid

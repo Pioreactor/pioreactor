@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 from contextlib import suppress
+from math import isfinite
+from statistics import median
 from threading import RLock
 from time import sleep
 from time import time
 from typing import cast
 from typing import override
+from typing import Sequence
 
 import click
 import pioreactor.types as pt
@@ -33,15 +36,54 @@ from pioreactor.whoami import is_testing_env
 
 # the RPM sensor can't reliably measure faster than this. See RpmFromFrequency.
 MAX_TARGET_RPM = 2_000.0
-# seconds of 100% duty cycle to get a stopped stir bar moving.
+# seconds of kick (see kick_duty_cycle) to get a stopped stir bar moving.
 START_KICK_SECONDS = 0.5
-# longer, to recover a stalled (decoupled) stir bar.
+# longer, and at 100%, to recover a stalled (decoupled) stir bar.
 STALL_KICK_SECONDS = 0.75
+# average volts at the fan during a kick: ~70% duty cycle at 5 V, ~29% at 12 V.
+# A 100% kick on a 12 V supply throws the stir bar instead of starting it.
+KICK_VOLTS = 3.5
+# while dodging, wait this long after restarting for the stir bar to get back to speed before polling the RPM.
+# Polling sooner reads low, and the PID then raises the duty cycle until the RPM settles well above target.
+SECONDS_TO_REACH_TARGET_RPM = 3.0
+# room left between OD readings for a stall kick and timer jitter.
+DODGING_SPARE_SECONDS = 2.0
 
 if is_testing_env():
     from pioreactor.utils.mock import MockRpmCalculator
     from pioreactor.utils.mock import MockCallback
     from pioreactor.utils.mock import MockHandle
+
+
+def interval_count_adjustment(intervals: Sequence[float]) -> int:
+    """Correct at most one extra/missing edge in an otherwise steady window.
+
+    Require at least five unaffected intervals within 10% of the window median.
+    A split must contain two intervals each below 85% of that median, whose sum
+    is within 10%; a doubled interval must be within 10% of two periods. Reject
+    ambiguous/multiple defects, nonpositive intervals and gaps longer than two
+    periods. Return -1 for an extra edge, +1 for a missing edge, or 0 if inconclusive.
+    Callers must supply the complete window, never a truncated prefix.
+    """
+    if len(intervals) < 6 or any(not isfinite(dt) or dt <= 0 for dt in intervals):
+        return 0
+    period = median(intervals)
+    normal = [abs(dt / period - 1.0) <= 0.10 for dt in intervals]
+    abnormal_count = normal.count(False)
+    candidates = []
+    for i, dt in enumerate(intervals):
+        if abnormal_count == 1 and not normal[i] and abs(dt / (2 * period) - 1.0) <= 0.10:
+            candidates.append(1)
+        if (
+            len(intervals) >= 7
+            and abnormal_count == 2
+            and i + 1 < len(intervals)
+            and dt < 0.85 * period
+            and intervals[i + 1] < 0.85 * period
+            and abs((dt + intervals[i + 1]) / period - 1.0) <= 0.10
+        ):
+            candidates.append(-1)
+    return candidates[0] if len(candidates) == 1 else 0
 
 
 class RpmCalculator:
@@ -121,15 +163,19 @@ class RpmCalculator:
 class RpmFromFrequency(RpmCalculator):
     """
     Averages the duration between pings (edges) in an N second window.
+    Corrects one isolated extra or missing edge in an otherwise steady window.
 
     Can't reliably compute faster than 2000 rpm on an RPi.
     """
 
     _running_sum = 0.0
-    _running_min = 100
-    _running_max = -100
     _running_count = 0
-    _start_time = None
+    _start_time: float | None = None
+    intervals_s: list[float]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.clear_aggregates()
 
     def callback(self, _chip: int, _gpio: int, _level: int, timestamp_ns: int) -> None:
         _start_time = self._start_time
@@ -139,19 +185,19 @@ class RpmFromFrequency(RpmCalculator):
 
         if _start_time is not None:
             delta = obs_time - _start_time
+            # Bound storage even if electrical noise produces many edges.
+            if len(self.intervals_s) < 128:
+                self.intervals_s.append(delta)
             self._running_sum += delta
             self._running_count += 1
-            self._running_min = min(self._running_min, delta)
-            self._running_max = max(self._running_max, delta)
 
         self._start_time = obs_time
 
     def clear_aggregates(self) -> None:
+        self.intervals_s = []
         self._running_sum = 0.0
         self._running_count = 0
         self._start_time = None
-        self._running_min = 100
-        self._running_max = -100
 
     def estimate(self, seconds_to_observe: float) -> float:
         self.clear_aggregates()
@@ -159,13 +205,14 @@ class RpmFromFrequency(RpmCalculator):
         self.sleep_for(seconds_to_observe)
         self.turn_off_collection()
 
-        # self._running_max  / self._running_min # in a high vortex, noisy case, these aren't more than 25% apart.
-        # at 3200 RPM, we still aren't seeing much difference here. I'm pretty confident we don't see skipping.
-
         if self._running_sum == 0.0:
             return 0.0
         else:
-            return round(self._running_count * 60 / self._running_sum, 1)
+            count = self._running_count
+            # A retained prefix cannot establish that the full window has only one defect.
+            if count == len(self.intervals_s):
+                count += interval_count_adjustment(self.intervals_s)
+            return round(count * 60 / self._running_sum, 1)
 
 
 class Stirrer(BackgroundJobWithDodging):
@@ -216,6 +263,10 @@ class Stirrer(BackgroundJobWithDodging):
     # True from action_to_do_before_od_reading until the fan is restored after the reading.
     # Guarded by duty_cycle_lock.
     _paused_for_od_reading: bool = False
+    # how long the fan runs between OD readings while dodging. Set in initialize_dodging_operation.
+    _seconds_stirring_between_od_readings: float = 0.0
+    # read once, on first use. See supply_voltage.
+    _supply_voltage: float | None = None
 
     def __init__(
         self,
@@ -295,7 +346,7 @@ class Stirrer(BackgroundJobWithDodging):
             self.target_rpm_during_od_reading = target_rpm_during_od_reading
         else:
             self.target_rpm_during_od_reading = config.getfloat(
-                "stirring.config", "target_rpm_during_od_reading", fallback=0.0
+                "stirring.config", "target_rpm_during_od_reading", fallback=400.0
             )
 
         # set up PID
@@ -303,7 +354,7 @@ class Stirrer(BackgroundJobWithDodging):
             Kp=config.getfloat("stirring.pid", "Kp"),
             Ki=config.getfloat("stirring.pid", "Ki"),
             Kd=config.getfloat("stirring.pid", "Kd"),
-            setpoint=self.target_rpm or 0,
+            setpoint=float(self.target_rpm or 0),
             unit=self.unit,
             experiment=self.experiment,
             job_name=self.job_name,
@@ -326,10 +377,33 @@ class Stirrer(BackgroundJobWithDodging):
     def action_to_do_after_od_reading(self) -> None:
         with self.duty_cycle_lock:
             self._paused_for_od_reading = False
-            self.apply_duty_cycle(self._estimate_duty_cycle)
-            sleep(0.15)
-            self.poll_and_update_dc()  # do it twice.
-            self.poll_and_update_dc()
+            if self._estimate_duty_cycle > 0:
+                # kick even from target_rpm_during_od_reading's duty cycle: the stir bar may have stalled during the reading.
+                self.spin_up(self._estimate_duty_cycle, kick_seconds=START_KICK_SECONDS)
+            else:
+                self.set_duty_cycle(0)
+
+        poll_for_seconds = self.seconds_to_poll()
+        # this all has to fit before the next OD reading, or the dodging timer stops the job.
+        spare_seconds = (
+            self._seconds_stirring_between_od_readings
+            - START_KICK_SECONDS
+            - poll_for_seconds
+            - DODGING_SPARE_SECONDS
+        )
+        if spare_seconds < SECONDS_TO_REACH_TARGET_RPM:
+            # the stir bar isn't back to speed in time, so keep the duty cycle; still poll to report the RPM and catch stalls.
+            with self.duty_cycle_lock:
+                self.poll(poll_for_seconds)
+            return
+
+        # wait without the lock, so target_rpm changes still apply. The event is set if dodging stops or the job sleeps.
+        if self._event_is_dodging_od.wait(SECONDS_TO_REACH_TARGET_RPM):
+            return
+        with self.duty_cycle_lock:
+            if self._paused_for_od_reading:
+                return
+            self.poll_and_update_dc(poll_for_seconds)
 
     def duty_cycle_during_od_reading(self) -> float:
         assert self.target_rpm_during_od_reading is not None
@@ -337,11 +411,19 @@ class Stirrer(BackgroundJobWithDodging):
         if during_rpm == 0:
             return 0.0
 
-        predicted_duty_cycle = self.predict_duty_cycle(during_rpm)
-        if predicted_duty_cycle is not None:
-            return predicted_duty_cycle
+        if self.calibration is not None:
+            # don't extrapolate past the measured duty cycles: below them the stir bar can stall.
+            measured_dcs = self.calibration.included_recorded_data()["x"]
+            try:
+                return self.calibration.y_to_x(during_rpm, enforce_bounds=True)
+            except exc.SolutionBelowDomainError:
+                return min(measured_dcs)
+            except exc.SolutionAboveDomainError:
+                return max(measured_dcs)
+            except exc.NoSolutionsFoundError:
+                pass  # fall back to scaling, below.
 
-        # without a calibration, assume duty cycle scales linearly with RPM from what we've learned for target_rpm.
+        # without a (usable) calibration, assume duty cycle scales linearly with RPM from what we've learned for target_rpm.
         if self.target_rpm:
             return clamp(0.0, self._estimate_duty_cycle * during_rpm / self.target_rpm, 100.0)
         return self._estimate_duty_cycle
@@ -356,6 +438,12 @@ class Stirrer(BackgroundJobWithDodging):
             self.logger.warning(
                 "Recommended to increase `seconds_between_readings` to ensure there is time to start/stop stirring. Try 8 or more."
             )
+
+        pre_delay = config.getfloat("stirring.config", "pre_delay_duration", fallback=1.5)
+        post_delay = config.getfloat("stirring.config", "post_delay_duration", fallback=0.5)
+        self._seconds_stirring_between_od_readings = (
+            interval - self.OD_READING_DURATION - pre_delay - post_delay
+        )
 
         # while dodging, the RPM is polled in action_to_do_after_od_reading instead.
         if self.rpm_check_repeated_timer is not None:
@@ -430,13 +518,28 @@ class Stirrer(BackgroundJobWithDodging):
             )
 
         self.logger.debug(f"Found active stirring calibration `{possible_calibration.calibration_name}`.")
+
+        # allow for noise in the voltage measurement. A 5 V vs 12 V supply is the case to catch.
+        voltage = self.supply_voltage()
+        if possible_calibration.voltage > 0 and abs(voltage - possible_calibration.voltage) > 1.0:
+            self.logger.warning(
+                f"Stirring calibration `{possible_calibration.calibration_name}` was made at {possible_calibration.voltage:.1f} V, "
+                f"but the stirring supply is now {voltage:.1f} V, so its duty cycles will be off. Recalibrate stirring."
+            )
         return possible_calibration
 
     def predict_duty_cycle(self, rpm: float) -> float | None:
         """The calibration's duty cycle for `rpm`, or None without a calibration."""
         if self.calibration is None:
             return None
-        return self.calibration.y_to_x(rpm)
+        try:
+            return self.calibration.y_to_x(rpm)
+        except exc.NoSolutionsFoundError:
+            self.logger.warning(
+                f"Stirring calibration `{self.calibration.calibration_name}` has no duty cycle for {rpm:g} RPM. "
+                "Using the learned duty cycle instead."
+            )
+            return None
 
     def duty_cycle_estimate_for(self, rpm: float) -> float:
         """
@@ -461,9 +564,24 @@ class Stirrer(BackgroundJobWithDodging):
             if self.rpm_calculator:
                 self.rpm_calculator.clean_up()
 
-    def spin_up(self, duty_cycle: float, kick_seconds: float) -> None:
-        """Briefly apply 100% to get the stir bar moving, then settle at `duty_cycle`."""
-        self.set_duty_cycle(100)
+    def supply_voltage(self) -> float:
+        """The stirring (aux) supply voltage, measured once on first use."""
+        if self._supply_voltage is None:
+            self._supply_voltage = hardware.voltage_in_aux()
+        return self._supply_voltage
+
+    def kick_duty_cycle(self, duty_cycle: float) -> float:
+        """Duty cycle that puts ~KICK_VOLTS on the fan, and never less than `duty_cycle`."""
+        voltage = self.supply_voltage()
+        if voltage <= KICK_VOLTS:
+            return 100.0
+        return clamp(duty_cycle, 100.0 * KICK_VOLTS / voltage, 100.0)
+
+    def spin_up(self, duty_cycle: float, kick_seconds: float, kick_duty_cycle: float | None = None) -> None:
+        """Briefly kick to get the stir bar moving, then settle at `duty_cycle`."""
+        if kick_duty_cycle is None:
+            kick_duty_cycle = self.kick_duty_cycle(duty_cycle)
+        self.set_duty_cycle(kick_duty_cycle)
         if not is_testing_env():
             sleep(kick_seconds)
         self.set_duty_cycle(duty_cycle)
@@ -492,7 +610,9 @@ class Stirrer(BackgroundJobWithDodging):
         self.set_duty_cycle(0)
         sleep(STALL_KICK_SECONDS)
         # DC should never need to be above 60 - simply not realistic. We want to avoid the death spiral to 100%.
-        self.spin_up(min(1.01 * self._estimate_duty_cycle, 60), kick_seconds=STALL_KICK_SECONDS)
+        self.spin_up(
+            min(1.01 * self._estimate_duty_cycle, 60), kick_seconds=STALL_KICK_SECONDS, kick_duty_cycle=100.0
+        )
 
     def kick_stirring_but_avoid_od_reading(self) -> None:
         """
@@ -524,7 +644,6 @@ class Stirrer(BackgroundJobWithDodging):
             return None
 
         recent_rpm = self.rpm_calculator.estimate(poll_for_seconds)
-
         self._measured_rpm = recent_rpm
         self.measured_rpm = structs.MeasuredRPM(
             timestamp=current_utc_datetime(), measured_rpm=self._measured_rpm
@@ -561,18 +680,19 @@ class Stirrer(BackgroundJobWithDodging):
             return
 
         if poll_for_seconds is None:
-            if self.target_rpm > 0:
-                target_n_data_points = 10
-                rps = self.target_rpm / 60.0
-                poll_for_seconds = max(
-                    1.0, min(target_n_data_points / rps, 5.0)
-                )  # things can break if this function takes too long, but always get _some_ data.
-            else:
-                poll_for_seconds = 1.0
+            poll_for_seconds = self.seconds_to_poll()
 
         measured_rpm = self.poll(poll_for_seconds)
         self.update_dc_with_measured_rpm(measured_rpm)
         return
+
+    def seconds_to_poll(self) -> float:
+        if self.target_rpm:
+            target_n_data_points = 10
+            rps = self.target_rpm / 60.0
+            # things can break if this function takes too long, but always get _some_ data.
+            return max(1.0, min(target_n_data_points / rps, 5.0))
+        return 1.0
 
     def on_ready_to_sleeping(self) -> None:
         with self.duty_cycle_lock:
@@ -801,7 +921,5 @@ def click_stirring(
         ) as st:
             st.block_until_rpm_is_close_to_target()
             st.block_until_disconnected()
-    except exc.HardwareNotFoundError as e:
-        from pioreactor.logging import create_logger
-
-        create_logger("stirring").error(e)
+    except exc.HardwareNotFoundError:
+        pass  # Stirrer already logged it

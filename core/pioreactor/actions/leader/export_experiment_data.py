@@ -87,11 +87,10 @@ def generate_timestamp_to_relative_time_clause(default_order_by: str) -> str:
     if not default_order_by:
         return ""
 
-    START_TIME = "created_at"
-
-    clause = f"round((unixepoch(T.{default_order_by}) - unixepoch(E.{START_TIME}))/3600.0, {EXPORT_FLOAT_DECIMALS}) as hours_since_experiment_created"
-
-    return clause
+    return (
+        f"round((unixepoch(T.{default_order_by}) - unixepoch(E.started_at))/3600.0, "
+        f"{EXPORT_FLOAT_DECIMALS}) as hours_since_experiment_started"
+    )
 
 
 def load_exportable_datasets() -> dict[str, Dataset]:
@@ -149,7 +148,10 @@ def build_dataset_schema(dataset: Dataset, headers: Sequence[str]) -> dict[str, 
     timestamp_localtime_columns = [f"{column}_localtime" for column in dataset.timestamp_columns]
     generated_columns = [
         column
-        for column in [*timestamp_localtime_columns, "hours_since_experiment_created"]
+        for column in [
+            *timestamp_localtime_columns,
+            "hours_since_experiment_started",
+        ]
         if column in headers
     ]
     entity_columns = [
@@ -168,6 +170,9 @@ def build_dataset_schema(dataset: Dataset, headers: Sequence[str]) -> dict[str, 
             "name": column,
             "generated": column in generated_columns,
         }
+        if column == "hours_since_experiment_started":
+            column_schema["description"] = "Hours from experiment start to the row's ordering timestamp."
+            column_schema["unit"] = "h"
         if description := dataset.column_descriptions.get(column):
             column_schema["description"] = description
         if unit := dataset.column_units.get(column):
@@ -190,6 +195,28 @@ def build_dataset_schema(dataset: Dataset, headers: Sequence[str]) -> dict[str, 
     }
 
 
+def first_worker_assignments(con: sqlite3.Connection, experiment: str) -> dict[str, Any]:
+    if not source_exists(con.cursor(), "experiment_worker_assignments_history"):
+        return {}
+
+    # SQLite takes the other columns from the unique row with the minimum assigned_at.
+    rows = con.execute(
+        """SELECT pioreactor_unit, MIN(assigned_at), model_name, model_version, software_version
+           FROM experiment_worker_assignments_history
+           WHERE experiment = ? GROUP BY pioreactor_unit ORDER BY pioreactor_unit""",
+        (experiment,),
+    )
+    return {
+        unit: {
+            "assigned_at": assigned_at,
+            "model_name": model,
+            "model_version": version,
+            "software_version": software,
+        }
+        for unit, assigned_at, model, version, software in rows
+    }
+
+
 def build_export_manifest(
     *,
     export_created_at: str,
@@ -199,10 +226,12 @@ def build_export_manifest(
     end_time: str | None,
     partition_by_unit: bool,
     datasets: list[dict[str, Any]],
+    workers: dict[str, Any],
 ) -> dict[str, Any]:
     return {
         "schema_version": EXPORT_METADATA_SCHEMA_VERSION,
         "pioreactor_version": __version__,
+        "workers_at_first_assignment": workers,
         "export_created_at": export_created_at,
         "filters": {
             "experiment": experiment,
@@ -336,7 +365,9 @@ def create_sql_query(
     query = f"SELECT {', '.join(selects)} FROM ({table_or_subquery}) T"
 
     if has_experiment:
-        query += " LEFT JOIN experiments E ON E.experiment = T.experiment"  # left join since some experiments, like $experiment, are virtual. Maybe this shouldn't be the case?
+        # Preserve virtual experiments such as $experiment: they intentionally have no
+        # metadata row, so their elapsed time is NULL (an empty CSV field).
+        query += " LEFT JOIN experiments E ON E.experiment = T.experiment"
 
     if where_clauses:
         query += f" WHERE {' AND '.join(where_clauses)}"
@@ -387,7 +418,7 @@ def export_experiment_data(
 
     logger = create_logger("export_experiment_data", experiment="$experiment")
     logger.info(
-        f"Starting export of dataset{'s' if len(dataset_names) > 1 else ''}: {', '.join(dataset_names)} to {output}."
+        f"Starting export of dataset{'s' if len(dataset_names) > 1 else ''}: {', '.join(dataset_names)} to `{output}`."
     )
 
     time = datetime.now().strftime("%Y%m%d%H%M%S")
@@ -616,11 +647,12 @@ def export_experiment_data(
                     end_time=end_time,
                     partition_by_unit=partition_by_unit,
                     datasets=manifest_datasets,
+                    workers=first_worker_assignments(con, experiment),
                 ),
             )
 
         tmp_output_path.replace(output_path)
-        logger.info(f"Finished export to {output}.")
+        logger.info(f"Finished export to `{output}`.")
     except Exception as exc:
         tmp_output_path.unlink(missing_ok=True)
         if resource_limit_error is not None:

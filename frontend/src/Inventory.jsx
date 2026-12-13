@@ -1,3 +1,4 @@
+import useDocumentTitle from "./hooks/useDocumentTitle";
 import PageHeader from "./components/PageHeader";
 import { uiColors } from "./theme/colors";
 import React, {useState, useEffect, useCallback} from "react";
@@ -22,10 +23,8 @@ import FormControl from '@mui/material/FormControl';
 import Button from '@mui/material/Button';
 import Switch from '@mui/material/Switch';
 import AddIcon from '@mui/icons-material/Add';
-import CloseIcon from '@mui/icons-material/Close';
 import ErrorOutlineOutlinedIcon from '@mui/icons-material/ErrorOutlineOutlined';
 import FlareIcon from '@mui/icons-material/Flare';
-import IconButton from '@mui/material/IconButton';
 import TextField from '@mui/material/TextField';
 import Tooltip from '@mui/material/Tooltip';
 import CheckIcon from '@mui/icons-material/Check';
@@ -39,6 +38,7 @@ import UnderlineSpan from "./components/UnderlineSpan";
 import PioreactorIcon from "./components/PioreactorIcon";
 import PioreactorIconWithModel from "./components/PioreactorIconWithModel";
 import { getConfig } from "./utils/config";
+import { byUnit, compareNatural, sortNatural } from "./utils/naturalSort";
 import { disconnectedGrey, lostRed, inactiveGrey, readyGreen } from "./utils/color";
 import PlayCircleOutlinedIcon from '@mui/icons-material/PlayCircleOutlined';
 import Snackbar from './components/Snackbar';
@@ -55,6 +55,8 @@ import { getJobDescriptor } from "./utils/jobs";
 
 
 import { useExperiment } from './providers/ExperimentContext';
+import DialogCloseButton from "./components/DialogCloseButton";
+import { textIcon } from "./theme";
 
 function useSelfTestJobDefinition() {
   const [definition, setDefinition] = useState(null);
@@ -91,7 +93,6 @@ function parsePayloadToType(payloadString, typeOfSetting) {
   return payloadString;
 }
 
-const textIcon = {verticalAlign: "middle", margin: "0px 3px"}
 
 function Header(props) {
   const leaderHostname = props.config?.["cluster.topology"]?.leader_hostname ?? null;
@@ -235,7 +236,7 @@ function AddNewPioreactor({setWorkers, availableModels = []}){
             model_version: model[1],
             ipv4_address: requestBody.ipv4_address || null,
           },
-        ].sort((a, b) => (a.pioreactor_unit > b.pioreactor_unit) ? 1 : -1))
+        ].sort((a, b) => compareNatural(a.pioreactor_unit, b.pioreactor_unit)))
         setSuccessMsg(`Success! Rebooting ${name} now. Add another?`)
     })
     .catch((err) => {
@@ -268,27 +269,15 @@ function AddNewPioreactor({setWorkers, availableModels = []}){
     <Dialog open={open} onClose={handleClose} aria-labelledby="form-dialog-title">
       <DialogTitle>
         Add a new Pioreactor to your cluster
-        <IconButton
-          aria-label="close"
-          onClick={handleClose}
-          sx={{
-            position: 'absolute',
-            right: 8,
-            top: 8,
-            color: (theme) => theme.palette.grey[500],
-          }}
-        >
-          <CloseIcon />
-        </IconButton>
+        <DialogCloseButton onClick={handleClose} />
       </DialogTitle>
       <DialogContent>
-        <p>First, follow the <a rel="noopener noreferrer" target="_blank" href="https://docs.pioreactor.com/user-guide/software-set-up#adding-additional-workers-to-your-cluster">worker setup instructions</a> to set up your new Pioreactor's worker software.</p>
+        <p>First, follow the <a rel="noopener noreferrer" target="_blank" href="https://docs.pioreactor.com/user-guide/software-set-up#adding-additional-workers-to-your-cluster">worker setup instructions</a> to install the Pioreactor image on your new Pioreactor.</p>
 
         <Typography component="p">Before continuing, confirm that:</Typography>
         <ol>
-          <li>The worker image installation is complete.</li>
-          <li>The new worker is powered on.</li>
-          <li>The new worker is displaying a blue light.</li>
+          <li>The image installation is complete.</li>
+          <li>The new Pioreactor is powered on, and its blue LED has blinked.</li>
         </ol>
         <Typography component="p">
           Provide the hostname used when installing the Pioreactor image and select the Pioreactor model. You can change the model later.
@@ -548,10 +537,10 @@ function WorkerCard({
       return lostRed
     }
     else if (state === null){
-      return "#ececec"
+      return uiColors.noData
     }
     else {
-      return "#2FBB39"
+      return uiColors.online
     }
   }
 
@@ -868,7 +857,6 @@ function WorkerCard({
             label={null}
             selfTestState={selfTestJob ? selfTestJob.state : null}
             selfTestTests={selfTestJob}
-            cameraEnabled={config.camera?.enabled === "1"}
           />
           <Unassign
             unit={unit}
@@ -986,27 +974,29 @@ function InventoryDisplay({
                 />
               </Grid>
             )}
-            <Grid key="add-new" size={{ md: 6, xs: 12, sm: 12 }}>
-              <Card
-                variant="outlined"
-                onClick={() => document.getElementById('add-new-pioreactor-button')?.click()}
-                sx={{
-                  minWidth: 275,
-                  minHeight: 360,
-                  border: '2px dashed rgb(200, 200, 200)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  cursor: 'pointer',
-                }}>
-                <CardContent sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                  <PioreactorIconWithModel badgeContent={"＋"} fontSize="small" sx={textIcon} color={uiColors.textSecondary}/>
-                  <Typography color="text.secondary" align="center">
-                    Add new Pioreactor
-                  </Typography>
-                </CardContent>
-              </Card>
-            </Grid>
+            {workers.length < 4 && (
+              <Grid key="add-new" size={{ md: 6, xs: 12, sm: 12 }}>
+                <Card
+                  variant="outlined"
+                  onClick={() => document.getElementById('add-new-pioreactor-button')?.click()}
+                  sx={{
+                    minWidth: 275,
+                    minHeight: 360,
+                    border: `2px dashed ${uiColors.border}`,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    cursor: 'pointer',
+                  }}>
+                  <CardContent sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                    <PioreactorIconWithModel badgeContent={"＋"} fontSize="small" sx={textIcon} color={uiColors.textSecondary}/>
+                    <Typography color="text.secondary" align="center">
+                      Add new Pioreactor
+                    </Typography>
+                  </CardContent>
+                </Card>
+              </Grid>
+            )}
           </>
         )}
     </Grid>
@@ -1022,9 +1012,7 @@ function Inventory({title}) {
   const [isLoading, setIsLoading] = useState(true);
   const locallyChangedAssignments = React.useRef(new Set());
 
-  useEffect(() => {
-    document.title = title;
-  }, [title]);
+  useDocumentTitle(title);
 
   useEffect(() => {
     let isActive = true;
@@ -1043,7 +1031,7 @@ function Inventory({title}) {
         }
         const data = await response.json();
         if (isActive) {
-          setWorkers(data);
+          setWorkers(sortNatural(data, byUnit));
         }
       } catch (error) {
         console.error('Error fetching workers:', error);
@@ -1352,7 +1340,7 @@ function ManagePioreactorMenu({unit, isLeader, showSnackbar}){
         aria-expanded={open ? 'true' : undefined}
         onClick={handleClick}
       >
-        Manage Pioreactor <ArrowDropDownIcon/>
+        Manage<ArrowDropDownIcon/>
       </Button>
       <Menu
         id="manage-pioreactor-menu"

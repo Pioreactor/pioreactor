@@ -4,6 +4,8 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from msgspec import convert
+from pioreactor import structs
 from pioreactor.calibrations.protocols import od_fusion_offset
 from pioreactor.calibrations.protocols import od_fusion_standards
 from pioreactor.calibrations.protocols import od_standards
@@ -18,6 +20,7 @@ from pioreactor.calibrations.session_flow import SessionInputs
 from pioreactor.calibrations.session_flow import StepRegistry
 from pioreactor.calibrations.structured_session import CalibrationSession
 from pioreactor.calibrations.structured_session import CalibrationStep
+from pioreactor.utils.splines import spline_fit
 from pioreactor.whoami import get_testing_experiment_name
 
 
@@ -61,8 +64,8 @@ def _od_session() -> CalibrationSession:
             "experiment": get_testing_experiment_name(),
             "calibration_name": "od-review-test",
             "channel_angle_map": {"2": "90"},
-            "od600_values": [0.5, 1.0, 1.5, 0.0],
-            "voltages_by_channel": {"2": [0.05, 0.1, 0.9, 0.001]},
+            "od600_values": [0.0, 0.5, 1.0, 1.5],
+            "voltages_by_channel": {"2": [0.001, 0.05, 0.1, 0.9]},
         },
     )
 
@@ -93,22 +96,27 @@ def test_data_table_inputs_reject_invalid_cells(row: dict[str, Any], message: st
         SessionInputs({"table": [row]}).data_table("table", columns)
 
 
-def test_od_standards_review_lists_every_point_with_the_blank_last() -> None:
-    step = get_session_step(od_standards._OD_STANDARDS_STEPS, _od_session(), FakeExecutor())
+def test_od_standards_review_lists_every_point_with_the_blank_first() -> None:
+    session = _od_session()
+    step = get_session_step(od_standards._OD_STANDARDS_STEPS, session, FakeExecutor())
 
     assert step.metadata["primary_action_label"] == "Save calibration"
-    assert [row["standard"] for row in _table(step)] == ["1", "2", "3", "Blank"]
+    assert [row["standard"] for row in _table(step)] == ["Blank", "1", "2", "3"]
     assert all(row["include"] for row in _table(step))
+    voltage_column = next(col for col in step.fields[0].columns if col["key"] == "voltage_2")
+    assert "(V)" in voltage_column["label"]
     series = step.metadata["chart"]["series"][0]
     assert series["curve"]["type"] == "spline"
+    curve = convert(series["curve"], type=structs.SplineFitData)
+    assert curve == spline_fit(session.data["od600_values"], session.data["voltages_by_channel"]["2"])
 
 
 def test_od_standards_preview_applies_edits_without_saving() -> None:
     executor = FakeExecutor()
     session = _od_session()
     rows = _table(get_session_step(od_standards._OD_STANDARDS_STEPS, session, executor))
-    rows[2]["od600"] = 2.0
-    rows[1]["include"] = False
+    rows[3]["od600"] = 2.0
+    rows[2]["include"] = False
 
     session = advance_session(
         od_standards._OD_STANDARDS_STEPS,
@@ -121,27 +129,47 @@ def test_od_standards_preview_applies_edits_without_saving() -> None:
     assert session.step_id == "review_data"
     assert executor.saved == []
     rerendered = _table(get_session_step(od_standards._OD_STANDARDS_STEPS, session, executor))
-    assert rerendered[2]["od600"] == 2.0
-    assert rerendered[1]["include"] is False
+    assert rerendered[3]["od600"] == 2.0
+    assert rerendered[2]["include"] is False
     chart_points = get_session_step(od_standards._OD_STANDARDS_STEPS, session, executor).metadata["chart"][
         "series"
     ][0]["points"]
-    assert [point["x"] for point in chart_points] == [0.5, 2.0, 0.0]
+    assert [point["x"] for point in chart_points] == [0.0, 0.5, 2.0]
 
 
-def test_od_standards_save_fits_only_included_points_with_corrected_values() -> None:
+@pytest.mark.parametrize("blank_od600", [0.0, 0.05])
+def test_od_standards_save_fits_only_included_points_with_corrected_values(blank_od600: float) -> None:
     executor = FakeExecutor()
     session = _od_session()
+    session.data["od600_values"][0] = blank_od600
     rows = _table(get_session_step(od_standards._OD_STANDARDS_STEPS, session, executor))
-    rows[2]["od600"] = 2.0
-    rows[1]["include"] = False
+    rows[3]["od600"] = 2.0
+    rows[2]["include"] = False
 
     session = advance_session(od_standards._OD_STANDARDS_STEPS, session, {REVIEW_TABLE_FIELD: rows}, executor)
 
     assert session.status == "complete"
     (saved,) = executor.saved
     assert saved["device"] == "od90"
-    assert saved["calibration"]["recorded_data"] == {"x": [0.5, 2.0, 0.0], "y": [0.05, 0.9, 0.001]}
+    calibration = convert(saved["calibration"], type=structs.OD600Calibration)
+    assert calibration.recorded_data == {"x": [blank_od600, 0.5, 1.0, 2.0], "y": [0.001, 0.05, 0.1, 0.9]}
+    assert calibration.included == [True, True, False, True]
+    assert calibration.curve_data_ == spline_fit([blank_od600, 0.5, 2.0], [0.001, 0.05, 0.9])
+
+
+def test_od_standards_can_exclude_the_blank_from_the_fit() -> None:
+    executor = FakeExecutor()
+    session = _od_session()
+    rows = _table(get_session_step(od_standards._OD_STANDARDS_STEPS, session, executor))
+    rows[0]["include"] = False
+
+    session = advance_session(od_standards._OD_STANDARDS_STEPS, session, {REVIEW_TABLE_FIELD: rows}, executor)
+
+    assert session.status == "complete"
+    (saved,) = executor.saved
+    calibration = convert(saved["calibration"], type=structs.OD600Calibration)
+    assert calibration.included == [False, True, True, True]
+    assert calibration.curve_data_ == spline_fit([0.5, 1.0, 1.5], [0.05, 0.1, 0.9])
 
 
 def test_review_requires_enough_included_rows() -> None:
@@ -188,8 +216,8 @@ def test_pump_review_corrects_a_mistyped_volume_before_saving() -> None:
     rows = _table(step)
     assert [row["duration"] for row in rows] == [1.0, 1.0, 2.0, 3.0, 3.0]
     assert "chart" not in step.metadata
-    assert step.metadata["actions"][0]["label"] == "Recalculate fit"
-    assert step.metadata["summary"].startswith("Current fit")
+    assert step.metadata["actions"][0]["label"] == "Recalculate curve"
+    assert step.metadata["summary"].startswith("Calculated flow rate")
     rows[3]["volume"] = 1.5
 
     session = advance_session(
@@ -201,6 +229,13 @@ def test_pump_review_corrects_a_mistyped_volume_before_saving() -> None:
     assert saved["calibration"]["recorded_data"]["y"] == [0.5, 0.5, 1.0, 1.5, 1.5]
     assert session.result is not None
     assert session.result["stats"]["slope"] == pytest.approx(0.5)
+
+
+def test_pump_review_keeps_duration_precision() -> None:
+    session = _pump_session()
+    session.data["durations_to_test"][0] = 1.23456789
+    step = get_session_step(pump_duration_based._PUMP_DURATION_STEPS, session, FakeExecutor())
+    assert _table(step)[0]["duration"] == 1.23456789
 
 
 def test_pump_review_needs_two_distinct_durations() -> None:
@@ -221,9 +256,11 @@ def test_stirring_review_drops_excluded_readings() -> None:
     session = _session(
         stirring_dc_based.DCBasedStirringProtocol.protocol_name,
         "stirring",
-        {"dcs": [20.0, 30.0, 40.0, 50.0], "rpms": [0.5, 300.0, 500.0, 700.0], "voltage": 5.0},
+        {"dcs": [20.0, 30.123456789, 40.0, 50.0], "rpms": [0.5, 300.123456789, 500.0, 700.0], "voltage": 5.0},
     )
     rows = _table(get_session_step(stirring_dc_based._DC_BASED_STEPS, session, executor))
+    assert rows[1]["dc"] == 30.123456789
+    assert rows[1]["rpm"] == 300.123456789
     rows[0]["include"] = False
 
     session = advance_session(
@@ -232,13 +269,16 @@ def test_stirring_review_drops_excluded_readings() -> None:
 
     assert session.status == "complete"
     (saved,) = executor.saved
-    assert saved["calibration"]["recorded_data"] == {"x": [30.0, 40.0, 50.0], "y": [300.0, 500.0, 700.0]}
+    assert saved["calibration"]["recorded_data"] == {
+        "x": [30.123456789, 40.0, 50.0],
+        "y": [300.123456789, 500.0, 700.0],
+    }
 
 
 def test_fusion_standards_review_rebuilds_records_from_corrected_ods() -> None:
     standards = [
         {"index": 1, "od_value": 0.1, "readings": [["45", 0.01], ["90", 0.02], ["135", 0.03]]},
-        {"index": 2, "od_value": 0.5, "readings": [["45", 0.05], ["90", 0.1], ["135", 0.15]]},
+        {"index": 2, "od_value": 0.5, "readings": [["45", 0.05], ["90", 0.123456789], ["135", 0.15]]},
     ]
     session = _session(
         od_fusion_standards.FusionStandardsODProtocol.protocol_name,
@@ -247,7 +287,7 @@ def test_fusion_standards_review_rebuilds_records_from_corrected_ods() -> None:
     )
     step = get_session_step(od_fusion_standards._FUSION_STEPS, session, FakeExecutor())
     rows = _table(step)
-    assert rows[1]["mean_90"] == pytest.approx(0.1)
+    assert rows[1]["mean_90"] == 0.123456789
 
     rows[1]["od600"] = 1.0
     session = advance_session(
@@ -268,12 +308,13 @@ def test_fusion_offset_review_edits_standards_without_exclusion() -> None:
         {
             "standards": [
                 {"standard_od": 0.2, "estimated_od": 0.25},
-                {"standard_od": 1.0, "estimated_od": 1.1},
+                {"standard_od": 1.0, "estimated_od": 1.123456789},
             ]
         },
     )
     step = get_session_step(od_fusion_offset._FUSION_OFFSET_STEPS, session, FakeExecutor())
     rows = _table(step)
+    assert rows[1]["estimated_od"] == 1.123456789
     assert "include" not in rows[0]
     assert "actions" not in step.metadata
     assert step.metadata["primary_action_label"] == "Save estimator"

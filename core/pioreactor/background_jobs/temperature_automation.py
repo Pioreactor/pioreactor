@@ -117,7 +117,6 @@ class TemperatureAutomationJob(AutomationJob):
         self._heater_state_lock = RLock()
 
         if not hardware.is_heating_pcb_present():
-            self.logger.error("Heating PCB must be attached to Pioreactor HAT")
             self.clean_up()
             raise exc.HardwareNotFoundError("Heating PCB must be attached to Pioreactor HAT")
 
@@ -142,6 +141,7 @@ class TemperatureAutomationJob(AutomationJob):
         self.heater_duty_cycle = 0.0
         self._requested_heater_duty_cycle = 0.0
         self._inferring = False
+        self._reduced_heating_this_inference = False
         self.pwm = self.setup_pwm()
 
         self.heating_pcb_tmp_driver = TMP1075(address=hardware.get_temp_address())
@@ -268,13 +268,17 @@ class TemperatureAutomationJob(AutomationJob):
         if self.pwm.is_cleaned_up:
             return False
 
-        self.heater_duty_cycle = duty_cycle
         try:
-            self.pwm.change_duty_cycle(self.heater_duty_cycle)
-        except ValueError:
+            self.pwm.change_duty_cycle(duty_cycle)
+        except (exc.PWMError, ValueError):
             if self.pwm.is_cleaned_up:
                 return False
             raise
+        finally:
+            # PWM records an applied change before publishing its own telemetry.
+            # A signal handler can finish disconnecting the job during that write.
+            if self.state != self.DISCONNECTED:
+                self.heater_duty_cycle = self.pwm.duty_cycle
 
         if self.heater_duty_cycle == 0.0:
             with local_intermittent_storage("temperature_and_heating") as cache:
@@ -310,7 +314,10 @@ class TemperatureAutomationJob(AutomationJob):
             )
 
             with self._heater_state_lock:
-                self._update_heater(self._requested_heater_duty_cycle * 0.9)
+                # an inference samples the temperature many times in a row: reduce once per inference, not per sample.
+                if not (self._inferring and self._reduced_heating_this_inference):
+                    self._reduced_heating_this_inference = self._inferring
+                    self._update_heater(self._requested_heater_duty_cycle * 0.9)
 
         return temp
 
@@ -391,6 +398,7 @@ class TemperatureAutomationJob(AutomationJob):
             # add how much heat/energy we just applied
             features["previous_heater_dc"] = self.heater_duty_cycle
             self._inferring = True
+            self._reduced_heating_this_inference = False
             self._apply_heater()
 
         time_series_of_temp = []
@@ -404,10 +412,6 @@ class TemperatureAutomationJob(AutomationJob):
                     # if our state changes in this loop, exit. Note that the finally block is still called.
                     return
 
-        except exc.HardwareNotFoundError as e:
-            self.logger.debug(e, exc_info=True)
-            self.logger.error(e)
-            raise e
         finally:
             # update heater first before publishing the temperature. Why? A downstream process
             # might listen for the updating temperature, and update the heater (pid_thermostat),

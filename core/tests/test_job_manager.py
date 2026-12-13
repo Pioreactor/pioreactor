@@ -1,9 +1,13 @@
 # -*- coding: utf-8 -*-
 import time
 from datetime import datetime
+from signal import Signals
+from unittest.mock import Mock
 
 import pytest
+from click.testing import CliRunner
 from msgspec.json import encode as dumps
+from pioreactor.cli.pio import kill
 from pioreactor.utils.job_manager import ClusterJobManager
 from pioreactor.utils.job_manager import JobManager
 from pioreactor.utils.job_manager import JobMetadataKey
@@ -72,14 +76,20 @@ def test_set_not_running(job_manager: JobManager) -> None:
     assert job[0] == 0
 
 
-def test_can_kill_long_running_job_if_request(job_manager: JobManager) -> None:
-    is_long_running = True
-    job_key = job_manager.register_and_set_running(
-        "test_unit", "test_experiment", "monitor", "test_source", 12345, "test_leader", is_long_running
+def test_can_kill_long_running_job_if_request(
+    job_manager: JobManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    send_signal = Mock()
+    monkeypatch.setattr("pioreactor.utils.job_manager.kill", send_signal)
+    job_manager.register_and_set_running(
+        "test_unit", "test_experiment", "monitor", "test_source", 12345, "test_leader", True
     )
-    assert job_manager.kill_jobs(job_name="monitor") == 1
-    # clean up
-    job_manager.set_not_running(job_key)
+    result = CliRunner().invoke(kill, ["--job-name", "monitor"])
+
+    assert result.exit_code == 0
+    assert result.output.strip() == "Requested stop for 1 job."
+    send_signal.assert_called_once_with(12345, Signals.SIGINT)
+    assert job_manager.is_job_running("monitor")
 
 
 def test_list_jobs_includes_long_running_jobs(job_manager: JobManager) -> None:
@@ -98,11 +108,8 @@ def test_list_jobs_includes_long_running_jobs(job_manager: JobManager) -> None:
 def test_kill_all_jobs_excludes_long_running_jobs(
     job_manager: JobManager, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    kill_commands: list[tuple[str, ...]] = []
-    monkeypatch.setattr(
-        "pioreactor.utils.job_manager.run",
-        lambda command: kill_commands.append(command),
-    )
+    send_signal = Mock()
+    monkeypatch.setattr("pioreactor.utils.job_manager.kill", send_signal)
     job_manager.register_and_set_running(
         "test_unit", "test_experiment", "stirring", "test_source", 12345, "test_leader", False
     )
@@ -111,7 +118,70 @@ def test_kill_all_jobs_excludes_long_running_jobs(
     )
 
     assert job_manager.kill_jobs(all_jobs=True) == 1
-    assert kill_commands == [("kill", "-2", "12345")]
+    send_signal.assert_called_once_with(12345, Signals.SIGINT)
+
+
+@pytest.mark.parametrize("include_running_job", [False, True])
+def test_pio_kill_reports_rejected_signals_and_continues(
+    monkeypatch: pytest.MonkeyPatch, job_manager: JobManager, include_running_job: bool
+) -> None:
+    signaled: list[int] = []
+
+    def send_signal(pid: int, signum: int) -> None:
+        assert signum == Signals.SIGINT
+        if pid == 12345:
+            raise ProcessLookupError("process has exited")
+        if pid == 12346:
+            raise PermissionError("permission denied")
+        signaled.append(pid)
+
+    monkeypatch.setattr("pioreactor.utils.job_manager.kill", send_signal)
+    for name, pid in [("missing", 12345), ("denied", 12346)]:
+        job_manager.register_and_set_running("unit", "experiment", name, "test", pid, "leader", False)
+    if include_running_job:
+        job_manager.register_and_set_running("unit", "experiment", "running", "test", 12347, "leader", False)
+
+    result = CliRunner().invoke(kill, ["--experiment", "experiment"])
+
+    assert result.exit_code == 1
+    assert "permission denied" in result.output
+    assert not job_manager.is_job_running("missing")
+    assert job_manager.is_job_running("denied")
+    assert signaled == ([12347] if include_running_job else [])
+    assert (
+        "Requested stop for 1 job." if include_running_job else "Requested stop for 0 jobs."
+    ) in result.output
+
+
+def test_already_exited_job_does_not_prevent_stopping_activities(
+    job_manager: JobManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    send_signal = Mock(side_effect=ProcessLookupError)
+    monkeypatch.setattr("pioreactor.utils.job_manager.kill", send_signal)
+    job_manager.register_and_set_running("unit", "experiment", "gone", "test", 12345, "leader", False)
+
+    assert job_manager.kill_jobs(all_jobs=True) == 0
+    assert not job_manager.is_job_running("gone")
+    assert job_manager.kill_jobs(all_jobs=True) == 0
+    send_signal.assert_called_once()
+
+
+@pytest.mark.parametrize("pid", [0, -1])
+def test_process_group_ids_cannot_be_registered_or_signaled(
+    job_manager: JobManager, monkeypatch: pytest.MonkeyPatch, pid: int
+) -> None:
+    with pytest.raises(ValueError, match="positive process ID"):
+        job_manager.register_and_set_running("unit", "experiment", "invalid", "test", pid, "leader", False)
+
+    job_id = job_manager.register_and_set_running(
+        "unit", "experiment", "legacy", "test", 12345, "leader", False
+    )
+    job_manager.conn.execute("UPDATE pio_job_metadata SET pid = ? WHERE job_id = ?", (pid, job_id))
+    send_signal = Mock()
+    monkeypatch.setattr("pioreactor.utils.job_manager.kill", send_signal)
+    with pytest.raises(OSError, match="positive process ID"):
+        job_manager.kill_jobs(all_jobs=True)
+    send_signal.assert_not_called()
 
 
 def test_is_job_running(job_manager: JobManager) -> None:

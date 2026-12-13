@@ -42,6 +42,7 @@ class FakeMQTTClient:
         message_info_factory: Callable[[], FakeMQTTMessageInfo] | None = None,
     ) -> None:
         self.on_publish = on_publish
+        self.on_disconnect: Callable[..., None] | None = None
         self.message_info_factory = message_info_factory or FakeMQTTMessageInfo
         self.published: list[tuple[str, Any, bool]] = []
         self.publish_calls: list[dict[str, Any]] = []
@@ -112,7 +113,7 @@ def dosing_events_to_bioreactor_projector(unit: str, experiment: str):
     """
     Test-only helper that mirrors dosing events into shared bioreactor state.
 
-    This replicates the monitor job's dosing_events -> bioreactor projection without
+    This replicates the monitor job's events/dosing -> bioreactor projection without
     bringing up the full monitor background job and its unrelated side effects.
     """
 
@@ -133,7 +134,7 @@ def dosing_events_to_bioreactor_projector(unit: str, experiment: str):
 
     listener_client = pubsub.subscribe_and_callback(
         on_message,
-        f"pioreactor/{unit}/{experiment}/dosing_events",
+        f"pioreactor/{unit}/{experiment}/events/dosing",
         allow_retained=False,
         client_id=f"{unit}_{experiment}_bioreactor_projector",
     )

@@ -15,7 +15,7 @@ Actions performed:
  - Print a pre-filled GitHub Releases URL and the matching update scripts folder
 
 Usage examples:
-  python3 scripts/create_rc.py                 # use the current YY.M series and next rcN
+  python3 scripts/create_rc.py                 # use version.py's YY.M series and next rcN
   python3 scripts/create_rc.py --rc 1          # create rc1 for the same release
   python3 scripts/create_rc.py --series 26.3   # create an RC in an explicit YY.M series
   python3 scripts/create_rc.py --dry-run       # show actions only
@@ -24,7 +24,6 @@ Usage examples:
 Note: this script invokes git. Run it manually when you are ready.
 """
 import argparse
-import datetime as _dt
 import re
 import shutil
 import subprocess
@@ -63,6 +62,21 @@ fi
 
 echo "Version check passed: $current_version"
 """
+
+
+PRE_UPDATE_PREAMBLE = "#!/bin/bash\n\nset -xeu\n\nexport LC_ALL=C\n"
+PRE_UPDATE_MIN_VERSION_RE = re.compile(r'^min_version="[^"]*"$', re.MULTILINE)
+
+
+def render_pre_update_script(current: str | None, min_version: str) -> str:
+    """The version check, followed by any release-specific steps already in pre_update.sh."""
+    if current is None:
+        return PRE_UPDATE_TEMPLATE.format(min_version=min_version)
+    if PRE_UPDATE_MIN_VERSION_RE.search(current):
+        return PRE_UPDATE_MIN_VERSION_RE.sub(f'min_version="{min_version}"', current, count=1)
+    # No version check yet: put it ahead of the existing steps, without repeating their preamble.
+    steps = current.removeprefix(PRE_UPDATE_PREAMBLE).lstrip("\n")
+    return PRE_UPDATE_TEMPLATE.format(min_version=min_version) + ("\n" + steps if steps else "")
 
 
 def run_git_command(args: list[str], dry_run: bool) -> None:
@@ -180,8 +194,7 @@ def compute_series(series_override: str | None = None) -> str:
             raise ValueError("--series must be in format YY.M, e.g., 26.3")
         return series_override
 
-    today = _dt.date.today()
-    return f"{today.year % 100}.{today.month}"
+    return get_version_series(read_version_value())
 
 
 def get_existing_tag_versions() -> list[str]:
@@ -267,10 +280,10 @@ def ensure_pre_update_script(version: str, dry_run: bool) -> bool:
     upcoming = UPDATE_SCRIPTS_DIR / "upcoming"
     pre_update_path = upcoming / "pre_update.sh"
     min_version = get_minimum_required_version_for_rc(version)
-    expected = PRE_UPDATE_TEMPLATE.format(min_version=min_version)
+    current = pre_update_path.read_text(encoding="utf-8") if pre_update_path.exists() else None
+    expected = render_pre_update_script(current, min_version)
 
-    if pre_update_path.exists():
-        current = pre_update_path.read_text(encoding="utf-8")
+    if current is not None:
         if current == expected:
             return False
         print(f"Updating {pre_update_path} with minimum version {min_version}")
@@ -389,7 +402,9 @@ def build_github_release_url(version: str, branch: str) -> str:
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Create a release candidate branch and bump version.")
     parser.add_argument("--rc", type=int, default=None, help="rc index override, e.g. --rc 1 -> rc1")
-    parser.add_argument("--series", type=str, default=None, help="Override YY.M series, e.g. 26.3")
+    parser.add_argument(
+        "--series", type=str, default=None, help="Override YY.M series (default: version.py), e.g. 26.3"
+    )
     parser.add_argument("--dry-run", action="store_true", help="Print actions without executing")
     parser.add_argument("--force", action="store_true", help="Skip branch and clean-tree checks")
     args = parser.parse_args(argv)

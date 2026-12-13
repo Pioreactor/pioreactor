@@ -132,6 +132,10 @@ CREATE TABLE IF NOT EXISTS led_change_events (
 CREATE INDEX IF NOT EXISTS dosing_events_ix
 ON dosing_events (experiment, pioreactor_unit);
 
+-- Limit media-rate calculations to the recent dosing window.
+CREATE INDEX IF NOT EXISTS dosing_events_exp_timestamp_ix
+ON dosing_events (experiment, timestamp);
+
 CREATE INDEX IF NOT EXISTS led_change_events_ix
 ON led_change_events (experiment, pioreactor_unit);
 
@@ -175,12 +179,18 @@ CREATE INDEX IF NOT EXISTS logs_exp_level_timestamp_ix
 CREATE INDEX IF NOT EXISTS logs_unit_timestamp_ix
    ON logs (pioreactor_unit, timestamp DESC);
 
+CREATE INDEX IF NOT EXISTS logs_system_unit_level_timestamp_ix
+    ON logs (pioreactor_unit, level, timestamp DESC)
+    WHERE experiment = '$experiment';
+
 CREATE INDEX IF NOT EXISTS idx_logs_level_timestamp_desc
     ON logs (level, timestamp DESC);
 
 CREATE TABLE IF NOT EXISTS experiments (
     experiment TEXT NOT NULL UNIQUE,
     created_at TEXT NOT NULL,
+    -- Scientific time zero, independently editable without changing creation order.
+    started_at TEXT NOT NULL,
     description TEXT
 );
 
@@ -199,8 +209,9 @@ CREATE VIEW IF NOT EXISTS latest_experiment AS
 SELECT
     experiment,
     created_at,
+    started_at,
     description,
-    round((strftime("%s", "now") - strftime("%s", created_at)) / 60 / 60, 0)
+    round((strftime("%s", "now") - strftime("%s", started_at)) / 60 / 60, 0)
         AS delta_hours
 FROM experiments
 ORDER BY rowid DESC
@@ -211,6 +222,17 @@ CREATE TABLE IF NOT EXISTS experiment_chart_preferences (
     experiment TEXT NOT NULL PRIMARY KEY,
     overview_chart_keys TEXT,
     pioreactor_chart_keys TEXT,
+    FOREIGN KEY (experiment) REFERENCES experiments (
+        experiment
+    ) ON DELETE CASCADE
+);
+
+
+CREATE TABLE IF NOT EXISTS experiment_unit_colors (
+    experiment TEXT NOT NULL,
+    pioreactor_unit TEXT NOT NULL,
+    color TEXT NOT NULL,
+    PRIMARY KEY (experiment, pioreactor_unit),
     FOREIGN KEY (experiment) REFERENCES experiments (
         experiment
     ) ON DELETE CASCADE
@@ -418,15 +440,12 @@ CREATE TABLE IF NOT EXISTS pioreactor_unit_activity_data (
     add_media_ml REAL,
     remove_waste_ml REAL,
     add_alt_media_ml REAL,
+    -- Activity triggers merge readings using this key as their ON CONFLICT target.
+    PRIMARY KEY (experiment, pioreactor_unit, timestamp),
     FOREIGN KEY (experiment) REFERENCES experiments (
         experiment
     ) ON DELETE CASCADE
-);
-
-
--- heads up: we need this specific index for to handle ON CONFLICT statements in the triggers. Don't change it.
-CREATE UNIQUE INDEX IF NOT EXISTS pioreactor_unit_activity_data_ix
-ON pioreactor_unit_activity_data (experiment, pioreactor_unit, timestamp);
+) WITHOUT ROWID;
 
 -- a rollup of the pioreactor_unit_activity_data to the minute
 CREATE VIEW IF NOT EXISTS pioreactor_unit_activity_data_rollup AS
@@ -518,6 +537,7 @@ CREATE TABLE IF NOT EXISTS workers (
     model_name TEXT,
     model_version TEXT,
     is_active INTEGER DEFAULT 1 NOT NULL,
+    software_version TEXT,
     UNIQUE (pioreactor_unit)
 );
 
@@ -528,6 +548,9 @@ CREATE TABLE IF NOT EXISTS experiment_worker_assignments_history (
     experiment TEXT NOT NULL,
     assigned_at TEXT NOT NULL,
     unassigned_at TEXT,
+    model_name TEXT,
+    model_version TEXT,
+    software_version TEXT,
     UNIQUE (pioreactor_unit, experiment, assigned_at)
 );
 

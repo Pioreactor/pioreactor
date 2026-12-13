@@ -31,9 +31,11 @@ from msgspec.yaml import decode as yaml_decode
 from pioreactor import exc
 from pioreactor import structs
 from pioreactor import whoami
+from pioreactor.actions.led_intensity import read_led_intensities
 from pioreactor.background_jobs.base import format_with_optional_units
 from pioreactor.bioreactor import get_all_bioreactor_values
 from pioreactor.bioreactor import get_bioreactor_value
+from pioreactor.bioreactor import get_bioreactor_variable_definitions
 from pioreactor.bioreactor import set_and_publish_bioreactor_value
 from pioreactor.calibrations import CALIBRATION_PATH
 from pioreactor.calibrations.registry import get_calibration_protocols as get_calibration_protocols_registry
@@ -42,6 +44,7 @@ from pioreactor.camera import camera_focus_preview_path
 from pioreactor.camera import CAMERA_STILL_CONTENT_TYPE
 from pioreactor.camera import camera_still_filename
 from pioreactor.camera import camera_still_image_path
+from pioreactor.camera import CAMERA_STILLS_RELATIVE_DIR
 from pioreactor.camera import camera_storage_name_is_safe
 from pioreactor.camera import CameraStillAlreadyExistsError
 from pioreactor.camera import delete_camera_still
@@ -57,8 +60,11 @@ from pioreactor.cli.pio import validate_github_repo
 from pioreactor.cluster_membership import check_can_leave
 from pioreactor.config import build_config
 from pioreactor.config import ConfigParserMod
+from pioreactor.config import get_leader_address
 from pioreactor.config import get_leader_hostname
+from pioreactor.config import normalize_ini_text
 from pioreactor.estimators import ESTIMATOR_PATH
+from pioreactor.hardware import get_pwm_to_pin_map
 from pioreactor.logging import create_logger
 from pioreactor.models import get_registered_models
 from pioreactor.paths import get_dot_pioreactor_path
@@ -70,12 +76,12 @@ from pioreactor.unit_active import is_locally_active
 from pioreactor.unit_active import save_local_active
 from pioreactor.unit_model import get_local_model
 from pioreactor.unit_model import save_local_model
+from pioreactor.utils import local_intermittent_storage
 from pioreactor.utils import local_persistent_storage
 from pioreactor.utils import usb as usb_utils
 from pioreactor.utils.clock import is_clock_synchronized
 from pioreactor.utils.networking import get_ip
 from pioreactor.utils.timing import current_utc_timestamp
-from pioreactor.utils.timing import to_datetime
 from pioreactor.version import __version__
 from pioreactor.web import tasks
 from pioreactor.web.app import HOSTNAME
@@ -96,6 +102,7 @@ from pioreactor.web.utils import is_valid_unix_filename
 from pioreactor.web.utils import load_automation_descriptors
 from pioreactor.web.utils import load_background_job_descriptors
 from pioreactor.web.utils import load_settings_collection_descriptors
+from pioreactor.web.utils import read_requested_clock_time
 from pioreactor.web.utils import wait_for_bool_task_result
 from werkzeug.exceptions import HTTPException
 
@@ -181,6 +188,8 @@ def health_check() -> ResponseReturnValue:
         "status": "ok",
         "pioreactor_unit": HOSTNAME,
         "utc_time": current_utc_timestamp(),
+        # Only the leader serves /api, so other units' web UI redirects to this address.
+        "leader_address": None if whoami.am_I_leader() else get_leader_address(),
     }
     return attach_cache_control(jsonify(payload), max_age=0)
 
@@ -319,7 +328,7 @@ def list_camera_stills_for_experiment(experiment: str) -> ResponseReturnValue:
             {
                 "unit": HOSTNAME,
                 "experiment": experiment,
-                "stills": [to_builtins(still) for still in metadata],
+                "stills": to_builtins(metadata),
             }
         ),
         max_age=0,
@@ -507,7 +516,7 @@ def get_zipped_camera_stills_for_experiment(experiment: str) -> ResponseReturnVa
                     {
                         "unit": HOSTNAME,
                         "experiment": experiment,
-                        "stills": [to_builtins(still) for still in metadata],
+                        "stills": to_builtins(metadata),
                     },
                     indent=2,
                 ),
@@ -604,12 +613,21 @@ def get_task_status(task_id: str) -> ResponseReturnValue:
             200,
         )
 
+    # A normal fanout result may also have a worker named "archive_update".
+    match task:
+        case {
+            "archive_update": {"status": "succeeded" | "failed", "units": dict(), "result": bool()} as update
+        }:
+            return jsonify(response_metadata | update), 200
     return jsonify(response_metadata | {"status": "succeeded", "result": task}), 200
 
 
 def _normalize_task_error_message(message: str) -> str:
     if not message:
         return message
+
+    if message.startswith("RateLimitExceeded("):
+        return "Too many requests for this operation. Wait a moment, then try again."
 
     exception_name, open_paren, remainder = message.partition("(")
     if not open_paren or not remainder.endswith(")"):
@@ -721,13 +739,6 @@ def _get_unit_specific_config_path() -> Path:
     return get_dot_pioreactor_path() / "unit_config.ini"
 
 
-def _normalize_ini_text(code: str) -> str:
-    # https://github.com/Pioreactor/pioreactor/issues/539
-    code = code.replace(chr(8211), chr(45))
-    code = code.replace(chr(8212), chr(45))
-    return code
-
-
 def _read_config_text(path: Path) -> str:
     if not path.exists():
         return ""
@@ -735,7 +746,7 @@ def _read_config_text(path: Path) -> str:
 
 
 def _validate_ini_text(code: str) -> str:
-    normalized = _normalize_ini_text(code)
+    normalized = normalize_ini_text(code)
     parser = ConfigParserMod()
     parser.read_string(normalized)
     return normalized
@@ -752,7 +763,7 @@ def _render_merged_config_from_disk(specific_config_text: str | None = None) -> 
         else _read_config_text(_get_unit_specific_config_path())
     )
     merged = build_config(shared_config_text, effective_specific_text)
-    return {section: dict(merged[section]) for section in merged.sections()}
+    return merged.as_dict()
 
 
 ### SYSTEM
@@ -1156,7 +1167,7 @@ def leave_cluster() -> DelayedResponseReturnValue:
 
     body = decode_request_body(structs.LeaveClusterRequest) if request.data else structs.LeaveClusterRequest()
     try:
-        check_can_leave(body.stop_activities)
+        check_can_leave(body.stop_activities, body.leader)
     except RuntimeError as error:
         abort_with(409, str(error))
 
@@ -1200,21 +1211,7 @@ def set_clock_time() -> DelayedResponseReturnValue:
         return _locked_task_response("clock-lock")
 
     if HOSTNAME == get_leader_hostname():
-        new_time = decode_request_body(structs.SetClockTimeRequest).utc_clock_time
-
-        # validate the timestamp
-        try:
-            to_datetime(new_time)
-        except ValueError:
-            abort_with(
-                400,
-                "Invalid utc_clock_time format. Use ISO 8601.",
-                cause=f"Unable to parse '{new_time}' as ISO 8601.",
-                remediation="Use an ISO 8601 timestamp, e.g. 2025-01-31T12:34:56Z.",
-            )
-
-        # Update the system clock (requires admin privileges)
-        t = tasks.update_clock(new_time)
+        t = tasks.update_clock(read_requested_clock_time())
         return create_task_response(t)
     else:
         # sync using chrony
@@ -1470,6 +1467,18 @@ def get_all_long_running_jobs() -> ResponseReturnValue:
 ### SETTINGS
 
 
+def decode_job_setting(value: Any) -> Any:
+    """SQLite holds structured settings as JSON alongside plain strings and numbers."""
+    if isinstance(value, (str, bytes)):
+        try:
+            if isinstance(value, bytes):
+                value = value.decode()
+            return json.loads(value)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            pass
+    return value
+
+
 @unit_api_bp.route("/jobs/settings/job_name/<job_name>", methods=["GET"])
 def get_job_settings(job_name: str) -> ResponseReturnValue:
     """Return published settings for a running job."""
@@ -1487,27 +1496,54 @@ def get_job_settings(job_name: str) -> ResponseReturnValue:
     if not settings:
         abort_with(404, "No settings found for job.")
 
-    return jsonify({"settings": {s["setting"]: s["value"] for s in settings}})
+    return jsonify({"settings": {s["setting"]: decode_job_setting(s["value"]) for s in settings}})
 
 
 @unit_api_bp.route("/jobs/settings/job_name/<job_name>/setting/<setting>", methods=["GET"])
 def get_job_setting(job_name: str, setting: str) -> ResponseReturnValue:
+    """Read a running job's setting, optionally scoped to the requested experiment."""
     setting_metadata = query_temp_local_metadata_db(
         """
     SELECT s.setting, s.value FROM
         pio_job_published_settings s
         JOIN pio_job_metadata m
             on m.job_id = s.job_id
-        WHERE m.is_running=1 AND m.job_name=(?) AND setting = (?)
+        WHERE m.is_running=1 AND m.job_name=? AND s.setting=? AND m.experiment=COALESCE(?, m.experiment)
     """,
-        (job_name, setting),
+        (job_name, setting, request.args.get("experiment")),
         one=True,
     )
     assert isinstance(setting_metadata, (dict, type(None)))
     if not setting_metadata:
         abort_with(404, "Setting not found.")
 
-    return jsonify({setting_metadata["setting"]: setting_metadata["value"]})
+    return jsonify({setting: decode_job_setting(setting_metadata["value"])})
+
+
+@unit_api_bp.get("/jobs/settings/job_name/leds/setting/intensity")
+def get_led_intensity_setting() -> ResponseReturnValue:
+    """LED intensity belongs to the unit and is available between jobs."""
+    with local_intermittent_storage("leds") as led_cache:
+        return jsonify({"intensity": read_led_intensities(led_cache)})
+
+
+@unit_api_bp.get("/jobs/settings/job_name/bioreactor/setting/<setting>")
+def get_bioreactor_setting(setting: str) -> ResponseReturnValue:
+    if setting not in get_bioreactor_variable_definitions():
+        abort_with(404, "Unknown bioreactor variable.")
+    value = get_bioreactor_value(request.args["experiment"], setting)
+    return jsonify({setting: {"value": value}})
+
+
+@unit_api_bp.get("/jobs/settings/job_name/pwms/setting/channel_dc")
+def get_pwm_duty_cycle_setting() -> ResponseReturnValue:
+    channels = {}
+    with local_intermittent_storage("pwm_dc") as cache:
+        for channel, pin in get_pwm_to_pin_map().items():
+            duty_cycle = cache.getfloat(pin, fallback=0.0)
+            if duty_cycle:
+                channels[channel] = duty_cycle
+    return jsonify({"channel_dc": {"channels": channels}})
 
 
 @unit_api_bp.route("/bioreactor/experiments/<experiment>", methods=["GET"])
@@ -1887,7 +1923,7 @@ def create_calibration(device: str) -> ResponseReturnValue:
             abort_with(400, "`od` is a protocol target, not a calibration storage device.")
 
         path = calibration_data.path_on_disk_for_device(device)
-        save_result = tasks.save_file(str(path), raw_yaml)
+        save_result = tasks.save_uploaded_calibration(str(path), raw_yaml)
 
         if not wait_for_bool_task_result(save_result):
             abort_with(
@@ -1916,6 +1952,18 @@ def create_calibration(device: str) -> ResponseReturnValue:
             cause="Unable to save calibration file.",
             remediation="Check file permissions and server logs.",
         )
+
+
+@unit_api_bp.route("/calibrations/<device>/<calibration_name>", methods=["PATCH"])
+def update_calibration_measurements(device: str, calibration_name: str) -> DelayedResponseReturnValue:
+    _validate_storage_path_component(device, "device")
+    _validate_storage_path_component(calibration_name, "calibration_name")
+    body = decode_request_body(structs.UpdateCalibrationMeasurementsRequest)
+    return create_task_response(
+        tasks.update_calibration_measurements(
+            device, calibration_name, body.included, body.y_values, body.x_values
+        )
+    )
 
 
 @unit_api_bp.route("/calibrations/<device>/<calibration_name>", methods=["DELETE"])
@@ -1970,13 +2018,17 @@ def get_all_calibrations() -> ResponseReturnValue:
         )
 
     all_calibrations: dict[str, list[dict[str, Any]]] = {}
+    # Keep each device's active selection consistent throughout this response.
+    active_names: dict[str, object] = {}
 
     with local_persistent_storage("active_calibrations") as cache:
         for file in sorted(calibration_dir.glob("*/*.yaml")):
             try:
                 device = file.parent.name
                 cal = to_builtins(yaml_decode(file.read_bytes(), type=AllCalibrations))
-                cal["is_active"] = cache.get(device) == cal["calibration_name"]
+                if device not in active_names:
+                    active_names[device] = cache.get(device)
+                cal["is_active"] = active_names[device] == cal["calibration_name"]
                 cal["pioreactor_unit"] = HOSTNAME
                 if device in all_calibrations:
                     all_calibrations[device].append(cal)
@@ -2060,13 +2112,17 @@ def get_all_estimators() -> ResponseReturnValue:
         return attach_cache_control(jsonify({}), max_age=10)
 
     all_estimators: dict[str, list[dict[str, Any]]] = {}
+    # Keep each device's active selection consistent throughout this response.
+    active_names: dict[str, object] = {}
 
     with local_persistent_storage("active_estimators") as cache:
         for file in sorted(estimator_dir.glob("*/*.yaml")):
             try:
                 device = file.parent.name
                 estimator = to_builtins(yaml_decode(file.read_bytes(), type=AllEstimators))
-                estimator["is_active"] = cache.get(device) == estimator.get("estimator_name")
+                if device not in active_names:
+                    active_names[device] = cache.get(device)
+                estimator["is_active"] = active_names[device] == estimator.get("estimator_name")
                 estimator["pioreactor_unit"] = HOSTNAME
                 estimator["device"] = device
                 if device in all_estimators:
@@ -2144,7 +2200,8 @@ def get_zipped_dot_pioreactor() -> ResponseReturnValue:
 
     try:
         with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zf:
-            skip_backup = base_dir / "storage" / "pioreactor.sqlite.backup"
+            # Skip database backups: this unit's own, and copies from its leaders.
+            storage_dir = base_dir / "storage"
             for path in sorted(base_dir.rglob("*")):
                 if not path.exists():
                     continue
@@ -2152,12 +2209,15 @@ def get_zipped_dot_pioreactor() -> ResponseReturnValue:
                 # through a symlink that escapes DOT_PIOREACTOR.
                 if not path.resolve().is_relative_to(base_dir):
                     continue
-                if path == skip_backup:
+                if path.parent == storage_dir and path.name.endswith(".sqlite.backup"):
                     continue
                 # Store paths inside the archive relative to DOT_PIOREACTOR
                 arcname = path.relative_to(base_dir)
+                is_camera_jpeg = arcname.suffix.lower() in (".jpg", ".jpeg") and arcname.is_relative_to(
+                    CAMERA_STILLS_RELATIVE_DIR
+                )
                 try:
-                    zf.write(str(path), arcname=str(arcname))
+                    zf.write(path, arcname, compress_type=zipfile.ZIP_STORED if is_camera_jpeg else None)
                 except Exception as e:
                     publish_to_error_log(f"Failed to add {path} to zip: {e}", "zipped_dot_pioreactor")
 

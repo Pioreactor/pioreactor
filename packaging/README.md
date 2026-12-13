@@ -43,7 +43,7 @@ Wi-Fi recovery's script and systemd units live in `runtime-files/bash/pioreactor
 
 ## WIP Local HTTPS Support
 
-The runtime lighttpd assets include early, disabled support for serving the browser UI over local HTTPS. `runtime-files/lighttpd/10-pioreactor-https.conf` is copied into image and installer inputs, but it is not enabled by default. It expects a generated local certificate bundle at `/etc/pioreactor/tls/local-ui.lighttpd.pem` and proxies `/mqtt` to the existing Mosquitto websocket listener on `127.0.0.1:9001` so an HTTPS-loaded browser can use same-origin WSS.
+The runtime lighttpd assets include early, disabled support for serving the browser UI over local HTTPS. `runtime-files/lighttpd/10-pioreactor-https.conf` is copied into image and installer inputs, but it is not enabled by default. It expects a generated local certificate bundle at `/etc/pioreactor/tls/local-ui.lighttpd.pem` while the shared `50-pioreactorui.conf` proxies `/mqtt` to the existing Mosquitto WebSocket listener on `127.0.0.1:9001` for both HTTP and HTTPS.
 
 This is infrastructure for a future opt-in setup flow, not production HTTPS-by-default. Do not change `config.example.ini` to `wss` / `443`, enable the lighttpd HTTPS config, add HTTP-to-HTTPS redirects, or add HSTS until the local CA generation, browser trust onboarding, certificate regeneration, and rollback behavior are productized.
 
@@ -56,3 +56,54 @@ it only in ARM64 leader and leader-worker images. The persistent bootfs file
 one additional reboot. Worker-only images and the generic Linux installer do not
 install the feature. See the feature README for binary storage, maintenance,
 and hardware-validation limits.
+
+## Browser MQTT
+
+The main browser UI connects to `/mqtt` on the page's own host and port, using
+WS for HTTP and WSS for HTTPS. The shared `50-pioreactorui.conf` excludes this
+path from SPA rewriting and proxies it to the local Mosquitto WebSocket listener
+at `127.0.0.1:9001`. Both image builds and the Linux installer consume this file;
+the upcoming release also patches existing installations.
+
+For an external broker or a customized WebSocket listener, set
+`[mqtt] ui_use_proxy=false`. The browser then uses the existing `broker_address`
+(semicolon-separated hosts), `broker_ws_port`, and `ws_protocol` settings.
+Pioreactor jobs continue using their existing broker configuration in either mode.
+Local Vite development proxies `/mqtt` to `127.0.0.1:9001`.
+
+Deploy the proxy configuration with the frontend. A wheel-only or frontend-only
+installation does not run the release migration and must provision the route
+separately. Existing external-broker installations should set `ui_use_proxy=false`
+before adopting the new frontend.
+
+## Worker MQTT bridge
+
+Set `local_bridge=true` under `[mqtt]` in the individual worker configuration,
+and reboot the idle worker. To switch back, set it to `false` and
+reboot. The Raspberry Pi image and release update install the systemd units.
+The leader keeps its usual broker and cluster-wide database writer.
+
+On a bridged worker, jobs connect to `127.0.0.1:1883`, the local `/mqtt`
+proxy uses port 9001, and `mqtt_to_db_streaming` records that unit's messages
+in `[storage] database`. The bridge uses the configured upstream MQTT
+address, port, credentials and TLS settings. The existing worker database must
+be provisioned before enabling the bridge.
+
+Both roles run the packaged `mosquitto.service` with `/etc/mosquitto/mosquitto.conf`,
+including its listeners and local password file. The worker adds a generated
+fragment in `/etc/mosquitto/pioreactor.d/` for its upstream connection and
+enables persistence. The queue uses the broker’s configured persistence directory
+(`/var/lib/mosquitto/` on the Pioreactor image).
+
+The bridge forwards `events/dosing` and `events/led_change` with the same
+filter as job settings, including plugin settings and the retained `od_blank/means`
+used by the UI. It also forwards logs. A plugin that publishes data outside
+these topic patterns needs a matching upstream filter. The worker can queue up
+to 10,000 messages beyond those in flight.
+The leader sends targeted and broadcast setting changes and monitor identify
+requests while connected. Error blink requests stay on the worker broker.
+Reconnecting starts a fresh command session on the leader and resumes the
+worker's local queue.
+
+The profile runner publishes profile names on the leader's broker, where the
+database writer records them in `experiment_profile_runs`.

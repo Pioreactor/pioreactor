@@ -67,15 +67,9 @@ def install_plugin_package(
             return False
 
         requirement = f"{pip_plugin_name}=={version}" if version else pip_plugin_name
-        run_pip_as_pioreactor(
-            [
-                "install",
-                "--upgrade",
-                "--force-reinstall",
-                "--ignore-installed",
-                requirement,
-            ]
-        )
+        # only upgrade dependencies the plugin needs: forcing them over the installed ones
+        # replaced pinned packages like Adafruit-Blinka with newer, incompatible versions.
+        run_pip_as_pioreactor(["install", "--upgrade", requirement])
         return True
 
 
@@ -341,9 +335,19 @@ def apply_additional_sql(install_folder: Path, database_path: Path) -> bool:
         return False
 
     sql = additional_sql_path.read_text(encoding="utf-8")
-    with closing(sqlite3.connect(database_path)) as db:
-        with db:
+    with closing(sqlite3.connect(database_path, autocommit=False)) as db, db:
+        # Plugins may include their own BEGIN/COMMIT. Only the installer may commit,
+        # after the whole script succeeds. An explicit ROLLBACK aborts the install.
+        def keep_install_transaction(action: int, operation: str | None, *_: str | None) -> int:
+            if action == sqlite3.SQLITE_TRANSACTION:
+                return sqlite3.SQLITE_IGNORE if operation in ("BEGIN", "COMMIT") else sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        db.set_authorizer(keep_install_transaction)
+        try:
             db.executescript(sql)
+        finally:
+            db.set_authorizer(None)
 
     return True
 

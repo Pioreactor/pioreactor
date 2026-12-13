@@ -10,7 +10,6 @@ import Divider from "@mui/material/Divider";
 import Dialog from "@mui/material/Dialog";
 import DialogContent from "@mui/material/DialogContent";
 import DialogTitle from "@mui/material/DialogTitle";
-import IconButton from "@mui/material/IconButton";
 import InputAdornment from "@mui/material/InputAdornment";
 import Switch from "@mui/material/Switch";
 import Tab from "@mui/material/Tab";
@@ -19,7 +18,6 @@ import { Table, TableBody, TableCell, TableHead, TableRow } from "@mui/material"
 import TextField from "@mui/material/TextField";
 import Typography from "@mui/material/Typography";
 import CancelIcon from "@mui/icons-material/Cancel";
-import CloseIcon from "@mui/icons-material/Close";
 import CalibrationIcon from "./CalibrationIcon";
 import { alpha, keyframes, styled } from "@mui/material/styles";
 import { useConfirm } from "material-ui-confirm";
@@ -46,9 +44,10 @@ import {
 } from "../utils/jobs";
 import { fetchTaskResult, getUnitTaskResult } from "../utils/tasks";
 import { experimentPathSegment } from "../utils/url";
+import DialogCloseButton from "./DialogCloseButton";
+import { textIcon } from "../theme";
 
 export const TOPIC_SIGNATURE_SEPARATOR = "\u0000";
-export const textIcon = { verticalAlign: "middle", margin: "0px 3px" };
 
 export function getPioreactorCardMonitorTopics({ unit, experiment }) {
   if (!unit || !experiment) {
@@ -237,18 +236,7 @@ export function CalibrateDialog({
             <Tab label="Estimators" />
             <Tab label="Blanks" />
           </Tabs>
-          <IconButton
-            aria-label="close"
-            onClick={handleClose}
-            sx={{
-              position: "absolute",
-              right: 8,
-              top: 8,
-              color: (theme) => theme.palette.grey[500],
-            }}
-          >
-            <CloseIcon />
-          </IconButton>
+          <DialogCloseButton onClick={handleClose} />
         </DialogTitle>
         <DialogContent>
           <TabPanel value={tabValue} index={2}>
@@ -330,7 +318,7 @@ export function CalibrateDialog({
                             sx={{ maxWidth: "300px" }}
                             clickable
                             component={Link}
-                            to={`/estimators/${unit}/${device}/${estimatorName}`}
+                            to={`/estimators/${unit}/${device}/${encodeURIComponent(estimatorName)}`}
                           />
                         </TableCell>
                         <TableCell align="left" sx={{ padding: "6px 0px" }}>
@@ -386,7 +374,7 @@ export function CalibrateDialog({
                             clickable
                             component={Link}
                             sx={{ maxWidth: "300px" }}
-                            to={`/calibrations/${unit}/${device}/${calName}`}
+                            to={`/calibrations/${unit}/${device}/${encodeURIComponent(calName)}`}
                           />
                         </TableCell>
                         <TableCell align="left" sx={{ padding: "6px 0px" }}>
@@ -558,7 +546,7 @@ export function DescriptorStatusMessage({ status, errorText = "Job controls unav
   return null;
 }
 
-export function TabPanel({ children, value, index, ...other }) {
+export function TabPanel({ children, render, value, index, ...other }) {
   return (
     <div
       role="tabpanel"
@@ -569,7 +557,7 @@ export function TabPanel({ children, value, index, ...other }) {
       {...other}
     >
       {value === index && (
-        <div>{children}</div>
+        <div>{render ? render() : children}</div>
       )}
     </div>
   );
@@ -642,9 +630,9 @@ const SELF_TEST_GROUPS = [
   },
 ];
 
-function getAvailableSelfTestGroupsForKeys(keys, cameraEnabled) {
+function getAvailableSelfTestGroupsForKeys(keys, cameraDetected) {
   const availableKeys = new Set(keys);
-  const groups = cameraEnabled
+  const groups = cameraDetected
     ? [...SELF_TEST_GROUPS, {
       title: "Camera",
       tests: [{ key: "test_camera_capture", label: "Camera captures an image" }],
@@ -658,20 +646,20 @@ function getAvailableSelfTestGroupsForKeys(keys, cameraEnabled) {
     .filter((group) => group.tests.length > 0);
 }
 
-export function getAvailableSelfTestGroupsFromSettings(selfTestSettings, cameraEnabled) {
+export function getAvailableSelfTestGroupsFromSettings(selfTestSettings, cameraDetected) {
   if (!selfTestSettings) {
     return [];
   }
-  return getAvailableSelfTestGroupsForKeys(Object.keys(selfTestSettings), cameraEnabled);
+  return getAvailableSelfTestGroupsForKeys(Object.keys(selfTestSettings), cameraDetected);
 }
 
-export function getAvailableSelfTestGroupsFromDefinition(selfTestDefinition, cameraEnabled) {
+export function getAvailableSelfTestGroupsFromDefinition(selfTestDefinition, cameraDetected) {
   if (!selfTestDefinition) {
     return [];
   }
   return getAvailableSelfTestGroupsForKeys(
     selfTestDefinition.published_settings.map((field) => field.key),
-    cameraEnabled,
+    cameraDetected,
   );
 }
 
@@ -863,8 +851,9 @@ export function SettingTextField({
   id,
 }) {
   const committedValue = initialValue ?? "";
+  const inputRef = React.useRef(null);
   const [draftValue, setDraftValue] = React.useState(committedValue);
-  const [activeSubmit, setActiveSumbit] = React.useState(false);
+  const [hasLocalEdits, setHasLocalEdits] = React.useState(false);
   const [isPendingConfirmation, setIsPendingConfirmation] = React.useState(false);
   const unitSize = (units || "").length > 8 ? "large" : "normal";
   const textFieldMaxWidth = unitSize === "large" ? "240px" : "180px";
@@ -873,10 +862,10 @@ export function SettingTextField({
     setIsPendingConfirmation(false);
   }
 
-  const value = (activeSubmit || isPendingConfirmation) ? draftValue : committedValue;
+  const value = (hasLocalEdits || isPendingConfirmation) ? draftValue : committedValue;
 
   const onChange = (e) => {
-    setActiveSumbit(true);
+    setHasLocalEdits(true);
     setIsPendingConfirmation(false);
     setDraftValue(e.target.value);
   };
@@ -888,6 +877,8 @@ export function SettingTextField({
   };
 
   const onSubmit = () => {
+    if (disabled || !hasLocalEdits) return;
+
     onUpdate(job, setting, draftValue);
     if (value !== "") {
       setSnackbarMessage(`Updating to ${value}${!units ? "" : ` ${units}`}.`);
@@ -895,14 +886,20 @@ export function SettingTextField({
       setSnackbarMessage("Updating.");
     }
     setSnackbarOpen(true);
-    setActiveSumbit(false);
+    setHasLocalEdits(false);
     setIsPendingConfirmation(true);
   };
 
+  const onCancel = () => {
+    setHasLocalEdits(false);
+    inputRef.current?.blur();
+  };
+
   return (
-    <Box sx={{ display: "flex" }}>
+    <Box sx={{ display: "flex", flexWrap: "wrap", gap: 1, mt: 2 }}>
       <TextField
         id={id}
+        inputRef={inputRef}
         size="small"
         autoComplete="off"
         disabled={disabled}
@@ -916,17 +913,20 @@ export function SettingTextField({
         variant="outlined"
         onChange={onChange}
         onKeyPress={onKeyPress}
-        sx={{ mt: 2, maxWidth: textFieldMaxWidth }}
+        sx={{ maxWidth: textFieldMaxWidth }}
       />
-      <Button
-        size="small"
-        color="primary"
-        disabled={!activeSubmit}
-        onClick={onSubmit}
-        sx={{  mt: "15px", ml: "7px", display: disabled ? "none" : undefined }}
-      >
-        Update
-      </Button>
+      {!disabled && (
+        <Box sx={{ display: "flex", gap: 1 }}>
+          <Button size="small" disabled={!hasLocalEdits} onClick={onSubmit}>
+            Update
+          </Button>
+          {hasLocalEdits && (
+            <Button size="small" color="secondary" onClick={onCancel}>
+              Cancel
+            </Button>
+          )}
+        </Box>
+      )}
     </Box>
   );
 }
@@ -984,10 +984,10 @@ export function SettingNumericField({
   id,
 }) {
   const committedValue = initialValue ?? "";
+  const inputRef = React.useRef(null);
   const [draftValue, setDraftValue] = React.useState(committedValue);
   const [error, setError] = React.useState(false);
   const [hasLocalEdits, setHasLocalEdits] = React.useState(false);
-  const [activeSubmit, setActiveSubmit] = React.useState(false);
   const [isPendingConfirmation, setIsPendingConfirmation] = React.useState(false);
   const unitSize = (units || "").length > 8 ? "large" : "normal";
   const textFieldMaxWidth = unitSize === "large" ? "220px" : "160px";
@@ -1029,7 +1029,6 @@ export function SettingNumericField({
     const isValid = validateNumericInput(input);
     setError(!isValid);
     setHasLocalEdits(true);
-    setActiveSubmit(isValid);
     setIsPendingConfirmation(false);
     setDraftValue(input);
   };
@@ -1041,21 +1040,27 @@ export function SettingNumericField({
   };
 
   const onSubmit = () => {
-    if (!error) {
-      onUpdate(job, setting, draftValue);
-      const message = value !== "" ? `Updating to ${value}${units ? ` ${units}` : ""}.` : "Updating.";
-      setSnackbarMessage(message);
-      setSnackbarOpen(true);
-      setHasLocalEdits(false);
-      setActiveSubmit(false);
-      setIsPendingConfirmation(true);
-    }
+    if (disabled || !hasLocalEdits || error) return;
+
+    onUpdate(job, setting, draftValue);
+    const message = value !== "" ? `Updating to ${value}${units ? ` ${units}` : ""}.` : "Updating.";
+    setSnackbarMessage(message);
+    setSnackbarOpen(true);
+    setHasLocalEdits(false);
+    setIsPendingConfirmation(true);
+  };
+
+  const onCancel = () => {
+    setHasLocalEdits(false);
+    setError(false);
+    inputRef.current?.blur();
   };
 
   return (
-    <Box sx={{ display: "flex" }}>
+    <Box sx={{ display: "flex", flexWrap: "wrap", gap: 1, mt: 2 }}>
       <TextField
         id={id}
+        inputRef={inputRef}
         type="number"
         size="small"
         autoComplete="off"
@@ -1076,17 +1081,20 @@ export function SettingNumericField({
         variant="outlined"
         onChange={onChange}
         onKeyPress={onKeyPress}
-        sx={{ mt: 2, minWidth: "180px", maxWidth: textFieldMaxWidth }}
+        sx={{ minWidth: "180px", maxWidth: textFieldMaxWidth }}
       />
-      <Button
-        size="small"
-        color="primary"
-        disabled={!activeSubmit || error}
-        onClick={onSubmit}
-        sx={{  mt: "15px", ml: "7px", display: disabled ? "none" : undefined }}
-      >
-        Update
-      </Button>
+      {!disabled && (
+        <Box sx={{ display: "flex", gap: 1 }}>
+          <Button size="small" disabled={!hasLocalEdits || error} onClick={onSubmit}>
+            Update
+          </Button>
+          {hasLocalEdits && (
+            <Button size="small" color="secondary" onClick={onCancel}>
+              Cancel
+            </Button>
+          )}
+        </Box>
+      )}
     </Box>
   );
 }

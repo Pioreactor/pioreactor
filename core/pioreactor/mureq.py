@@ -8,8 +8,8 @@ mureq is copyright 2021 by its contributors and is released under the
 """
 # typed module with type hints
 import contextlib
-import io
 import os.path
+import re
 import ssl
 import urllib.parse
 from http.client import HTTPConnection
@@ -31,6 +31,7 @@ __all__ = [
     "DEFAULT_UA",
     "HTTPErrorStatus",
     "HTTPException",
+    "RequestNotSent",
     "Response",
     "TooManyRedirects",
     "basic_auth",
@@ -44,9 +45,15 @@ __all__ = [
     "yield_response",
 ]
 
+_NON_ESCAPE_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
+
 
 DEFAULT_TIMEOUT = 10.0
 DEFAULT_UA = "Python/Pioreactor"
+
+
+class RequestNotSent(HTTPException):
+    """The initial connection failed before any HTTP request was sent."""
 
 
 def basic_auth(username: str, password: str) -> str:
@@ -202,6 +209,11 @@ def yield_response(
         enc_params = ""  # don't reappend enc_params if we get redirected
         visited_urls.append(url)
         try:
+            if len(visited_urls) == 1:
+                try:
+                    conn.connect()
+                except OSError as exc:
+                    raise RequestNotSent(str(exc)) from exc
             try:
                 conn.request(method, path, headers=dict(headers), body=prepared_body)
                 response = conn.getresponse()
@@ -270,18 +282,6 @@ class Response:
     def json(self) -> Any:
         """Attempts to deserialize the response body as UTF-8 encoded JSON."""
         return loads(self.body)
-
-    def _debugstr(self) -> str:
-        buf = io.StringIO()
-        print("HTTP", self.status_code, file=buf)
-        for k, v in self.headers.items():
-            print(f"{k}: {v}", file=buf)
-        print(file=buf)
-        try:
-            print(self.body.decode("utf-8"), file=buf)
-        except UnicodeDecodeError:
-            print(f"<{len(self.body)} bytes binary data>", file=buf)
-        return buf.getvalue()
 
 
 class TooManyRedirects(HTTPException):
@@ -469,7 +469,12 @@ def _prepare_request(
     if is_unix and unix_socket is None:
         unix_socket = urllib.parse.unquote(parsed_url.netloc)
 
-    path = urllib.parse.quote(parsed_url.path)
+    # Keep escapes that callers already applied (e.g. a `#` or `?` inside a name), so they
+    # aren't encoded twice. A stray `%` that isn't an escape is still encoded.
+    if _NON_ESCAPE_PERCENT.search(parsed_url.path):
+        path = urllib.parse.quote(parsed_url.path)
+    else:
+        path = urllib.parse.quote(parsed_url.path, safe="/%")
 
     if parsed_url.query:
         if enc_params:

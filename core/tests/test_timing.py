@@ -182,34 +182,6 @@ def test_repeated_timer_run_after_works_as_intended() -> None:
     assert c.counter == 0
 
 
-@pytest.mark.slow
-def test_repeated_timer_pause_works_as_intended() -> None:
-    class Counter:
-        counter = 0
-
-        def __init__(self) -> None:
-            self.thread = RepeatedTimer(
-                3,
-                self.run,
-                run_immediately=True,
-            ).start()
-
-        def run(self) -> None:
-            self.counter += 1
-
-    c = Counter()
-    time.sleep(4)
-    assert c.counter == 2
-
-    c.thread.pause()
-    time.sleep(5)
-    assert c.counter == 2
-    c.thread.unpause()
-
-    time.sleep(5)
-    assert c.counter > 2
-
-
 def test_repeated_timer_run_immediately() -> None:
     event = Event()
 

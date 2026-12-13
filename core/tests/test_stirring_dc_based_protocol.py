@@ -6,22 +6,18 @@ from datetime import timezone
 from unittest.mock import MagicMock
 
 import pytest
+from pioreactor import pubsub
 from pioreactor.calibrations.protocols import stirring_dc_based
 from pioreactor.calibrations.session_flow import SessionContext
 from pioreactor.calibrations.session_flow import SessionInputs
 from pioreactor.calibrations.structured_session import CalibrationSession
 from pioreactor.calibrations.structured_session import utc_iso_timestamp
 from pioreactor.config import config
-from pioreactor.config import temporary_config_change
 from pioreactor.whoami import get_testing_experiment_name
 
 
-def test_resolve_dc_bounds_uses_config_defaults() -> None:
-    with temporary_config_change(config, "stirring.config", "initial_duty_cycle", "30"):
-        min_dc, max_dc = stirring_dc_based._resolve_dc_bounds(None, None)
-
-    assert min_dc == pytest.approx(19.8)
-    assert max_dc == pytest.approx(39.9)
+def test_resolve_dc_bounds_covers_low_duty_cycles_by_default() -> None:
+    assert stirring_dc_based._resolve_dc_bounds(None, None) == (10.0, 70.0)
 
 
 def test_resolve_dc_bounds_requires_both_values() -> None:
@@ -87,7 +83,7 @@ def test_on_session_abort_requests_stirring_job_cleanup(monkeypatch: pytest.Monk
     def fake_publish(topic: str, message: bytes, qos: int) -> None:
         calls.append((topic, message, qos))
 
-    monkeypatch.setattr(stirring_dc_based, "publish", fake_publish)
+    monkeypatch.setattr(pubsub, "publish", fake_publish)
     stirring_dc_based.DCBasedStirringProtocol.on_session_abort(_dummy_session())
 
     assert calls == [
@@ -107,13 +103,19 @@ def test_on_session_abort_requests_stirring_job_cleanup(monkeypatch: pytest.Monk
 def test_on_session_abort_aggregates_stirring_cleanup_errors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    attempted = []
+
     def failing_publish(topic: str, message: bytes, qos: int) -> None:
         job_name = topic.split("/")[-3]
-        raise RuntimeError(f"failed {job_name}")
+        attempted.append(job_name)
+        raise OSError(f"{job_name} publish timed out")
 
-    monkeypatch.setattr(stirring_dc_based, "publish", failing_publish)
-    with pytest.raises(RuntimeError, match="failed stirring_calibration"):
+    monkeypatch.setattr(pubsub, "publish", failing_publish)
+    with pytest.raises(RuntimeError) as error:
         stirring_dc_based.DCBasedStirringProtocol.on_session_abort(_dummy_session())
+    assert set(attempted) == {"stirring_calibration", "stirring"}
+    for job_name in attempted:
+        assert f"{job_name} publish timed out" in str(error.value)
 
 
 @pytest.fixture
@@ -164,19 +166,25 @@ def test_collect_stirring_measurements_reports_no_positive_rpm(
         "No positive RPM readings were detected between 10% and 20% duty cycle. "
         "Check that the stirring motor turns and the heating PCB is connected."
     )
-    assert rpm_calculator.estimate.call_count == 15
+    assert rpm_calculator.estimate.call_count == 16
     rpm_calculator.__exit__.assert_called_once()
     stirrer.__exit__.assert_called_once()
     lifecycle.__exit__.assert_called_once()
 
 
-def test_collect_stirring_measurements_keeps_positive_rpm_pairs(
+def test_collect_stirring_measurements_kicks_each_reading_and_drops_stalls(
     stirring_measurement_hardware: tuple[MagicMock, MagicMock, MagicMock],
 ) -> None:
-    _, rpm_calculator, _ = stirring_measurement_hardware
-    rpm_calculator.estimate.side_effect = [0.0, 100.0, 200.0, 0.0, 300.0] * 3
+    _, rpm_calculator, stirrer = stirring_measurement_hardware
 
-    dcs, rpms = stirring_dc_based.collect_stirring_measurements(min_dc=10.0, max_dc=20.0)
+    def measure_rpm(_seconds: float) -> float:
+        (dc,) = stirrer.spin_up.call_args.args
+        return 0.0 if dc < 15.0 else 10.0 * dc
 
-    assert dcs == [17.5, 15.0, 10.0, 12.5, 15.0, 20.0, 17.5, 15.0, 10.0]
-    assert rpms == [100.0, 200.0, 300.0] * 3
+    rpm_calculator.estimate.side_effect = measure_rpm
+
+    dcs, rpms = stirring_dc_based.collect_stirring_measurements(min_dc=10.0, max_dc=45.0)
+
+    assert stirrer.spin_up.call_count == 16
+    assert sorted(dcs) == sorted([15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0] * 2)
+    assert rpms == [10.0 * dc for dc in dcs]

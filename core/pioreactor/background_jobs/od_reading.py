@@ -354,7 +354,7 @@ class ADCReader(LoggerMixin):
             )
 
             publish(
-                f"pioreactor/{self.unit}/{self.experiment}/monitor/flicker_led_with_error_code",
+                f"pioreactor/{self.unit}/{self.experiment}/monitor/commands/blink_error",
                 error_codes.ADC_INPUT_TOO_HIGH,
             )
             # kill ourselves - this will hopefully kill ODReader.
@@ -370,7 +370,7 @@ class ADCReader(LoggerMixin):
                 f"An ADC channel is recording a very high voltage, {round(value, 2)}V. It's recommended to keep it less than 3.0V. Suggestion: decrease the IR intensity, or change the PD angle to a lower angle."
             )
             publish(
-                f"pioreactor/{self.unit}/{self.experiment}/monitor/flicker_led_with_error_code",
+                f"pioreactor/{self.unit}/{self.experiment}/monitor/commands/blink_error",
                 error_codes.ADC_INPUT_TOO_HIGH,
             )
             return
@@ -433,8 +433,9 @@ class ADCReader(LoggerMixin):
         n = x_.shape[0]
 
         tau = 2 * np.pi
-        sin_x = np.sin(freq * tau * x_)
-        cos_x = np.cos(freq * tau * x_)
+        phase = freq * tau * x_
+        sin_x = np.sin(phase)
+        cos_x = np.cos(phase)
 
         sum_sin = sin_x.sum()
         sum_cos = cos_x.sum()
@@ -480,11 +481,11 @@ class ADCReader(LoggerMixin):
             # between candidate AC frequencies.
             AIC = -math.inf
 
-        if np.sqrt(b**2 + c**2) <= 1e-20:
+        A = np.sqrt(b**2 + c**2)
+        if A <= 1e-20:
             A = 0
             phi = 0
         else:
-            A = np.sqrt(b**2 + c**2)
             phi = np.arctan2(c, b)
 
         return (float(C), float(A), float(phi)), AIC
@@ -1040,8 +1041,9 @@ class CachedCalibrationTransformer(LoggerMixin, CalibrationTransformerProtocol):
 
         def _calibrate_signal(observed_voltage: pt.Voltage) -> pt.OD:
             try:
-                recorded_ods = calibration_data.recorded_data["x"]
-                recorded_voltages = calibration_data.recorded_data["y"]
+                recorded_data = calibration_data.included_recorded_data()
+                recorded_ods = recorded_data["x"]
+                recorded_voltages = recorded_data["y"]
                 min_OD, max_OD = min(recorded_ods), max(recorded_ods)
                 voltage_od_pairs = list(zip(recorded_voltages, recorded_ods))
                 min_voltage, od_at_min_voltage = min(voltage_od_pairs, key=lambda pair: pair[0])
@@ -1068,26 +1070,27 @@ class CachedCalibrationTransformer(LoggerMixin, CalibrationTransformerProtocol):
 
             try:
                 return calibration_data.y_to_x(observed_voltage, enforce_bounds=True)
-            except exc.NoSolutionsFoundError:
+            except (
+                exc.NoSolutionsFoundError,
+                exc.SolutionBelowDomainError,
+                exc.SolutionAboveDomainError,
+            ) as error:
+                reported_od = clamp_to_recorded_extrema()
                 if self._should_warn_about_bounds():
+                    if isinstance(error, exc.NoSolutionsFoundError):
+                        reason = "The fitted curve has no solution for this signal."
+                    else:
+                        above = isinstance(error, exc.SolutionAboveDomainError)
+                        bound = max_OD if above else min_OD
+                        direction = "above" if above else "below"
+                        reason = (
+                            f"The fitted curve maps this signal {direction} the calibrated OD bound of {bound:.4g} "
+                            f"(fitted voltage at this bound: {calibration_data.x_to_y(bound):.4g} V)."
+                        )
                     self.logger.warning(
-                        f"No solution found for calibrated signal. Trimming signal. Calibrated for OD=[{min_OD:0.3g}, {max_OD:0.3g}], V=[{min_voltage:0.3g}, {max_voltage:0.3g}]. Observed {observed_voltage:0.3f}V, which would map outside the allowed values."
+                        f"Observed {observed_voltage:.4g} V. {reason} Reporting OD {reported_od:.4g}."
                     )
-                return clamp_to_recorded_extrema()
-            except exc.SolutionBelowDomainError:
-                if self._should_warn_about_bounds():
-                    below_or_above = "below" if observed_voltage <= min_voltage else "outside of"
-                    self.logger.warning(
-                        f"Signal {below_or_above} suggested calibration range. Trimming signal. Calibrated for OD=[{min_OD:0.3g}, {max_OD:0.3g}], V=[{min_voltage:0.3g}, {max_voltage:0.3g}]. Observed {observed_voltage:0.3f}V, which would map outside the allowed values."
-                    )
-                return clamp_to_recorded_extrema()
-            except exc.SolutionAboveDomainError:
-                if self._should_warn_about_bounds():
-                    above_or_outside = "above" if observed_voltage >= max_voltage else "outside of"
-                    self.logger.warning(
-                        f"Signal {above_or_outside} suggested calibration range. Trimming signal. Calibrated for OD=[{min_OD:0.3g}, {max_OD:0.3g}], V=[{min_voltage:0.3g}, {max_voltage:0.3g}]. Observed {observed_voltage:0.3f}V, which would map outside the allowed values."
-                    )
-                return clamp_to_recorded_extrema()
+                return reported_od
 
         return HydratedCalibrationModel(
             calibration_name=calibration_data.calibration_name,
@@ -1259,21 +1262,21 @@ class ODReader(BackgroundJob):
         "first_od_obs_time": {"datatype": "float", "settable": False},
         "ir_led_intensity": {"datatype": "float", "settable": True, "unit": "%"},
         "interval": {"datatype": "float", "settable": True, "unit": "s"},
-        "relative_intensity_of_ir_led": {"datatype": "json", "settable": False},
+        "relative_intensity_of_ir_led": {"datatype": "json", "settable": False, "retain": False},
         "ods": {"datatype": "ODReadings", "settable": False},
-        "od1": {"datatype": "ODReading", "settable": False},
-        "od2": {"datatype": "ODReading", "settable": False},
-        "od3": {"datatype": "ODReading", "settable": False},
-        "od4": {"datatype": "ODReading", "settable": False},
+        "od1": {"datatype": "ODReading", "settable": False, "retain": False},
+        "od2": {"datatype": "ODReading", "settable": False, "retain": False},
+        "od3": {"datatype": "ODReading", "settable": False, "retain": False},
+        "od4": {"datatype": "ODReading", "settable": False, "retain": False},
         # below are only used if a calibration is used
-        "raw_od1": {"datatype": "RawODReading", "settable": False},
-        "raw_od2": {"datatype": "RawODReading", "settable": False},
-        "raw_od3": {"datatype": "RawODReading", "settable": False},
-        "raw_od4": {"datatype": "RawODReading", "settable": False},
-        "calibrated_od1": {"datatype": "CalibratedODReading", "settable": False},
-        "calibrated_od2": {"datatype": "CalibratedODReading", "settable": False},
-        "calibrated_od3": {"datatype": "CalibratedODReading", "settable": False},
-        "calibrated_od4": {"datatype": "CalibratedODReading", "settable": False},
+        "raw_od1": {"datatype": "RawODReading", "settable": False, "retain": False},
+        "raw_od2": {"datatype": "RawODReading", "settable": False, "retain": False},
+        "raw_od3": {"datatype": "RawODReading", "settable": False, "retain": False},
+        "raw_od4": {"datatype": "RawODReading", "settable": False, "retain": False},
+        "calibrated_od1": {"datatype": "CalibratedODReading", "settable": False, "retain": False},
+        "calibrated_od2": {"datatype": "CalibratedODReading", "settable": False, "retain": False},
+        "calibrated_od3": {"datatype": "CalibratedODReading", "settable": False, "retain": False},
+        "calibrated_od4": {"datatype": "CalibratedODReading", "settable": False, "retain": False},
         # below are used if a sensor fusion is used
         "od_fused": {"datatype": "ODFused", "settable": False},
     }
@@ -1848,7 +1851,8 @@ def start_od_reading(
     if calibration is True:
         from pioreactor.calibrations import load_active_calibration
 
-        calibrations_to_use = [load_active_calibration(f"od{angle}") for angle in channel_angle_map.values()]  # type: ignore
+        # one lookup per angle: two channels at the same angle share a single active calibration.
+        calibrations_to_use = [load_active_calibration(f"od{angle}") for angle in dict.fromkeys(channel_angle_map.values())]  # type: ignore
     elif isinstance(calibration, list):
         calibrations_to_use = list(calibration)
     elif isinstance(calibration, structs.CalibrationBase):
@@ -1860,12 +1864,23 @@ def start_od_reading(
         CachedCalibrationTransformer() if calibration else NullCalibrationTransformer()
     )
 
+    # Current invariant: a hydrated calibration model was created on the same PD channel, angle, and
+    # IR LED intensity that it is applied to.
     for calibration_item in calibrations_to_use:
-        if (
-            calibration_item is not None
-            and calibration_item.pd_channel in channel_angle_map
-            and calibration_item.ir_led_intensity != intensity
-        ):
+        if calibration_item is None:
+            continue
+
+        configured_angle = channel_angle_map.get(calibration_item.pd_channel)
+        if configured_angle != calibration_item.angle:
+            message = (
+                f"OD calibration `{calibration_item.calibration_name}` was created at {calibration_item.angle}° on PD channel {calibration_item.pd_channel}, "
+                f"but that channel is now configured as {configured_angle or 'unused'} in [od_config.photodiode_channel]. "
+                "Recalibrate, restore the configuration, or clear the active calibration."
+            )
+            create_logger("od_reading", unit=unit, experiment=experiment).error(message)
+            raise exc.CalibrationError(message)
+
+        if calibration_item.ir_led_intensity != intensity:
             message = (
                 f"OD calibration `{calibration_item.calibration_name}` for channel {calibration_item.pd_channel} "
                 f"requires IR LED intensity {calibration_item.ir_led_intensity}%, but IR LED intensity is {intensity}%."
@@ -1877,9 +1892,17 @@ def start_od_reading(
     # use an OD fusion estimator?
     estimator_to_use: structs.ODFusionEstimator | None = None
     if estimator is True:
+        from msgspec import DecodeError
         from pioreactor.estimators import load_active_estimator
 
-        maybe_estimator = load_active_estimator(pt.OD_FUSED_DEVICE)
+        try:
+            maybe_estimator = load_active_estimator(pt.OD_FUSED_DEVICE)
+        except (OSError, DecodeError) as e:
+            # Not fatal, like the intensity mismatch below: OD readings are still useful without od_fused.
+            create_logger("od_reading", unit=unit, experiment=experiment).error(
+                f"Unable to load the active OD estimator: {e}. Skipping od_fused."
+            )
+            maybe_estimator = None
         if isinstance(maybe_estimator, structs.ODFusionEstimator):
             estimator_to_use = maybe_estimator
     elif isinstance(estimator, structs.ODFusionEstimator):

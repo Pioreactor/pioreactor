@@ -7,6 +7,10 @@ class PWMError(OSError):
     """
 
 
+class PWMLockedError(PWMError):
+    """The pin belongs to another live or unidentifiable owner."""
+
+
 class HardwareError(OSError):
     """
     A hardware device error
@@ -73,10 +77,8 @@ class RoleError(Exception):
     """
 
 
-class MQTTValueError(ValueError):
-    """
-    Data from MQTT is not expected / correct
-    """
+class ProfileSettingUnavailable(ValueError):
+    """The worker could not supply a setting referenced by an experiment profile."""
 
 
 class RsyncError(OSError):

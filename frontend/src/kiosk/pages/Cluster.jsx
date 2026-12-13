@@ -870,7 +870,7 @@ function ExperimentsTab({ cluster, tabs }) {
                   <ExperimentRow
                     key={row.experiment}
                     experiment={row.experiment}
-                    subtitle={formatDate(row.created_at)}
+                    subtitle={formatDate(row.started_at ?? row.created_at)}
                     onOpen={onOpen}
                   />
                 ))}

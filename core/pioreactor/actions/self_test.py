@@ -30,7 +30,7 @@ from pioreactor.background_jobs.od_reading import IR_keyword
 from pioreactor.background_jobs.od_reading import REF_keyword
 from pioreactor.background_jobs.od_reading import start_od_reading
 from pioreactor.camera import camera_captured_image
-from pioreactor.camera import camera_is_enabled
+from pioreactor.camera import get_camera_detection_status
 from pioreactor.config import config
 from pioreactor.hardware import get_available_pd_channels
 from pioreactor.hardware import is_HAT_present
@@ -608,7 +608,8 @@ def test_aux_power_is_not_too_high(
     client: managed_lifecycle, logger: CustomLogger, unit: str, experiment: str
 ) -> None:
     assert is_HAT_present(), "HAT was not detected."
-    assert voltage_in_aux() <= 18.0, f"Voltage measured {voltage_in_aux()} > 18.0V"
+    aux_voltage = voltage_in_aux()
+    assert aux_voltage <= 18.0, f"Voltage measured {aux_voltage} > 18.0V"
 
 
 def test_positive_correlation_between_rpm_and_stirring(
@@ -616,7 +617,8 @@ def test_positive_correlation_between_rpm_and_stirring(
 ) -> None:
     assert is_HAT_present(), "HAT was not detected."
     assert is_heating_pcb_present(), "Heating PCB was not detected."
-    assert voltage_in_aux() <= 18.0, f"Voltage measured {voltage_in_aux()} > 18.0V"
+    aux_voltage = voltage_in_aux()
+    assert aux_voltage <= 18.0, f"Voltage measured {aux_voltage} > 18.0V"
 
     initial_dc = config.getfloat("stirring.config", "initial_duty_cycle")
 
@@ -680,7 +682,7 @@ BUILTIN_SELF_TESTS: tuple[SelfTest, ...] = (
 
 def get_builtin_self_tests() -> list[SelfTest]:
     tests = list(BUILTIN_SELF_TESTS)
-    if camera_is_enabled():
+    if get_camera_detection_status() == "detected":
         tests.append(test_camera_capture)
     return tests
 
@@ -698,7 +700,6 @@ def run_tests(
 
     for test in tests_to_run:
         if managed_state.exit_event.is_set():
-            logger.info("Self-test interrupted, stopping remaining tests.")
             break
 
         test_name = test.__name__
@@ -755,8 +756,8 @@ def get_all_test_names() -> Iterator[str]:
 
 @click.command(name="self_test")
 @click.option("-k", help="see pytest's -k argument", type=str)
-@click.option("--retry-failed", is_flag=True, help="retry only previous failed tests", type=str)
-def click_self_test(k: str | None, retry_failed: bool) -> int:
+@click.option("--retry-failed", is_flag=True, help="retry only previous failed tests")
+def click_self_test(k: str | None, retry_failed: bool) -> None:
     """
     Test the input/output in the Pioreactor
     """
@@ -785,9 +786,16 @@ def click_self_test(k: str | None, retry_failed: bool) -> int:
         if k:
             tests_to_run = [test for test in tests_to_run if k in test.__name__]
 
+        if not tests_to_run:
+            # Keep the retained result: nothing ran, so nothing changed.
+            logger.info("No tests ran 🟡")
+            if k:
+                raise click.UsageError(f"No selected self-tests match {k!r}.")
+            return
+
         logger.info(f"Starting self-test. Running {len(tests_to_run)} tests.")
 
-        # and clear the mqtt cache first
+        managed_state.publish_setting("all_tests_passed", None)
         for test in tests_to_run:
             managed_state.publish_setting(test.__name__, None)
             if test.__name__ == "test_all_positive_correlations_between_pds_and_leds":
@@ -804,18 +812,18 @@ def click_self_test(k: str | None, retry_failed: bool) -> int:
             raise click.Abort()
 
         count_tested, count_passed = results["count_tested"], results["count_passed"]
-        count_failures = int(count_tested - count_passed)
-
-        managed_state.publish_setting("all_tests_passed", int(count_failures == 0))
-
         if count_tested == 0:
             logger.info("No tests ran 🟡")
-        elif count_failures == 0:
-            logger.info("All tests passed ✅")
-        elif count_failures > 0:
-            logger.info(f"{count_failures} failed test{'s' if count_failures > 1 else ''} ❌")
-            failed_test_names = cast(list[str], results["failed_tests"])
-            failed_tests = "\n      ".join(f"{test_name}" for test_name in failed_test_names)
-            logger.debug(f"Failed tests:\n      {failed_tests}")
+            return
 
-        return int(count_failures > 0)
+        count_failures = int(count_tested - count_passed)
+        managed_state.publish_setting("all_tests_passed", int(count_failures == 0))
+        if count_failures == 0:
+            logger.info("All tests passed ✅")
+            return
+
+        logger.info(f"{count_failures} failed test{'s' if count_failures > 1 else ''} ❌")
+        failed_test_names = cast(list[str], results["failed_tests"])
+        failed_tests = "\n      ".join(f"{test_name}" for test_name in failed_test_names)
+        logger.debug(f"Failed tests:\n      {failed_tests}")
+        raise click.exceptions.Exit(1)

@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import gzip
 import json
 import sqlite3
 import zipfile
@@ -13,8 +14,10 @@ import pytest
 from flask import Flask
 from flask import g
 from flask.testing import FlaskClient
+from msgspec.yaml import encode as yaml_encode
 from pioreactor import structs
 from pioreactor.web.config import huey
+from pioreactor.web.utils import decode_ui_descriptor
 from pytest import MonkeyPatch
 
 from .conftest import capture_requests
@@ -103,16 +106,6 @@ def test_latest_experiment_endpoint(client) -> None:
     assert data["tags"] == ["media: Rich media", "organism: Bacteria", "archive", "fermentation", "priority"]
 
 
-def test_assignment_count(client) -> None:
-    response = client.get("/api/experiments/assignment_count")
-
-    assert response.status_code == 200
-    data = response.get_json()
-    assert len(data) == 3
-    assert data[0]["worker_count"] == 2
-    assert data[0]["experiment"] == "exp1"
-
-
 def test_get_workers(client) -> None:
     response = client.get("/api/workers")
     assert response.status_code == 200
@@ -147,6 +140,8 @@ def test_get_workers_includes_literal_ipv4_addresses(
 def test_delete_worker_asks_it_to_leave_and_forgets_its_address(
     client: FlaskClient, monkeypatch: MonkeyPatch, tmp_path: Path
 ) -> None:
+    from pioreactor.web.app import HOSTNAME
+
     dot_pioreactor = tmp_path / ".pioreactor"
     dot_pioreactor.mkdir()
     shared_config = dot_pioreactor / "config.ini"
@@ -160,8 +155,90 @@ def test_delete_worker_asks_it_to_leave_and_forgets_its_address(
     assert client.get("/api/workers/unit1").status_code == 404
     assert [(request.method, request.path) for request in requests] == [("POST", "/unit_api/cluster/leave")]
     assert requests[0].headers["X-Pioreactor-Target"] == "unit1"
-    assert requests[0].json == {"stop_activities": True}
+    assert requests[0].json == {"stop_activities": True, "leader": HOSTNAME}
     assert shared_config.read_text() == "[cluster.addresses]\n# keep\nunit2=10.0.0.6\n"
+
+
+@pytest.mark.parametrize("worker, exists", [("new-worker", False), ("unit2", True)])
+def test_failed_worker_setup_rolls_back_only_its_own_registration(
+    client: FlaskClient, monkeypatch: MonkeyPatch, tmp_path: Path, worker: str, exists: bool
+) -> None:
+    from urllib.parse import urlsplit
+
+    import click
+    from click.testing import CliRunner
+    from pioreactor import cluster_management
+    from pioreactor.mureq import Response
+
+    monkeypatch.setenv("RUN_PIOREACTOR", str(tmp_path))
+    identity = Mock(wraps=cluster_management.whoami)
+    identity.is_testing_env.return_value = False
+    monkeypatch.setattr(cluster_management, "whoami", identity)
+    monkeypatch.setattr(cluster_management, "_find_reachable_worker_add_address", lambda *_: "10.0.0.5")
+    monkeypatch.setattr(cluster_management, "_set_up_ssh_to_worker", Mock())
+    reboot = Mock()
+    monkeypatch.setattr(cluster_management.networking, "ssh", reboot)
+    worker_requests: list[str] = []
+
+    def request(method: str, url: str, **kwargs: object) -> Response:
+        path = urlsplit(url).path
+        if path.startswith("/unit_api/"):
+            worker_requests.append(path)
+            return Response(url, 200, Message(), b"{}")
+        reply = client.open(path, method=method, json=kwargs.get("json"))
+        return Response(url, reply.status_code, Message(), reply.data)
+
+    monkeypatch.setattr("pioreactor.mureq.request", request)
+    joins: list[str] = []
+
+    def reject_join(*args: object) -> None:
+        if not joins:
+            joins.append(worker)
+            competing = CliRunner().invoke(cluster_management.add_worker, [worker])
+            assert competing.exit_code != 0
+            assert "already in progress" in competing.output
+        raise click.ClickException("Stop activities before joining a cluster.")
+
+    monkeypatch.setattr(cluster_management, "_join_worker_to_cluster", reject_join)
+    before = client.get(f"/api/workers/{worker}")
+    result = CliRunner().invoke(cluster_management.add_worker, [worker])
+    assert result.exit_code == 1
+    assert "Stop activities before joining" in result.output
+    after = client.get(f"/api/workers/{worker}")
+    assert before.status_code == after.status_code == (200 if exists else 404)
+    assert before.get_json() == after.get_json()
+    assert worker_requests == []
+    reboot.assert_not_called()
+
+
+def test_stale_setup_rollback_preserves_replacement_registration(
+    client: FlaskClient, monkeypatch: MonkeyPatch
+) -> None:
+    clock = Mock()
+    clock.now.side_effect = [
+        datetime(2026, 11, 30, 10, 30, 0, microsecond, UTC) for microsecond in (150100, 150200)
+    ]
+    monkeypatch.setattr("pioreactor.web.api.datetime", clock)
+    worker = {"pioreactor_unit": "new-worker"}
+    created = client.put("/api/workers", json=worker)
+    receipt = created.get_json()["added_at"]
+    rollback_url = f"/api/workers/new-worker/registration/{receipt}"
+    assert client.delete(rollback_url).status_code == 204
+    replacement = client.put("/api/workers", json=worker)
+
+    assert client.delete(rollback_url).status_code == 204
+    assert client.get("/api/workers/new-worker").get_json()["added_at"] == replacement.get_json()["added_at"]
+
+
+def test_setup_rollback_keeps_a_worker_that_was_assigned_during_setup(client: FlaskClient) -> None:
+    worker = "new-worker"
+    receipt = client.put("/api/workers", json={"pioreactor_unit": worker}).get_json()["added_at"]
+    assigned = client.put("/api/experiments/exp1/workers", json={"pioreactor_unit": worker})
+    assert assigned.status_code == 200
+
+    assert client.delete(f"/api/workers/{worker}/registration/{receipt}").status_code == 204
+    assert client.get(f"/api/workers/{worker}").status_code == 200
+    assert client.get(f"/api/workers/{worker}/experiment").get_json()["experiment"] == "exp1"
 
 
 @pytest.mark.parametrize("pioreactor_unit", ["203.0.113.10", "unknown-worker"])
@@ -198,6 +275,61 @@ def test_system_fanout_allows_registered_unit_target(client: FlaskClient, monkey
     assert response.status_code == 202
     assert captured["endpoint"] == "/unit_api/system/reboot"
     assert captured["units"] == ["unit1"]
+
+
+@pytest.mark.parametrize(
+    "method,path",
+    [
+        ("GET", "calibrations/od90"),
+        ("DELETE", "calibrations/od90"),
+        ("PATCH", "active_calibrations/od90"),
+        ("GET", "estimators/od_fused"),
+        ("DELETE", "estimators/od_fused"),
+        ("PATCH", "active_estimators/od_fused"),
+    ],
+)
+def test_artifact_names_stay_encoded_when_forwarded_to_the_worker(
+    client: FlaskClient, monkeypatch: MonkeyPatch, method: str, path: str
+) -> None:
+    # Names may contain #, ? and %, which would cut or corrupt the worker URL if sent unencoded.
+    class FakeHueyTask:
+        id = "fake-task-id"
+
+    captured: dict[str, object] = {}
+
+    def fake_multicast(method_: str, endpoint: str, units: list[str], **_kwargs) -> FakeHueyTask:
+        captured["endpoint"] = endpoint
+        return FakeHueyTask()
+
+    monkeypatch.setattr("pioreactor.web.api.tasks.multicast", fake_multicast)
+
+    response = client.open(f"/api/workers/unit1/{path}/OD600%20%232%3F%25", method=method)
+
+    assert response.status_code == 202
+    assert captured["endpoint"] == f"/unit_api/{path}/OD600%20%232%3F%25"
+
+
+def test_experiment_names_stay_encoded_when_forwarded_to_the_worker(
+    client: FlaskClient, monkeypatch: MonkeyPatch
+) -> None:
+    class FakeHueyTask:
+        id = "fake-task-id"
+
+    captured: dict[str, object] = {}
+
+    def fake_multicast(method: str, endpoint: str, units: list[str], **_kwargs) -> FakeHueyTask:
+        captured["endpoint"] = endpoint
+        return FakeHueyTask()
+
+    monkeypatch.setattr("pioreactor.web.api.tasks.multicast", fake_multicast)
+
+    response = client.patch(
+        "/api/workers/unit1/bioreactor/update/experiments/batch%201%C2%B0C",
+        json={"values": {"current_volume_ml": 12.5}},
+    )
+
+    assert response.status_code == 202
+    assert captured["endpoint"] == "/unit_api/bioreactor/experiments/batch%201%C2%B0C"
 
 
 def test_system_fanout_task_result_returns_unit_envelope(
@@ -410,6 +542,18 @@ def test_get_worker(client) -> None:
     assert data["pioreactor_unit"] == "unit1"
     assert data["is_active"] == 1
     assert data["added_at"] == "2023-10-01T10:00:00Z"
+    assert data["experiment"] == "exp1"
+
+
+def test_get_worker_reports_unassigned_and_unknown_workers(client) -> None:
+    with capture_requests():
+        assert client.delete("/api/experiments/exp1/workers/unit2").status_code == 200
+
+    response = client.get("/api/workers/unit2")
+    assert response.status_code == 200
+    assert response.get_json()["experiment"] is None
+
+    assert client.get("/api/workers/not-a-unit").status_code == 404
 
 
 def test_get_experiment_assignment_for_worker(client) -> None:
@@ -459,63 +603,115 @@ def test_add_worker_to_experiment_publishes_retained_assignment(
     assert len(published) == 1
     topic, payload, kwargs = published[0]
     assert topic == "pioreactor/unit4/$experiment/assignment"
-    assert kwargs == {"retain": True}
+    assert kwargs["retain"] is True
+    assert kwargs["qos"] == 1
     assert payload["pioreactor_unit"] == "unit4"
     assert payload["experiment"] == "exp1"
     assert isinstance(payload["assigned_at"], str)
     assert isinstance(payload["updated_at"], str)
 
 
-def test_retry_assignment_to_same_experiment_is_a_noop(client: FlaskClient, monkeypatch: MonkeyPatch) -> None:
+def test_assignment_retry_republishes_after_broker_failure_without_repeating_reassignment(
+    client: FlaskClient, monkeypatch: MonkeyPatch
+) -> None:
     db = g._app_database
     db.execute("PRAGMA recursive_triggers = ON")
     triggers_path = Path(__file__).parents[3] / "packaging" / "shared-assets" / "sql" / "create_triggers.sql"
     db.executescript(triggers_path.read_text(encoding="utf-8"))
-
-    assignment_before = db.execute(
-        "SELECT * FROM experiment_worker_assignments WHERE pioreactor_unit = ?",
-        ("unit2",),
-    ).fetchone()
-    assert assignment_before is not None
     db.execute(
         """
-        INSERT INTO experiment_worker_assignments_history
-            (pioreactor_unit, experiment, assigned_at)
-        VALUES (?, ?, ?)
-        """,
-        (
-            assignment_before["pioreactor_unit"],
-            assignment_before["experiment"],
-            assignment_before["assigned_at"],
-        ),
+        INSERT INTO experiment_worker_assignments_history (pioreactor_unit, experiment, assigned_at)
+        SELECT pioreactor_unit, experiment, assigned_at FROM experiment_worker_assignments
+        WHERE pioreactor_unit = 'unit2'
+        """
     )
     db.commit()
-    history_before = db.execute(
-        "SELECT * FROM experiment_worker_assignments_history WHERE pioreactor_unit = ?",
-        ("unit2",),
-    ).fetchall()
+    publish = Mock(side_effect=[ConnectionRefusedError("MQTT unavailable"), None])
+    stop = Mock()
+    log = Mock()
+    monkeypatch.setattr("pioreactor.web.api.publish", publish)
+    monkeypatch.setattr("pioreactor.web.api.multicast_to_worker", stop)
+    monkeypatch.setattr("pioreactor.web.api.publish_to_experiment_log", log)
 
-    def fail_on_side_effect(*args: object, **kwargs: object) -> None:
-        raise AssertionError("An idempotent assignment retry should not emit side effects.")
+    def history() -> list[dict]:
+        return db.execute(
+            "SELECT * FROM experiment_worker_assignments_history WHERE pioreactor_unit = 'unit2' ORDER BY assigned_at"
+        ).fetchall()
 
-    monkeypatch.setattr("pioreactor.web.api.publish_worker_experiment_assignment", fail_on_side_effect)
-    monkeypatch.setattr("pioreactor.web.api.multicast_to_worker", fail_on_side_effect)
-    monkeypatch.setattr("pioreactor.web.api.publish_to_experiment_log", fail_on_side_effect)
-
-    response = client.put("/api/experiments/exp1/workers", json={"pioreactor_unit": "unit2"})
-
-    assignment_after = db.execute(
-        "SELECT * FROM experiment_worker_assignments WHERE pioreactor_unit = ?",
-        ("unit2",),
+    endpoint = "/api/experiments/exp2/workers"
+    body = {"pioreactor_unit": "unit2"}
+    first = client.put(endpoint, json=body)
+    assert first.status_code == 503
+    assignment = db.execute(
+        "SELECT * FROM experiment_worker_assignments WHERE pioreactor_unit = 'unit2'"
     ).fetchone()
-    history_after = db.execute(
-        "SELECT * FROM experiment_worker_assignments_history WHERE pioreactor_unit = ?",
-        ("unit2",),
-    ).fetchall()
+    assert assignment["experiment"] == "exp2"
+    history_after_change = history()
+    assert [row["experiment"] for row in history_after_change] == ["exp1", "exp2"]
 
-    assert response.status_code == 200
-    assert assignment_after == assignment_before
-    assert history_after == history_before
+    assert client.put(endpoint, json=body).status_code == 200
+    assert history() == history_after_change
+    assert publish.call_count == 2
+    topic, payload = publish.call_args.args
+    assert topic == "pioreactor/unit2/$experiment/assignment"
+    assert publish.call_args.kwargs["retain"] is True
+    assert publish.call_args.kwargs["qos"] == 1
+    assert json.loads(payload)["experiment"] == "exp2"
+    assert json.loads(payload)["assigned_at"] == assignment["assigned_at"]
+    stop.assert_called_once_with("POST", "unit2", "/unit_api/jobs/stop", json={"experiment": "exp1"})
+    log.assert_called_once()
+
+
+def test_concurrent_reassignment_publishes_the_committed_assignments_in_order(
+    app: Flask, monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from flask import request
+
+    database = tmp_path / "assignments.sqlite"
+    with sqlite3.connect(database) as connection:
+        g._app_database.backup(connection)
+    monkeypatch.setattr("pioreactor.web.db.get_app_database_path", lambda: database)
+    monkeypatch.setenv("RUN_PIOREACTOR", str(tmp_path))
+    first_publish = Event()
+    second_request = Event()
+    second_publish = Event()
+    retained: list[str] = []
+    stop = Mock()
+    monkeypatch.setattr("pioreactor.web.api.multicast_to_worker", stop)
+
+    @app.before_request
+    def observe_second_request() -> None:
+        if request.path == "/api/experiments/exp3/workers":
+            second_request.set()
+
+    def publish(topic: str, payload: bytes, **kwargs: object) -> None:
+        experiment = json.loads(payload)["experiment"]
+        if experiment == "exp2":
+            first_publish.set()
+            assert second_request.wait(3)
+            second_publish.wait(0.2)
+        else:
+            second_publish.set()
+        retained.append(experiment)
+
+    monkeypatch.setattr("pioreactor.web.api.publish", publish)
+
+    def assign(experiment: str) -> int:
+        with app.test_client() as client:
+            return client.put(
+                f"/api/experiments/{experiment}/workers", json={"pioreactor_unit": "unit2"}
+            ).status_code
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(assign, "exp2")
+        assert first_publish.wait(3)
+        second = executor.submit(assign, "exp3")
+        assert first.result() == second.result() == 200
+    assert retained == ["exp2", "exp3"]
+    assert [call.kwargs["json"]["experiment"] for call in stop.call_args_list] == ["exp1", "exp2"]
 
 
 def test_reassign_worker_to_experiment_stops_jobs_from_previous_experiment(
@@ -607,7 +803,8 @@ def test_remove_worker_from_experiment_publishes_retained_unassignment(
     assert len(published) == 1
     topic, payload, kwargs = published[0]
     assert topic == "pioreactor/unit2/$experiment/assignment"
-    assert kwargs == {"retain": True}
+    assert kwargs["retain"] is True
+    assert kwargs["qos"] == 1
     assert payload["pioreactor_unit"] == "unit2"
     assert payload["experiment"] is None
     assert payload["assigned_at"] is None
@@ -668,6 +865,18 @@ def test_upsert_unit_labels(client) -> None:
     assert data["unit1"] == "Updated Reactor 1"
 
 
+def test_upsert_unit_labels_rejects_label_used_by_another_unit(client) -> None:
+    response = client.put(
+        "/api/experiments/exp1/unit_labels",
+        json={"unit": "unit1", "label": "Reactor 2"},
+    )
+    assert response.status_code == 409
+    assert "unit2" in response.get_json()["error"]
+
+    response = client.get("/api/experiments/exp1/unit_labels")
+    assert response.get_json()["unit1"] == "Reactor 1"
+
+
 def test_get_logs_for_unit_and_experiment(client) -> None:
     from pioreactor.web.app import modify_app_db
 
@@ -726,6 +935,14 @@ def test_get_system_logs_filters_universal_experiment(client) -> None:
     data = response.get_json()
     assert any(row["message"] == "System event logged" for row in data)
     assert all(row["experiment"] == UNIVERSAL_EXPERIMENT for row in data)
+
+
+def test_system_logs_query_can_use_new_image_index(client: FlaskClient) -> None:
+    # INDEXED BY makes SQLite reject the endpoint's query if it cannot use the partial index.
+    g._app_database.execute(
+        "CREATE TEMP VIEW logs AS SELECT * FROM main.logs INDEXED BY logs_system_unit_level_timestamp_ix"
+    )
+    assert client.get("/api/units/unit1/system_logs").status_code == 200
 
 
 def test_get_recent_logs_excludes_universal_experiment(client) -> None:
@@ -822,48 +1039,50 @@ def test_log_query_parameter_validation_returns_structured_400(
     assert payload["remediation"]
 
 
-def test_get_experiment_logs_filters_by_min_level_and_orders_by_timestamp(client) -> None:
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("/api/experiments/exp1/logs?min_level=NOTICE", ["Error event", "Warning event", "Notice event"]),
+        ("/api/logs?min_level=NOTICE&skip=1", ["Other experiment", "Warning event", "Notice event"]),
+        ("/api/logs?min_level=ERROR", ["Error event"]),
+    ],
+)
+def test_paginated_logs_filter_and_order(client: FlaskClient, path: str, expected: list[str]) -> None:
     from pioreactor.web.app import modify_app_db
 
     logs = [
-        ("2023-10-04T12:00:00Z", "Info event", "INFO"),
-        ("2023-10-04T12:01:00Z", "Notice event", "NOTICE"),
-        ("2023-10-04T12:02:00Z", "Warning event", "WARNING"),
-        ("2023-10-04T12:03:00Z", "Error event", "ERROR"),
+        ("exp1", "2023-10-04T12:00:00Z", "Info event", "INFO"),
+        ("exp1", "2023-10-04T12:01:00Z", "Notice event", "NOTICE"),
+        ("exp1", "2023-10-04T12:02:00Z", "Warning event", "WARNING"),
+        ("exp2", "2023-10-04T12:02:30Z", "Other experiment", "WARNING"),
+        ("exp1", "2023-10-04T12:03:00Z", "Error event", "ERROR"),
     ]
-    for timestamp, message, level in logs:
+    for experiment, timestamp, message, level in logs:
         modify_app_db(
             "INSERT INTO logs (experiment, pioreactor_unit, timestamp, message, source, level, task) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            ("exp1", "unit1", timestamp, message, "app", level, "app"),
+            (experiment, "unit1", timestamp, message, "app", level, "app"),
         )
 
-    response = client.get("/api/experiments/exp1/logs?min_level=NOTICE")
+    response = client.get(path)
 
     assert response.status_code == 200
-    messages = [row["message"] for row in response.get_json()]
-    assert messages[:3] == ["Error event", "Warning event", "Notice event"]
-    assert "Info event" not in messages
+    assert [row["message"] for row in response.get_json()] == expected
 
 
-def test_experiment_logs_query_uses_experiment_level_timestamp_index() -> None:
-    from pioreactor.web.api import build_experiment_logs_query
+@pytest.mark.parametrize(
+    ("experiment", "index"),
+    [(None, "idx_logs_level_timestamp_desc"), ("exp1", "logs_exp_level_timestamp_ix")],
+)
+def test_paginated_logs_use_ordered_index_ranges(app: Flask, experiment: str | None, index: str) -> None:
+    from pioreactor.web.api import build_logs_query
     from pioreactor.web.api import get_levels_for_min_level
 
-    levels = get_levels_for_min_level("NOTICE")
-    query_args = tuple(arg for level in levels for arg in ("exp1", level)) + (0,)
-    db = sqlite3.connect(":memory:")
-    db.executescript(
-        (Path(__file__).resolve().parents[3] / "packaging/shared-assets/sql/create_tables.sql").read_text()
-    )
-
-    plan = db.execute(
-        "EXPLAIN QUERY PLAN " + build_experiment_logs_query(levels),
-        query_args,
-    ).fetchall()
-
-    details = "\n".join(row[3] for row in plan)
-    assert "logs_exp_level_timestamp_ix" in details
-    assert "logs_exp_timestamp_ix" not in details
+    levels = get_levels_for_min_level("DEBUG")
+    query, params = build_logs_query(levels, 0, experiment)
+    plan = g._app_database.execute("EXPLAIN QUERY PLAN " + query, params)
+    details = "\n".join(row["detail"] for row in plan)
+    assert details.count(index) == len(levels)
+    assert "TEMP B-TREE" not in details
 
 
 @pytest.mark.parametrize(
@@ -937,10 +1156,139 @@ def test_time_series_accepts_frontend_raw_point_limit(client: FlaskClient) -> No
     assert response.status_code == 200
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/experiments/exp1/time_series/growth_rates",
+        "/api/workers/unit1/experiments/exp1/time_series/growth_rates/rate",
+    ],
+)
+def test_time_series_negotiates_gzip(client: FlaskClient, path: str) -> None:
+    g._app_database.executemany(
+        "INSERT INTO growth_rates (experiment, pioreactor_unit, timestamp, rate) VALUES ('exp1', 'unit1', ?, ?)",
+        [(f"2023-10-01T14:{minute:02d}:00Z", 0.1) for minute in range(60)],
+    )
+    path += "?lookback=1000000"
+    plain = client.get(path)
+    compressed = client.get(path, headers={"Accept-Encoding": "br, gzip"})
+    assert compressed.status_code == plain.status_code == 200
+    assert "Content-Encoding" not in plain.headers
+    assert compressed.headers["Content-Encoding"] == "gzip"
+    assert gzip.decompress(compressed.data) == plain.data
+    assert compressed.content_length == len(compressed.data) < len(plain.data)
+    assert compressed.headers["Cache-Control"] == plain.headers["Cache-Control"]
+    for response in (plain, compressed):
+        assert response.mimetype == "application/json"
+        assert "Accept-Encoding" in response.vary
+
+    for encoding in ("br", "gzip;q=0, *;q=1", "gzip;q=0.5, identity;q=1"):
+        response = client.get(path, headers={"Accept-Encoding": encoding})
+        assert "Content-Encoding" not in response.headers
+        assert response.data == plain.data
+
+
+def test_small_time_series_uses_identity_when_acceptable(client: FlaskClient) -> None:
+    path = "/api/experiments/no-data/time_series/growth_rates"
+    plain = client.get(path, headers={"Accept-Encoding": "gzip"})
+    assert plain.get_json() == {"series": [], "data": []}
+    assert "Content-Encoding" not in plain.headers
+
+    compressed = client.get(path, headers={"Accept-Encoding": "gzip, identity;q=0"})
+    assert gzip.decompress(compressed.data) == plain.data
+    assert client.get(path, headers={"Accept-Encoding": "*;q=0"}).status_code == 406
+
+
+@pytest.mark.parametrize(
+    "started_at, expected_media_rate",
+    [("2025-12-31T22:00:00.000Z", 2.0), ("2025-12-31T20:00:00.000Z", 12.0)],
+)
+def test_media_rates_respect_experiment_start_and_three_hour_window(
+    client: FlaskClient, monkeypatch: MonkeyPatch, started_at: str, expected_media_rate: float
+) -> None:
+    from pioreactor.web.app import modify_app_db
+
+    monkeypatch.setattr("pioreactor.web.api.current_utc_datetime", lambda: datetime(2026, 1, 1, tzinfo=UTC))
+    experiment = "media-rate-cutoff-test"
+    modify_app_db(
+        "INSERT INTO experiments (experiment, created_at, started_at) VALUES (?, '2025-12-30T00:00:00.000Z', ?)",
+        (experiment, started_at),
+    )
+    for timestamp, event, volume in [
+        ("2025-12-31T20:30:00.000Z", "add_media", 300.0),
+        ("2025-12-31T21:30:00.000Z", "add_media", 30.0),
+        ("2025-12-31T22:30:00.000Z", "add_media", 6.0),
+        ("2025-12-31T23:00:00.000Z", "add_alt_media", 3.0),
+    ]:
+        modify_app_db(
+            "INSERT INTO dosing_events (experiment, pioreactor_unit, timestamp, event, volume_change_ml) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (experiment, "unit-a", timestamp, event, volume),
+        )
+
+    response = client.get(f"/api/experiments/{experiment}/media_rates")
+    assert response.status_code == 200
+    expected = {"mediaRate": expected_media_rate, "altMediaRate": 1.0}
+    assert response.get_json() == {"unit-a": expected, "all": expected}
+
+
 def test_time_series_accepts_zero_lookback(client: FlaskClient) -> None:
     response = client.get("/api/experiments/no-data/time_series/growth_rates?lookback=0")
 
     assert response.status_code == 200
+
+
+@pytest.mark.parametrize("prefix", ["/api", "/api/workers/unit-a"])
+@pytest.mark.parametrize("source", ["growth_rates", "growth_rates/rate"])
+@pytest.mark.parametrize("target_points", [1, 3, 10])
+@pytest.mark.parametrize("lookback", [1, 4])
+def test_time_series_excludes_readings_at_or_before_experiment_start(
+    client: FlaskClient,
+    monkeypatch: MonkeyPatch,
+    prefix: str,
+    source: str,
+    target_points: int,
+    lookback: int,
+) -> None:
+    from pioreactor.web.app import modify_app_db
+
+    monkeypatch.setattr(
+        "pioreactor.web.api.current_utc_datetime",
+        lambda: datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    experiment = "creation-cutoff-test"
+    started_at = "2025-12-31T22:00:00.000Z"
+    modify_app_db(
+        "INSERT INTO experiments (experiment, created_at, started_at) VALUES (?, '2025-12-30T00:00:00.000Z', ?)",
+        (experiment, started_at),
+    )
+    timestamps = [
+        "2025-12-31T21:00:00.000Z",
+        started_at,
+        "2025-12-31T22:30:00.000Z",
+        "2025-12-31T23:00:00.000Z",
+        "2025-12-31T23:15:00.000Z",
+        "2025-12-31T23:30:00.000Z",
+        "2025-12-31T23:45:00.000Z",
+    ]
+    for timestamp in timestamps:
+        modify_app_db(
+            "INSERT INTO growth_rates (experiment, pioreactor_unit, timestamp, rate) VALUES (?, ?, ?, ?)",
+            (experiment, "unit-a", timestamp, 0.1),
+        )
+
+    response = client.get(
+        f"{prefix}/experiments/{experiment}/time_series/{source}"
+        f"?lookback={lookback}&target_points={target_points}"
+    )
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["series"] == ["unit-a"]
+    points = payload["data"][0]
+    cutoff = "2025-12-31T23:00:00.000Z" if lookback == 1 else started_at
+    assert 0 < len(points) <= target_points
+    assert all(point["x"] > cutoff for point in points)
+    if target_points == 10:
+        assert [point["x"] for point in points] == [ts for ts in timestamps if ts > cutoff]
 
 
 def test_time_series_uses_canonical_timestamp_bounds(client: FlaskClient, monkeypatch: MonkeyPatch) -> None:
@@ -951,7 +1299,7 @@ def test_time_series_uses_canonical_timestamp_bounds(client: FlaskClient, monkey
         lambda: datetime(2026, 1, 1, tzinfo=UTC),
     )
     modify_app_db(
-        "INSERT INTO experiments (experiment, created_at, description) VALUES (?, ?, ?)",
+        "INSERT INTO experiments (experiment, created_at, started_at, description) VALUES (?1, ?2, ?2, ?3)",
         ("time-series-bounds-test", "2025-12-31T22:00:00.000Z", ""),
     )
 
@@ -984,6 +1332,60 @@ def test_time_series_uses_canonical_timestamp_bounds(client: FlaskClient, monkey
     }
 
 
+@pytest.mark.parametrize("target_points", [30, 60])
+def test_time_series_does_not_materialize_each_point_in_python(
+    client: FlaskClient, monkeypatch: MonkeyPatch, target_points: int
+) -> None:
+    db = g._app_database
+    db.executemany(
+        "INSERT INTO growth_rates (experiment, pioreactor_unit, timestamp, rate) "
+        "VALUES ('exp1', 'unit-a', ?, ?)",
+        [(f"2023-10-01T14:{minute:02d}:00.000Z", minute / 100) for minute in range(60)],
+    )
+    row_factory = Mock(wraps=db.row_factory)
+    monkeypatch.setattr(db, "row_factory", row_factory)
+
+    response = client.get(
+        "/api/workers/unit-a/experiments/exp1/time_series/growth_rates",
+        query_string={"lookback": 1_000_000, "target_points": target_points},
+    )
+
+    assert response.status_code == 200
+    assert len(response.get_json()["data"][0]) == target_points
+    assert row_factory.call_count < target_points
+
+
+@pytest.mark.parametrize(
+    ("target_points", "expected"),
+    [
+        (4, [None, 0.0000001, 123456789.1234567, None]),
+        (3, [None, 123456789.1234567, None]),
+        (1, [None]),
+    ],
+)
+def test_time_series_preserves_numeric_precision_and_encodes_infinities_as_null(
+    client: FlaskClient, target_points: int, expected: list[float | None]
+) -> None:
+    g._app_database.executemany(
+        "INSERT INTO od_readings_filtered (experiment, pioreactor_unit, timestamp, normalized_od_reading) "
+        "VALUES ('exp1', 'unit-a', ?, ?)",
+        [
+            ("2023-10-01T14:00:00.000Z", float("inf")),
+            ("2023-10-01T14:01:00.000Z", 0.00000012),
+            ("2023-10-01T14:02:00.000Z", 123456789.1234567),
+            ("2023-10-01T14:03:00.000Z", float("-inf")),
+        ],
+    )
+
+    response = client.get(
+        "/api/workers/unit-a/experiments/exp1/time_series/od_readings_filtered",
+        query_string={"lookback": 1_000_000, "target_points": target_points},
+    )
+
+    assert response.status_code == 200
+    assert [point["y"] for point in response.get_json()["data"][0]] == expected
+
+
 def test_time_series_returns_all_rows_at_target_points_and_downsamples_above(
     client: FlaskClient, monkeypatch: MonkeyPatch
 ) -> None:
@@ -994,7 +1396,7 @@ def test_time_series_returns_all_rows_at_target_points_and_downsamples_above(
         lambda: datetime(2026, 1, 1, tzinfo=UTC),
     )
     modify_app_db(
-        "INSERT INTO experiments (experiment, created_at, description) VALUES (?, ?, ?)",
+        "INSERT INTO experiments (experiment, created_at, started_at, description) VALUES (?1, ?2, ?2, ?3)",
         ("time-series-boundary", "2025-12-31T12:00:00.000Z", ""),
     )
 
@@ -1043,8 +1445,8 @@ def test_time_series_uses_actual_data_duration_and_requested_point_ceiling(
         lambda: datetime(2026, 1, 1, tzinfo=UTC),
     )
     modify_app_db(
-        "INSERT INTO experiments (experiment, created_at, description) VALUES (?, ?, ?)",
-        ("time-series-test", "2025-12-31T12:00:00.000Z", ""),
+        "INSERT INTO experiments (experiment, created_at, started_at, description) VALUES (?1, ?2, ?2, ?3)",
+        ("time-series-test", "2025-12-31T11:00:00.000Z", ""),
     )
 
     for hour in range(12, 23):
@@ -1130,6 +1532,33 @@ def test_time_series_uses_actual_data_duration_and_requested_point_ceiling(
     ]
 
 
+def test_time_series_downsampling_orders_late_readings_and_picks_each_row_once(client: FlaskClient) -> None:
+    g._app_database.executemany(
+        "INSERT INTO growth_rates (experiment, pioreactor_unit, timestamp, rate) "
+        "VALUES ('exp1', 'unit-a', ?, ?)",
+        [
+            ("2023-10-01T14:10:00.000Z", 0.3),
+            ("2023-10-01T14:00:00.000Z", 0.1),
+            ("2023-10-01T14:09:00.000Z", 0.2),
+            ("2023-10-01T14:09:00.000Z", 0.9),
+            ("2023-10-01T14:10:00.000Z", 0.4),
+        ],
+    )
+
+    response = client.get(
+        "/api/workers/unit-a/experiments/exp1/time_series/growth_rates",
+        query_string={"lookback": 1_000_000, "target_points": 4},
+    )
+
+    # Both interior targets select the first reading at 14:09.
+    assert response.status_code == 200
+    assert response.get_json()["data"][0] == [
+        {"x": "2023-10-01T14:00:00.000Z", "y": 0.1},
+        {"x": "2023-10-01T14:09:00.000Z", "y": 0.2},
+        {"x": "2023-10-01T14:10:00.000Z", "y": 0.3},
+    ]
+
+
 def test_time_series_partitions_channel_sources(client: FlaskClient, monkeypatch: MonkeyPatch) -> None:
     from pioreactor.web.app import modify_app_db
 
@@ -1138,8 +1567,8 @@ def test_time_series_partitions_channel_sources(client: FlaskClient, monkeypatch
         lambda: datetime(2026, 1, 1, tzinfo=UTC),
     )
     modify_app_db(
-        "INSERT INTO experiments (experiment, created_at, description) VALUES (?, ?, ?)",
-        ("time-series-od-test", "2025-12-31T12:00:00.000Z", ""),
+        "INSERT INTO experiments (experiment, created_at, started_at, description) VALUES (?1, ?2, ?2, ?3)",
+        ("time-series-od-test", "2025-12-31T11:00:00.000Z", ""),
     )
 
     for channel in (1, 2):
@@ -1272,7 +1701,7 @@ def test_built_in_time_series_source_configuration(
         lambda: datetime(2026, 1, 1, tzinfo=UTC),
     )
     modify_app_db(
-        "INSERT INTO experiments (experiment, created_at, description) VALUES (?, ?, ?)",
+        "INSERT INTO experiments (experiment, created_at, started_at, description) VALUES (?1, ?2, ?2, ?3)",
         ("source-test", "2025-12-31T12:00:00.000Z", ""),
     )
     modify_app_db(insert_statement, insert_args)
@@ -1302,6 +1731,7 @@ def test_create_experiment(client) -> None:
     assert response.status_code == 201  # Created
     data = response.get_json()
     assert data["tags"] == ["seed", "project-x"]
+    assert data["started_at"] == data["created_at"]
 
     # Verify the experiment exists
     response = client.get("/api/experiments/exp4")
@@ -1400,6 +1830,42 @@ def test_update_experiment(client) -> None:
     assert data["tags"] == ["project-beta", "follow-up"]
 
 
+def test_update_start_time_preserves_creation_order_and_normalizes_timezone(
+    client: FlaskClient, monkeypatch: MonkeyPatch
+) -> None:
+    log = Mock()
+    monkeypatch.setattr("pioreactor.web.api.publish_to_experiment_log", log)
+    original = client.get("/api/experiments/exp1").get_json()
+    order = [row["experiment"] for row in client.get("/api/experiments").get_json()]
+    response = client.patch("/api/experiments/exp1", json={"started_at": "2026-10-31T09:30:00-04:00"})
+    assert response.status_code == 200
+    updated = response.get_json()
+    assert updated["started_at"] == "2026-10-31T13:30:00.000Z"
+    assert updated["created_at"] == original["created_at"]
+    assert updated["description"] == original["description"]
+    assert updated["tags"] == original["tags"]
+    assert updated["delta_hours"] != original["delta_hours"]
+    assert client.get("/api/experiments/exp1").get_json() == updated
+    assert [row["experiment"] for row in client.get("/api/experiments").get_json()] == order
+    assert client.get("/api/experiments/latest").get_json()["experiment"] == "exp3"
+    log.assert_called_once()
+    assert original["started_at"] in log.call_args.args[0]
+    # Moving the start backward restores access to earlier readings without rewriting creation.
+    response = client.patch("/api/experiments/exp1", json={"started_at": original["started_at"]})
+    assert response.status_code == 200
+    assert response.get_json()["created_at"] == original["created_at"]
+
+
+@pytest.mark.parametrize("started_at", [None, "", "not-a-date", "2026-10-31T09:30:00"])
+def test_update_experiment_rejects_invalid_start_time(client: FlaskClient, started_at: str | None) -> None:
+    original = client.get("/api/experiments/exp1").get_json()
+    response = client.patch(
+        "/api/experiments/exp1", json={"started_at": started_at, "description": "must not be saved"}
+    )
+    assert response.status_code == 400
+    assert client.get("/api/experiments/exp1").get_json() == original
+
+
 def test_get_experiments_includes_tags_and_worker_count(client) -> None:
     response = client.get("/api/experiments")
 
@@ -1463,7 +1929,7 @@ def test_update_experiment_requires_a_supported_field(client) -> None:
     response = client.patch("/api/experiments/exp1", json={})
 
     assert response.status_code == 400
-    assert response.get_json()["error"] == "Missing description or tags"
+    assert response.get_json()["error"] == "Missing description, tags or started_at"
 
 
 def test_experiment_chart_preferences_default_to_config(client) -> None:
@@ -1473,6 +1939,7 @@ def test_experiment_chart_preferences_default_to_config(client) -> None:
     assert response.get_json() == {
         "overview_chart_keys": None,
         "pioreactor_chart_keys": None,
+        "overview_unit_colors": {},
     }
 
 
@@ -1511,6 +1978,7 @@ def test_update_experiment_chart_preferences(client, monkeypatch: MonkeyPatch) -
     assert response.get_json() == {
         "overview_chart_keys": ["optical_density", "temperature"],
         "pioreactor_chart_keys": [],
+        "overview_unit_colors": {},
     }
     assert client.get("/api/experiments/exp1/chart_preferences").get_json() == response.get_json()
 
@@ -1543,6 +2011,23 @@ def test_reset_experiment_chart_preferences_to_config(client, monkeypatch: Monke
     assert response.get_json()["overview_chart_keys"] is None
 
 
+def test_overview_unit_colors_replace_previous_choices(client) -> None:
+    response = client.patch(
+        "/api/experiments/exp1/chart_preferences",
+        json={"overview_unit_colors": {"unit1": "#58502F", "unit2": "#CC3311"}},
+    )
+    assert response.status_code == 200
+    assert response.get_json()["overview_unit_colors"] == {"unit1": "#58502F", "unit2": "#CC3311"}
+
+    response = client.patch(
+        "/api/experiments/exp1/chart_preferences",
+        json={"overview_unit_colors": {"unit2": "#0077BB"}},
+    )
+    assert response.get_json()["overview_unit_colors"] == {"unit2": "#0077BB"}
+    assert response.get_json()["overview_chart_keys"] is None
+    assert client.get("/api/experiments/exp1/chart_preferences").get_json() == response.get_json()
+
+
 @pytest.mark.parametrize(
     ("payload", "expected_error"),
     [
@@ -1555,6 +2040,7 @@ def test_reset_experiment_chart_preferences_to_config(client, monkeypatch: Monke
             {"overview_chart_keys": ["not-a-chart"]},
             "Chart selection contains unavailable charts",
         ),
+        ({"overview_unit_colors": {"unit1": "red"}}, "Line colors must be hex colors"),
     ],
 )
 def test_reject_invalid_experiment_chart_preferences(
@@ -2295,6 +2781,84 @@ def test_delete_experiment_profile_reports_delete_failure(
     assert response.get_json()["error"] == "Failed to delete experiment profile."
 
 
+@pytest.mark.parametrize(
+    ("directory", "endpoint", "descriptor"),
+    [
+        (
+            "charts",
+            "/api/charts/descriptors",
+            {
+                "chart_key": "test",
+                "title": "Test",
+                "data_source": "test",
+                "y_axis_label": "Y",
+                "fixed_decimals": 2,
+            },
+        ),
+        (
+            "jobs",
+            "/unit_api/jobs/descriptors",
+            {"job_name": "test", "display_name": "Test", "display": True, "published_settings": []},
+        ),
+        (
+            "automations/dosing",
+            "/api/automations/descriptors/dosing",
+            {"automation_name": "test", "display_name": "Test", "description": "Test"},
+        ),
+    ],
+)
+def test_descriptor_cache_tracks_plugin_file_changes(
+    client: FlaskClient,
+    monkeypatch: MonkeyPatch,
+    tmp_path: Path,
+    directory: str,
+    endpoint: str,
+    descriptor: dict[str, object],
+) -> None:
+    monkeypatch.setenv("DOT_PIOREACTOR", str(tmp_path))
+    plugin = tmp_path / "plugins" / "ui" / directory / "test.yaml"
+    plugin.parent.mkdir(parents=True)
+    assert client.get(endpoint).get_json() == []
+
+    plugin.write_bytes(yaml_encode(descriptor | {"source": "first"}))
+    assert client.get(endpoint).get_json()[0]["source"] == "first"
+    hits = decode_ui_descriptor.cache_info().hits
+    assert client.get(endpoint).get_json()[0]["source"] == "first"
+    assert decode_ui_descriptor.cache_info().hits == hits + 1
+
+    plugin.write_bytes(yaml_encode(descriptor | {"source": "other"}))
+    assert client.get(endpoint).get_json()[0]["source"] == "other"
+    plugin.unlink()
+    assert client.get(endpoint).get_json() == []
+
+
+def test_catalogs_skip_unreadable_files(
+    client: FlaskClient, monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    from pioreactor.web.api import load_chart_descriptors
+
+    profiles_dir = tmp_path / "experiment_profiles"
+    profiles_dir.mkdir()
+    (profiles_dir / "good.yaml").write_text('version: "1.0"\nexperiment_profile_name: good', encoding="utf-8")
+    (profiles_dir / "broken.yaml").symlink_to(tmp_path / "missing.yaml")
+    charts_dir = tmp_path / "ui" / "charts"
+    charts_dir.mkdir(parents=True)
+    (charts_dir / "broken.yaml").symlink_to(tmp_path / "missing.yaml")
+    logged_messages: list[str] = []
+    monkeypatch.setenv("DOT_PIOREACTOR", tmp_path.as_posix())
+    monkeypatch.setattr(
+        "pioreactor.web.api.publish_to_error_log",
+        lambda message, _task: logged_messages.append(message),
+    )
+
+    response = client.get("/api/experiment_profiles")
+
+    assert response.status_code == 200
+    assert [profile["file"] for profile in response.get_json()] == ["good.yaml"]
+    assert load_chart_descriptors() == []
+    assert sum("broken.yaml" in message for message in logged_messages) == 2
+
+
 def test_broadcasting(client) -> None:
     response = client.get("/api/workers")
     data = response.get_json()
@@ -2383,7 +2947,7 @@ def test_get_camera_statuses_for_experiment_uses_historical_experiment_assignmen
 
     assert response.status_code == 200
     assert captured == {
-        "endpoint": "/unit_api/camera/experiments/experiment a/status",
+        "endpoint": "/unit_api/camera/experiments/experiment%20a/status",
         "experiment": "experiment a",
         "path": "/unit_api/camera/experiments/experiment%20a/status",
         "timeout": 5,
@@ -2455,7 +3019,7 @@ def test_experiment_camera_status_proxy_fetches_worker_experiment_status(
     assert response.get_json()["unit"] == "unit1"
     assert captured == {
         "address": "unit1.local",
-        "endpoint": "/unit_api/camera/experiments/experiment a/status",
+        "endpoint": "/unit_api/camera/experiments/experiment%20a/status",
     }
 
 
@@ -2550,7 +3114,7 @@ def test_camera_stills_proxy_fetches_worker_experiment_stills(client, monkeypatc
     assert response.get_json() == {"unit": "unit1", "experiment": "experiment a", "stills": []}
     assert captured == {
         "address": "unit1.local",
-        "endpoint": "/unit_api/camera/experiments/experiment a/stills",
+        "endpoint": "/unit_api/camera/experiments/experiment%20a/stills",
         "path": "/unit_api/camera/experiments/experiment%20a/stills",
     }
 
@@ -2579,28 +3143,42 @@ def test_capture_camera_still_proxy_posts_to_worker_experiment_stills(
     assert response.get_json()["result_url_path"] == "/unit_api/task_results/camera-capture-proxy-task"
     assert captured == {
         "unit": "unit1",
-        "endpoint": "/unit_api/camera/experiments/experiment a/stills",
+        "endpoint": "/unit_api/camera/experiments/experiment%20a/stills",
     }
 
 
-def test_camera_still_proxy_preserves_image_content_type(client, monkeypatch: MonkeyPatch) -> None:
+def test_camera_still_proxy_preserves_image_and_cache_headers(
+    client: FlaskClient, monkeypatch: MonkeyPatch
+) -> None:
     import pioreactor.web.api as mod
     from pioreactor.mureq import _prepare_request
     from pioreactor.mureq import Response as MureqResponse
     from pioreactor.pubsub import create_webserver_path
 
     captured: dict[str, str] = {}
+    cache_headers = {
+        "ETag": '"still-1"',
+        "Last-Modified": "Mon, 30 Nov 2026 12:00:00 GMT",
+        "Cache-Control": "no-cache",
+    }
 
-    def fake_get_from(address: str, endpoint: str, **kwargs: object) -> MureqResponse:
+    def fake_get_from(
+        address: str, endpoint: str, *, headers: dict[str, str], **kwargs: object
+    ) -> MureqResponse:
         _, connection, path = _prepare_request("GET", create_webserver_path(address, endpoint))
         connection.close()
         captured["address"] = address
         captured["endpoint"] = endpoint
         captured["path"] = path
+        if (
+            headers.get("If-None-Match") == cache_headers["ETag"]
+            and headers.get("If-Modified-Since") == cache_headers["Last-Modified"]
+        ):
+            return MureqResponse(f"http://{address}{endpoint}", 304, cache_headers, b"")
         return MureqResponse(
             f"http://{address}{endpoint}",
             200,
-            {"Content-Type": "image/jpeg"},
+            {"Content-Type": "image/jpeg", **cache_headers},
             b"fake jpeg",
         )
 
@@ -2609,16 +3187,28 @@ def test_camera_still_proxy_preserves_image_content_type(client, monkeypatch: Mo
     monkeypatch.setattr("pioreactor.utils.networking.resolve_to_address", lambda unit: f"{unit}.local")
     monkeypatch.setattr("pioreactor.pubsub.get_from", fake_get_from)
 
-    response = client.get("/api/workers/unit1/camera/experiments/experiment%20a/stills/image%201.jpg")
+    url = "/api/workers/unit1/camera/experiments/experiment%20a/stills/image%201.jpg"
+    response = client.get(url)
 
     assert response.status_code == 200
     assert response.data == b"fake jpeg"
     assert response.content_type == "image/jpeg"
     assert captured == {
         "address": "unit1.local",
-        "endpoint": "/unit_api/camera/experiments/experiment a/stills/image 1.jpg",
+        "endpoint": "/unit_api/camera/experiments/experiment%20a/stills/image%201.jpg",
         "path": "/unit_api/camera/experiments/experiment%20a/stills/image%201.jpg",
     }
+    assert {name: response.headers[name] for name in cache_headers} == cache_headers
+    revalidated = client.get(
+        url,
+        headers={
+            "If-None-Match": response.headers["ETag"],
+            "If-Modified-Since": response.headers["Last-Modified"],
+        },
+    )
+    assert revalidated.status_code == 304
+    assert revalidated.data == b""
+    assert revalidated.headers["ETag"] == cache_headers["ETag"]
 
 
 def test_delete_camera_still_proxy_forwards_to_worker(client, monkeypatch: MonkeyPatch) -> None:
@@ -2653,7 +3243,7 @@ def test_delete_camera_still_proxy_forwards_to_worker(client, monkeypatch: Monke
     assert response.get_json() == {"image_id": "image-1"}
     assert captured == {
         "address": "unit1.local",
-        "endpoint": "/unit_api/camera/experiments/experiment a/stills/image 1.jpg",
+        "endpoint": "/unit_api/camera/experiments/experiment%20a/stills/image%201.jpg",
         "path": "/unit_api/camera/experiments/experiment%20a/stills/image%201.jpg",
     }
 
@@ -2697,7 +3287,7 @@ def test_rename_camera_still_proxy_forwards_to_worker(client, monkeypatch: Monke
     assert response.status_code == 200
     assert response.get_json() == {"image_id": "inoculation"}
     assert captured["address"] == "unit1.local"
-    assert captured["endpoint"] == "/unit_api/camera/experiments/experiment a/stills/image 1.jpg"
+    assert captured["endpoint"] == "/unit_api/camera/experiments/experiment%20a/stills/image%201.jpg"
     assert captured["path"] == "/unit_api/camera/experiments/experiment%20a/stills/image%201.jpg"
     assert captured["body"] == structs.RenameCameraStillRequest(new_image_id="inoculation")
 
@@ -3196,7 +3786,8 @@ def test_preview_exportable_dataset_uses_default_row_limit(
 ) -> None:
     exportable_datasets_dir = tmp_path / "exportable_datasets"
     exportable_datasets_dir.mkdir()
-    (exportable_datasets_dir / "test_dataset.yaml").write_text(
+    descriptor = exportable_datasets_dir / "test_dataset.yaml"
+    descriptor.write_text(
         """\
 dataset_name: test_dataset
 default_order_by: null
@@ -3229,6 +3820,11 @@ table: experiments
     assert captured["query"] == "SELECT * FROM (experiments) LIMIT ?;"
     assert captured["args"] == (5,)
     assert captured["one"] is False
+
+    descriptor.write_text(descriptor.read_text().replace("table: experiments", "table: od_readings"))
+    assert client.get("/api/datasets/exportable").get_json()[0]["table"] == "od_readings"
+    assert client.get("/api/datasets/exportable/test_dataset/preview").status_code == 200
+    assert captured["query"] == "SELECT * FROM (od_readings) LIMIT ?;"
 
 
 def test_preview_exportable_dataset_accepts_small_row_limit(
@@ -3338,7 +3934,7 @@ def test_update_app_from_release_archive_verifies_renamed_zip_upload(
         return "task"
 
     monkeypatch.setattr(
-        "pioreactor.web.api.tasks.update_app_from_release_archive_across_cluster",
+        "pioreactor.web.api.tasks.queue_archive_update",
         fake_update_app_from_release_archive_across_cluster,
     )
 
@@ -3385,7 +3981,7 @@ def test_update_app_from_release_archive_verifies_archive_before_queuing(
 
     monkeypatch.setattr("pioreactor.web.api.verify_release_archive", fake_verify_release_archive)
     monkeypatch.setattr(
-        "pioreactor.web.api.tasks.update_app_from_release_archive_across_cluster",
+        "pioreactor.web.api.tasks.queue_archive_update",
         fake_update_app_from_release_archive_across_cluster,
     )
     monkeypatch.setattr("pioreactor.web.api.create_task_response", lambda task: ({"task": task}, 202))
@@ -3423,7 +4019,7 @@ def test_update_app_from_release_archive_rejects_unverified_archive(
 
     monkeypatch.setattr("pioreactor.web.api.verify_release_archive", fake_verify_release_archive)
     monkeypatch.setattr(
-        "pioreactor.web.api.tasks.update_app_from_release_archive_across_cluster",
+        "pioreactor.web.api.tasks.queue_archive_update",
         fake_update_app_from_release_archive_across_cluster,
     )
 
@@ -3466,6 +4062,131 @@ def test_get_settings_unit_api(client) -> None:
         )
         assert r.status_code == 200
         assert float(r.json["target_rpm"]) == 500.0
+
+
+def test_worker_returns_decoded_settings_for_single_and_bulk_reads(client: FlaskClient) -> None:
+    from pioreactor.utils.job_manager import JobManager
+
+    with JobManager() as jm:
+        job_id = jm.register_and_set_running("unit1", "exp1", "test_job", "test", 1, "leader", False)
+        jm.upsert_setting(job_id, "sample", {"od": 0.42})
+        jm.upsert_setting(job_id, "encoded", b'{"enabled":false}')
+        jm.upsert_setting(job_id, "label", b"ready")
+        jm.upsert_setting(job_id, "count", 101)
+        jm.upsert_setting(job_id, "enabled", False)
+
+        expected = {
+            "sample": {"od": 0.42},
+            "encoded": {"enabled": False},
+            "label": "ready",
+            "count": 101,
+            "enabled": False,
+        }
+        endpoint = "/unit_api/jobs/settings/job_name/test_job"
+        settings = client.get(endpoint).get_json()["settings"]
+        assert settings == expected
+        assert settings["enabled"] is False
+        assert jm.get_setting_from_running_job("test_job", "enabled") is False
+        for setting, value in expected.items():
+            assert client.get(f"{endpoint}/setting/{setting}").get_json() == {setting: value}
+
+
+def test_withdrawn_stirring_setting_is_unavailable_over_http(client: FlaskClient) -> None:
+    from pioreactor.background_jobs.stirring import start_stirring
+
+    setting = "target_rpm_during_od_reading"
+    endpoint = f"/unit_api/jobs/settings/job_name/stirring/setting/{setting}"
+    with start_stirring() as stirring:
+        stirring.add_to_published_settings(setting, {"datatype": "float", "settable": True})
+        assert client.get(endpoint).get_json() == {setting: stirring.target_rpm_during_od_reading}
+        stirring.remove_from_published_settings(setting)
+        assert client.get(endpoint).status_code == 404
+
+
+def test_profile_reads_live_od_settings_from_the_running_worker_job(local_profile_worker: None) -> None:
+    from pioreactor.exc import ProfileSettingUnavailable
+    from pioreactor.experiment_profiles.parser import parse_profile_expression
+    from pioreactor.utils.job_manager import JobManager
+
+    env = {"unit": "unit2", "job_name": "od_reading"}
+    with JobManager() as jm:
+        job_id = jm.register_and_set_running(
+            "unit2", "_testing_experiment", "od_reading", "test", 1, "leader", False
+        )
+        with pytest.raises(ProfileSettingUnavailable, match="404"):
+            parse_profile_expression("::od_reading:od1.od", env)
+
+        for prefix in ("od", "raw_od", "calibrated_od"):
+            for channel in range(1, 5):
+                setting = f"{prefix}{channel}"
+                jm.upsert_setting(job_id, setting, {"od": channel / 10})
+                assert parse_profile_expression(f"::od_reading:{setting}.od", env) == channel / 10
+
+        diagnostic = "relative_intensity_of_ir_led"
+        jm.upsert_setting(job_id, diagnostic, {diagnostic: 0.98})
+        assert parse_profile_expression(f"unit2:od_reading:{diagnostic}.{diagnostic}") == 0.98
+        jm.upsert_setting(job_id, "od1", b'{"od":2.5}')
+        assert parse_profile_expression("unit():job_name():od1.od > 2", env) is True
+
+        jm.set_not_running(job_id)
+        other_job = jm.register_and_set_running(
+            "unit2", "other_experiment", "od_reading", "test", 2, "leader", False
+        )
+        jm.upsert_setting(other_job, "od1", {"od": 9.0})
+        with pytest.raises(ProfileSettingUnavailable, match="404"):
+            parse_profile_expression("::od_reading:od1.od", env)
+
+
+def test_profile_reads_led_intensity_between_jobs(local_profile_worker: None) -> None:
+    from pioreactor.actions.led_intensity import led_intensity
+    from pioreactor.experiment_profiles.parser import parse_profile_expression
+
+    env = {"unit": "unit1"}
+    assert parse_profile_expression("::leds:intensity.B", env) == 0
+    assert led_intensity({"B": 37.5}, unit="unit1", experiment="_testing_experiment")
+    assert parse_profile_expression("::leds:intensity", env) == {"A": 0, "B": 37.5, "C": 0, "D": 0}
+    assert parse_profile_expression("::leds:intensity.B", env) == 37.5
+
+
+def test_profile_reads_bioreactor_value_without_a_job(
+    local_profile_worker: None, client: FlaskClient
+) -> None:
+    from pioreactor.bioreactor import get_default_bioreactor_value
+    from pioreactor.bioreactor import set_bioreactor_value
+    from pioreactor.experiment_profiles.parser import parse_profile_expression
+
+    env = {"unit": "unit1"}
+    endpoint = "/unit_api/jobs/settings/job_name/bioreactor/setting/"
+    setting = "current_volume_ml"
+    set_bioreactor_value("another_experiment", setting, 8.5)
+    assert client.get(endpoint + setting, query_string={"experiment": "another_experiment"}).json == {
+        setting: {"value": 8.5}
+    }
+    expression = "::bioreactor:current_volume_ml.value"
+    assert parse_profile_expression(expression, env) == get_default_bioreactor_value(setting)
+    set_bioreactor_value("_testing_experiment", setting, 12.5)
+    assert parse_profile_expression(expression + " > 12", env) is True
+    assert parse_profile_expression(expression, env) == 12.5
+    assert (
+        client.get(endpoint + "unknown", query_string={"experiment": "_testing_experiment"}).status_code
+        == 404
+    )
+
+
+def test_profile_reads_active_pwm_channels(local_profile_worker: None) -> None:
+    from pioreactor.experiment_profiles.parser import parse_profile_expression
+    from pioreactor.hardware import get_pwm_to_pin_map
+    from pioreactor.utils.pwm import PWM
+    from tests.utils import FakeMQTTClient
+
+    env = {"unit": "unit1"}
+    with PWM(
+        get_pwm_to_pin_map()["1"], 100, experiment="_testing_experiment", pub_client=FakeMQTTClient()
+    ) as pwm:
+        pwm.start(37.5)
+        assert parse_profile_expression("::pwms:channel_dc.channels.1", env) == 37.5
+        assert parse_profile_expression("unit1:pwms:channel_dc.channels.1") == 37.5
+    assert "1" not in parse_profile_expression("::pwms:channel_dc.channels", env)
 
 
 def test_get_settings_api(client, monkeypatch: MonkeyPatch) -> None:
@@ -3764,24 +4485,31 @@ def test_zipped_calibrations_unwraps_raw_fanout_envelopes(
         assert all(not name.startswith("unit2/") for name in zf.namelist())
 
 
-def test_zipped_dot_pioreactor_single_unit_unwraps_raw_fanout_envelope(
-    client: FlaskClient, monkeypatch: MonkeyPatch
+@pytest.mark.parametrize("target", ["unit1", "$broadcast"])
+def test_zipped_dot_pioreactor_preserves_worker_files_and_compression(
+    client: FlaskClient, monkeypatch: MonkeyPatch, target: str
 ) -> None:
     archive = BytesIO()
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("config.ini", "[section]\n")
+        zf.writestr("still.jpg", b"jpeg", compress_type=zipfile.ZIP_STORED)
 
-    class FakeTask:
-        def get(self, blocking: bool, timeout: float) -> dict[str, object]:
-            return {"unit1": {"ok": True, "unit": "unit1", "value": archive.getvalue()}}
+    units = ["unit1", "unit2"] if target == "$broadcast" else [target]
+    task = Mock()
+    task.get.return_value = {unit: {"ok": True, "unit": unit, "value": archive.getvalue()} for unit in units}
+    monkeypatch.setattr("pioreactor.web.api.multicast_to_unit", lambda *a, **k: task)
+    monkeypatch.setattr("pioreactor.web.api.fanout.broadcast_across_cluster", lambda *a, **k: task)
 
-    monkeypatch.setattr("pioreactor.web.api.multicast_to_unit", lambda *a, **k: FakeTask())
-
-    response = client.get("/api/units/unit1/zipped_dot_pioreactor")
+    response = client.get(f"/api/units/{target}/zipped_dot_pioreactor")
 
     assert response.status_code == 200
     with zipfile.ZipFile(BytesIO(response.data), "r") as zf:
-        assert zf.read("config.ini") == b"[section]\n"
+        for unit in units:
+            prefix = f"{unit}/" if target == "$broadcast" else ""
+            assert zf.read(prefix + "config.ini") == b"[section]\n"
+            assert zf.getinfo(prefix + "config.ini").compress_type == zipfile.ZIP_DEFLATED
+            assert zf.read(prefix + "still.jpg") == b"jpeg"
+            assert zf.getinfo(prefix + "still.jpg").compress_type == zipfile.ZIP_STORED
 
 
 def test_zipped_dot_pioreactor_single_unit_rejects_failed_fanout_envelope(

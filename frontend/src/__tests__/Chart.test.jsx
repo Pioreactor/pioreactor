@@ -1,9 +1,11 @@
-import React from "react";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import dayjs from "dayjs";
+import customParseFormat from "dayjs/plugin/customParseFormat";
 import utc from "dayjs/plugin/utc";
 
 dayjs.extend(utc);
+// The Overview also loads this plugin through the event log dialog.
+dayjs.extend(customParseFormat);
 
 jest.mock("victory", () => {
   const MockVictoryComponent = ({ children }) => <div>{children}</div>;
@@ -22,11 +24,13 @@ jest.mock("victory", () => {
     VictoryTooltip: MockVictoryComponent,
     VictoryVoronoiContainer: MockVictoryComponent,
     VictoryTheme: jest.requireActual("victory").VictoryTheme,
+    TextSize: jest.requireActual("victory").TextSize,
     createContainer: () => MockVictoryComponent,
   };
 });
 
-import Chart, { thinSeriesData } from "../components/Chart";
+import Chart, { resolveUnitColor, thinSeriesData } from "../components/Chart";
+import { ColorCycler } from "../utils/color";
 
 beforeAll(() => {
   HTMLCanvasElement.prototype.getContext = jest.fn(() => ({
@@ -47,6 +51,7 @@ function renderChart(overrides = {}, historicalData = { series: [], data: [] }) 
   const unsubscribeFromTopic = jest.fn();
   global.fetch = jest.fn(() =>
     Promise.resolve({
+      ok: true,
       json: () => Promise.resolve(historicalData),
     }),
   );
@@ -106,6 +111,34 @@ test("uses the wildcard unit in overview chart topics", async () => {
 
 const formatServerTimestamp = (ms) => dayjs.utc(ms).format("YYYY-MM-DDTHH:mm:ss.SSS");
 
+test("clock-time history accepts whole-second and fractional UTC timestamps", async () => {
+  renderChart({}, {
+    series: ["unit1"],
+    data: [[{ x: "2026-09-01T01:00:00Z", y: 1 }, { x: "2026-09-01T01:00:00.123456Z", y: 2 }]],
+  });
+  const hour = Date.UTC(2026, 8, 1, 1);
+  await waitFor(() => expect(getRenderedPoints()).toEqual([{ x: hour, y: 1 }, { x: hour + 123, y: 2 }]));
+});
+
+test.each([undefined, "unit1"])("changing time zero reloads uncached history and rebases elapsed time (%s)", async (unit) => {
+  const { rerender, props } = renderChart({ unit, byDuration: true }, {
+    series: ["unit1"],
+    data: [[{ x: "2026-09-01T01:00:00Z", y: 1 }, { x: "2026-09-01T03:00:00Z", y: 3 }]],
+  });
+  await waitFor(() => expect(getRenderedPoints()).toEqual([{ x: 1, y: 1 }, { x: 3, y: 3 }]));
+  const oldUrl = global.fetch.mock.calls[0][0];
+  global.fetch.mockResolvedValue({
+    ok: true,
+    json: async () => ({ series: ["unit1"], data: [[{ x: "2026-09-01T03:00:00Z", y: 3 }]] }),
+  });
+  const newStart = "2026-09-01T02:00:00Z";
+  rerender(<Chart {...props} experimentStartTime={newStart} />);
+  await waitFor(() => expect(getRenderedPoints()).toEqual([{ x: 1, y: 3 }]));
+  const newUrl = global.fetch.mock.calls.at(-1)[0];
+  expect(newUrl).not.toBe(oldUrl);
+  expect(new URL(newUrl, "http://localhost").searchParams.get("started_at")).toBe(newStart);
+});
+
 function getRenderedPoints() {
   return JSON.parse(screen.getByTestId("series").getAttribute("data-points"));
 }
@@ -147,31 +180,128 @@ test("batches live points into one update and drops points older than the lookba
   expect(points.every((point) => typeof point.x === "number")).toBe(true);
 });
 
-test("keeps every live point when the lookback is 0", async () => {
-  const now = Date.now();
-  const { subscribeToTopic } = renderChart({ lookback: 0, payloadKey: "temperature" });
-
-  await waitFor(() => expect(global.fetch).toHaveBeenCalled());
-  // Let the (empty) history fetch resolve so live messages are accepted.
-  await act(async () => {});
-  const onMessage = subscribeToTopic.mock.calls.at(-1)[1];
-
+test("Now mode skips history and accepts live points immediately", () => {
   jest.useFakeTimers();
-  act(() => {
-    for (const [offsetMs, y] of [[-60 * 1000, 32], [-1000, 33]]) {
-      onMessage(
-        "pioreactor/unit1/exp1/temperature_automation/temperature",
-        JSON.stringify({ timestamp: new Date(now + offsetMs).toISOString(), temperature: y }),
-        { retain: false },
-      );
-    }
+  const now = Date.now();
+  const scheduleHistory = jest.fn();
+  renderChart({
+    lookback: 0,
+    payloadKey: "temperature",
+    scheduleHistory,
+    showEmptyTimeRangeMessage: true,
+    subscribeToTopic: (_topic, onMessage) => {
+      for (const [offsetMs, y] of [[-60 * 1000, 32], [-1000, 33]]) {
+        onMessage(
+          "pioreactor/unit1/exp1/temperature_automation/temperature",
+          JSON.stringify({ timestamp: new Date(now + offsetMs).toISOString(), temperature: y }),
+          { retain: false },
+        );
+      }
+    },
   });
+
+  expect(scheduleHistory).not.toHaveBeenCalled();
+  expect(global.fetch).not.toHaveBeenCalled();
+  expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+  expect(screen.queryByText("No data in this time range")).not.toBeInTheDocument();
 
   act(() => {
     jest.advanceTimersByTime(5000);
   });
 
   expect(getRenderedPoints().map((point) => point.y)).toEqual([32, 33]);
+});
+
+test("shows the empty-range message once history loads and clears it when a live point is plotted", async () => {
+  jest.useFakeTimers();
+  let runQueued;
+  const scheduleHistory = jest.fn((element, load) => {
+    runQueued = load;
+    return () => {};
+  });
+  const { subscribeToTopic } = renderChart({
+    title: "Temperature",
+    lookback: 1,
+    payloadKey: "temperature",
+    topic: "temperature_automation/temperature",
+    scheduleHistory,
+    showEmptyTimeRangeMessage: true,
+  });
+
+  expect(screen.getByRole("progressbar", { name: "Loading Temperature" })).toBeInTheDocument();
+  expect(screen.queryByText("No data in this time range")).not.toBeInTheDocument();
+  expect(global.fetch).not.toHaveBeenCalled();
+
+  await act(async () => {
+    await runQueued();
+  });
+
+  expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+  expect(screen.getByRole("status")).toHaveTextContent("No data in this time range");
+
+  const onMessage = subscribeToTopic.mock.calls.at(-1)[1];
+  const publishPoint = (timestamp) => {
+    act(() => {
+      onMessage(
+        "pioreactor/unit1/exp1/temperature_automation/temperature",
+        JSON.stringify({ timestamp: new Date(timestamp).toISOString(), temperature: 32 }),
+        { retain: false },
+      );
+      jest.advanceTimersByTime(5000);
+    });
+  };
+
+  publishPoint(Date.now() - 2 * 60 * 60 * 1000);
+  expect(screen.getByRole("status")).toHaveTextContent("No data in this time range");
+
+  publishPoint(Date.now());
+  expect(getRenderedPoints().map((point) => point.y)).toEqual([32]);
+  expect(screen.queryByText("No data in this time range")).not.toBeInTheDocument();
+});
+
+test("switching ranges clears the old empty message while history loads", async () => {
+  let loadHistory;
+  const scheduleHistory = (_element, load) => {
+    loadHistory = load;
+  };
+  const { rerender, props } = renderChart({ lookback: 1, scheduleHistory, showEmptyTimeRangeMessage: true });
+  await act(async () => { await loadHistory(); });
+  expect(screen.getByText("No data in this time range")).toBeInTheDocument();
+
+  global.fetch.mockResolvedValueOnce({
+    ok: true,
+    json: async () => ({ series: ["unit1"], data: [[{ x: formatServerTimestamp(Date.now()), y: 3 }]] }),
+  });
+  rerender(<Chart {...props} lookback={12} />);
+  expect(screen.getByRole("progressbar")).toBeInTheDocument();
+  expect(screen.queryByText("No data in this time range")).not.toBeInTheDocument();
+
+  await act(async () => { await loadHistory(); });
+  expect(getRenderedPoints()).toHaveLength(1);
+  expect(screen.queryByText("No data in this time range")).not.toBeInTheDocument();
+});
+
+test("a failed history response does not show the empty-range message", async () => {
+  let loadHistory;
+  const scheduleHistory = (_element, load) => {
+    loadHistory = load;
+  };
+  renderChart({ lookback: 1, scheduleHistory, showEmptyTimeRangeMessage: true });
+  global.fetch.mockResolvedValueOnce({
+    ok: false,
+    status: 503,
+    json: async () => ({ series: [], data: [] }),
+  });
+
+  const log = jest.spyOn(console, "log").mockImplementation(() => {});
+  try {
+    await act(async () => { await loadHistory(); });
+  } finally {
+    log.mockRestore();
+  }
+
+  expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+  expect(screen.queryByText("No data in this time range")).not.toBeInTheDocument();
 });
 
 test("does not refetch history when the color map identity changes", async () => {
@@ -213,4 +343,17 @@ test("thinning leaves series within budget untouched", () => {
   const data = [{ x: 0, y: 1 }, { x: 1, y: 2 }];
   expect(thinSeriesData(data, 2)).toBe(data);
   expect(thinSeriesData(data, Infinity)).toBe(data);
+});
+
+test("numbered unit names keep their own color on non-sensor charts", () => {
+  const overviewColors = new ColorCycler(["#111111", "#222222"]);
+  expect(resolveUnitColor("unit-1", overviewColors, false)).toBe("#111111");
+  expect(resolveUnitColor("unit-2", overviewColors, false)).toBe("#222222");
+  expect(resolveUnitColor("unit-1", { "unit-1": "#333333" }, false)).toBe("#333333");
+});
+
+test("sensor-partitioned series strip only the sensor suffix", () => {
+  const colorMap = { "unit-1": "#111111", "unit-2": "#222222" };
+  expect(resolveUnitColor("unit-1-90", colorMap, true)).toBe("#111111");
+  expect(resolveUnitColor("unit-2-45", colorMap, true)).toBe("#222222");
 });

@@ -13,12 +13,14 @@ from pioreactor import types as pt
 from pioreactor.automations import events as automation_events  # noqa: F401
 from pioreactor.background_jobs.base import LongRunningBackgroundJob
 from pioreactor.config import config
+from pioreactor.config import uses_local_mqtt_bridge
 from pioreactor.pubsub import QOS
 from pioreactor.utils import local_intermittent_storage
 from pioreactor.utils.sqlite_worker import Sqlite3Worker
 from pioreactor.utils.timing import current_utc_datetime
 from pioreactor.utils.timing import RepeatedTimer
 from pioreactor.utils.timing import to_iso_format
+from pioreactor.whoami import am_I_leader
 from pioreactor.whoami import get_unit_name
 from pioreactor.whoami import UNIVERSAL_EXPERIMENT
 
@@ -74,12 +76,16 @@ class MqttToDBStreamer(LongRunningBackgroundJob):
         self._inserts_in_last_60s = 0
         self._database_write_errors_in_last_60s = 0
         self._latest_database_write_error = None
+        bridged = uses_local_mqtt_bridge()
+        self._unit_topic_prefix = f"pioreactor/{unit}/" if bridged else ""
+
         self.sqliteworker = Sqlite3Worker(
             config["storage"]["database"],
             max_queue_size=250,
             max_batch_delay_s=0.1,
             raise_on_error=False,
             on_error=self.on_database_write_error,
+            require_existing=bridged,
         )
 
         self.logger.debug(f"Listening to {topics_to_tables}")
@@ -132,6 +138,8 @@ class MqttToDBStreamer(LongRunningBackgroundJob):
         table: str,
     ) -> Callable[[pt.MQTTMessage], None]:
         def callback(message: pt.MQTTMessage) -> None:
+            if not message.topic.startswith(self._unit_topic_prefix):
+                return
             if "/_testing_" in message.topic:
                 # filter out testing data from DB
                 return
@@ -164,14 +172,30 @@ class MqttToDBStreamer(LongRunningBackgroundJob):
                 try:
                     self.sqliteworker.execute(SQL, cast(object, new_row))  # type: ignore[arg-type]
                 except Exception as e:
-                    self.logger.warning(e)
+                    self.logger.warning(f"Unable to queue MQTT data for table `{table}`: {e!r}")
                     self.logger.debug(f"SQL that caused error: `{SQL}`")
                     return
                 self._inserts_in_last_60s += 1
 
         return callback
 
+    def update_worker_version(self, message: pt.MQTTMessage) -> None:
+        if not message.payload:
+            return
+        app = msgspec_loads(message.payload, type=dict[str, str | None]).get("app")
+        if app:
+            self.sqliteworker.execute(
+                "UPDATE workers SET software_version = ? WHERE pioreactor_unit = ? AND software_version IS NOT ?",
+                (app, produce_metadata(message.topic).pioreactor_unit, app),
+            )
+
     def start_passive_listeners(self) -> None:
+        if am_I_leader():
+            self.subscribe_and_callback(
+                self.update_worker_version,
+                f"pioreactor/+/{UNIVERSAL_EXPERIMENT}/monitor/versions",
+                allow_retained=True,
+            )
         for topic_and_callback in self.topics_and_callbacks:
             self.subscribe_and_callback(
                 topic_and_callback.callback,
@@ -232,20 +256,6 @@ def parse_od_filtered(topic: str, payload: pt.MQTTMessagePayload) -> ParsedSqlit
         "pioreactor_unit": metadata.pioreactor_unit,
         "timestamp": od_reading.timestamp,
         "normalized_od_reading": od_reading.od_filtered,
-    }
-
-
-def parse_od_blank(topic: str, payload: pt.MQTTMessagePayload) -> ParsedSqliteRow:
-    metadata = produce_metadata(topic)
-    od_reading = msgspec_loads(payload, type=structs.ODReading)
-
-    return {
-        "experiment": metadata.experiment,
-        "pioreactor_unit": metadata.pioreactor_unit,
-        "timestamp": od_reading.timestamp,
-        "od_reading": od_reading.od,
-        "channel": od_reading.channel,
-        "angle": od_reading.angle,
     }
 
 
@@ -443,9 +453,9 @@ def add_default_source_to_sinks() -> list[TopicToParserToTable]:
                 parse_raw_od,
                 "raw_od_readings",
             ),
-            TopicToParserToTable("pioreactor/+/+/dosing_events", parse_dosing_events, "dosing_events"),
+            TopicToParserToTable("pioreactor/+/+/events/dosing", parse_dosing_events, "dosing_events"),
             TopicToParserToTable(
-                "pioreactor/+/+/led_change_events",
+                "pioreactor/+/+/events/led_change",
                 parse_led_change_events,
                 "led_change_events",
             ),
@@ -471,17 +481,17 @@ def add_default_source_to_sinks() -> list[TopicToParserToTable]:
             ),
             TopicToParserToTable("pioreactor/+/+/logs/#", parse_logs, "logs"),
             TopicToParserToTable(
-                "pioreactor/+/+/dosing_automation/dosing_automation_settings",
+                "pioreactor/+/+/events/dosing_automation_settings_changed",
                 parse_automation_settings,
                 "dosing_automation_settings",
             ),
             TopicToParserToTable(
-                "pioreactor/+/+/led_automation/led_automation_settings",
+                "pioreactor/+/+/events/led_automation_settings_changed",
                 parse_automation_settings,
                 "led_automation_settings",
             ),
             TopicToParserToTable(
-                "pioreactor/+/+/temperature_automation/temperature_automation_settings",
+                "pioreactor/+/+/events/temperature_automation_settings_changed",
                 parse_automation_settings,
                 "temperature_automation_settings",
             ),
@@ -493,24 +503,23 @@ def add_default_source_to_sinks() -> list[TopicToParserToTable]:
             TopicToParserToTable(
                 "pioreactor/+/+/stirring/measured_rpm", parse_stirring_rates, "stirring_rates"
             ),
-            TopicToParserToTable("pioreactor/+/+/od_blank/mean/+", parse_od_blank, "od_blanks"),
             TopicToParserToTable(
                 "pioreactor/+/+/od_reading/relative_intensity_of_ir_led",
                 parse_ir_led_intensity,
                 "ir_led_intensities",
             ),
             TopicToParserToTable(
-                "pioreactor/+/+/dosing_automation/latest_event",
+                "pioreactor/+/+/events/dosing_automation",
                 parse_automation_event,
                 "dosing_automation_events",
             ),
             TopicToParserToTable(
-                "pioreactor/+/+/led_automation/latest_event",
+                "pioreactor/+/+/events/led_automation",
                 parse_automation_event,
                 "led_automation_events",
             ),
             TopicToParserToTable(
-                "pioreactor/+/+/temperature_automation/latest_event",
+                "pioreactor/+/+/events/temperature_automation",
                 parse_automation_event,
                 "temperature_automation_events",
             ),
@@ -552,7 +561,7 @@ def start_mqtt_to_db_streaming() -> MqttToDBStreamer:
 @click.command(name="mqtt_to_db_streaming")
 def click_mqtt_to_db_streaming() -> None:
     """
-    (leader only) Send MQTT streams to the database. Parsers should return a dict of all the entries in the corresponding table.
+    Record MQTT streams in the local database.
     """
     import os
 

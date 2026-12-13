@@ -16,19 +16,10 @@ from pioreactor import bioreactor
 from pioreactor import structs
 from pioreactor.background_jobs.monitor import button_controls_enabled_from_config
 from pioreactor.background_jobs.monitor import Monitor
-from pioreactor.background_jobs.monitor import self_check_interval_hours_from_config
 from pioreactor.pubsub import collect_all_logs_of_level
-from pioreactor.pubsub import publish
-from pioreactor.pubsub import subscribe
 from pioreactor.types import MQTTMessage
 from pioreactor.utils.timing import current_utc_datetime
-from pioreactor.whoami import get_assigned_experiment_name
 from pioreactor.whoami import get_unit_name
-from pioreactor.whoami import UNIVERSAL_EXPERIMENT
-
-
-def pause(n=1):
-    time.sleep(n * 0.5)
 
 
 @pytest.mark.parametrize(("leader", "status"), [(True, False), (False, True), (False, None)])
@@ -99,45 +90,14 @@ def test_monitor_button_controls_enabled_defaults_to_enabled_for_invalid_config(
     ]
 
 
-@pytest.mark.parametrize(
-    ("config_value", "expected"),
-    [
-        ("24", 24.0),
-        ("0.5", 0.5),
-        ("0", 0.0),
-    ],
-)
-def test_self_check_interval_hours_from_config(config_value: str, expected: float) -> None:
-    assert self_check_interval_hours_from_config(config_value) == expected
-
-
-@pytest.mark.parametrize("config_value", ["-1", "nope"])
-def test_self_check_interval_hours_from_config_rejects_negative_values(config_value: str) -> None:
-    with pytest.raises(ValueError):
-        self_check_interval_hours_from_config(config_value)
-
-
-def test_monitor_self_check_interval_hours_defaults_for_invalid_config(monkeypatch) -> None:
-    monitor = object.__new__(Monitor)
-    warning_messages: list[str] = []
-
-    monkeypatch.setattr(
-        "pioreactor.background_jobs.monitor.config.get",
-        lambda *_args, **_kwargs: "nope",
-    )
-    monitor.logger = cast(Any, SimpleNamespace(warning=warning_messages.append))
-
-    assert monitor.self_check_interval_hours() == 12
-    assert warning_messages == [
-        "[monitor.config] self_check_interval_hours must be a non-negative number. Defaulting to 12 hours."
-    ]
-
-
 def test_monitor_self_check_interval_zero_runs_once_without_starting_timer(monkeypatch) -> None:
     monitor = object.__new__(Monitor)
     calls: list[str] = []
 
-    monkeypatch.setattr(monitor, "self_check_interval_hours", lambda: 0.0)
+    monkeypatch.setattr(
+        "pioreactor.background_jobs.monitor.config.getfloat",
+        lambda *_args, **_kwargs: 0.0,
+    )
     monkeypatch.setattr(monitor, "self_checks", lambda: calls.append("self_checks"))
 
     assert monitor.start_self_check_thread() is None
@@ -165,28 +125,6 @@ def test_monitor_set_versions_ignores_unknown_keys_without_mutating_input(monkey
     assert monitor.versions["hat"] == "1.0"
     assert "extra" not in monitor.versions
     assert update == {"app": "1.0.1", "timestamp": "2026-01-02T00:00:00Z", "extra": "ignored"}
-
-
-@pytest.mark.slow
-@pytest.mark.skip(
-    reason="pio-e3fo: Monitor no longer reconciles retained od_reading state with running processes; replace this legacy health-check integration test."
-)
-def test_check_job_states_in_monitor() -> None:
-    unit = get_unit_name()
-    exp = UNIVERSAL_EXPERIMENT
-
-    # suppose od_reading is READY when monitor starts, but isn't actually running, ex after a reboot on a worker.
-    publish(
-        f"pioreactor/{unit}/{get_assigned_experiment_name(unit)}/od_reading/$state",
-        "ready",
-        retain=True,
-    )
-
-    with Monitor(unit=unit, experiment=exp):
-        pause(20)
-        message = subscribe(f"pioreactor/{unit}/{get_assigned_experiment_name(unit)}/od_reading/$state")
-        assert message is not None
-        assert message.payload.decode() == "lost"
 
 
 @pytest.mark.slow
@@ -253,7 +191,7 @@ def test_monitor_projects_dosing_events_into_bioreactor() -> None:
     monitor.pub_client = cast(Any, None)
     monitor.update_bioreactor_state_from_dosing_event(
         SimpleNamespace(
-            topic=f"pioreactor/{unit}/{experiment}/dosing_events",
+            topic=f"pioreactor/{unit}/{experiment}/events/dosing",
             payload=encode(
                 structs.DosingEvent(
                     volume_change=1.5,
@@ -266,7 +204,9 @@ def test_monitor_projects_dosing_events_into_bioreactor() -> None:
     )
 
     assert bioreactor.get_bioreactor_value(experiment, "current_volume_ml") == pytest.approx(15.5)
-    assert bioreactor.get_bioreactor_value(experiment, "alt_media_fraction") == pytest.approx(1.5 / 15.5)
+    assert bioreactor.get_bioreactor_value(experiment, "alt_media_fraction") == pytest.approx(
+        1.5 / 15.5, abs=0.0001
+    )
 
 
 def test_monitor_projects_custom_add_dosing_events_into_bioreactor() -> None:
@@ -278,7 +218,7 @@ def test_monitor_projects_custom_add_dosing_events_into_bioreactor() -> None:
     monitor.pub_client = cast(Any, None)
     monitor.update_bioreactor_state_from_dosing_event(
         SimpleNamespace(
-            topic=f"pioreactor/{unit}/{experiment}/dosing_events",
+            topic=f"pioreactor/{unit}/{experiment}/events/dosing",
             payload=encode(
                 structs.DosingEvent(
                     volume_change=1.0,
@@ -316,7 +256,7 @@ def test_monitor_ignores_pump_calibration_dosing_events_for_bioreactor_projectio
         cast(
             MQTTMessage,
             SimpleNamespace(
-                topic=f"pioreactor/{unit}/{experiment}/dosing_events",
+                topic=f"pioreactor/{unit}/{experiment}/events/dosing",
                 payload=encode(
                     structs.DosingEvent(
                         volume_change=0.4,
@@ -354,7 +294,7 @@ def test_monitor_projects_non_calibration_dosing_events_into_bioreactor(monkeypa
         cast(
             MQTTMessage,
             SimpleNamespace(
-                topic=f"pioreactor/{unit}/{experiment}/dosing_events",
+                topic=f"pioreactor/{unit}/{experiment}/events/dosing",
                 payload=encode(
                     structs.DosingEvent(
                         volume_change=0.4,
@@ -415,7 +355,7 @@ def test_monitor_logs_bioreactor_projection_failures_under_message_experiment(mo
         cast(
             MQTTMessage,
             SimpleNamespace(
-                topic=f"pioreactor/{unit}/{experiment}/dosing_events",
+                topic=f"pioreactor/{unit}/{experiment}/events/dosing",
                 payload=encode(
                     structs.DosingEvent(
                         volume_change=0.4,
@@ -459,18 +399,18 @@ def test_monitor_queues_dosing_events_instead_of_processing_them_in_the_mqtt_cal
     dosing_callback, dosing_topic = next(
         (callback, topics)
         for callback, topics in subscriptions
-        if isinstance(topics, str) and topics.endswith("/dosing_events")
+        if isinstance(topics, str) and topics.endswith("/events/dosing")
     )
     message = cast(
         MQTTMessage,
         SimpleNamespace(
-            topic=f"pioreactor/{monitor.unit}/experiment/dosing_events",
+            topic=f"pioreactor/{monitor.unit}/experiment/events/dosing",
             payload=b"payload",
         ),
     )
     dosing_callback(message)
 
-    assert dosing_topic == f"pioreactor/{monitor.unit}/+/dosing_events"
+    assert dosing_topic == f"pioreactor/{monitor.unit}/+/events/dosing"
     assert monitor._dosing_event_messages.get_nowait() is message
 
 

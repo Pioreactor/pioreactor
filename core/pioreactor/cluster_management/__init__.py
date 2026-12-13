@@ -2,10 +2,10 @@
 import os
 import shlex
 import subprocess
-import sys
 from concurrent.futures import ThreadPoolExecutor
 from time import sleep
 from time import time
+from urllib.parse import quote
 
 import click
 from msgspec.json import encode as dumps
@@ -30,6 +30,7 @@ from pioreactor.pubsub import get_from_leader
 from pioreactor.pubsub import put_into_leader
 from pioreactor.pubsub import subscribe
 from pioreactor.utils import networking
+from pioreactor.utils.locks import local_file_lock
 from pioreactor.utils.timing import catchtime
 
 WORKER_SSH_SETUP_SCRIPT = "/usr/local/bin/add_new_pioreactor_worker_from_leader.sh"
@@ -119,19 +120,26 @@ def _join_worker_to_cluster(
     args = ["cluster", "join", "--leader-time", str(int(time()))]
     if model_name and model_version:
         args.extend(["--model-name", model_name, "--model-version", model_version])
+    staged_config = ".pioreactor/.incoming-config.ini"
     try:
         # Pass the address, not the hostname: this process's config predates its new cluster.addresses entry.
         networking.cp_file_across_cluster(
-            address, str(resolve_global_config_path()), ".pioreactor/config.ini", timeout=15
+            address, str(resolve_global_config_path()), staged_config, timeout=15
         )
-        # pioreactor.env has no `export`s, and a non-interactive SSH session doesn't load it, so export it here.
+        # Only a fresh worker needs the config installed before the CLI can start.
         networking.ssh(
             address,
-            f'set -a; . /etc/pioreactor.env; set +a; "$PIO_EXECUTABLE" {shlex.join(args)}',
+            "set -ea; . /etc/pioreactor.env; set +a; "
+            'active_config="${GLOBAL_CONFIG:-$DOT_PIOREACTOR/config.ini}"; '
+            f'staged_config="$PWD/{staged_config}"; '
+            """trap 'rm -f "$staged_config"' EXIT; """
+            'test -f "$active_config" || cp -p "$staged_config" "$active_config"; '
+            f'"$PIO_EXECUTABLE" {shlex.join(args)} --staged-config "$staged_config"',
             detach=False,
         )
     except (RsyncError, SSHError) as error:
-        message = f"Unable to configure {hostname}: {error}"
+        reason = str(error).removeprefix("Error: ")
+        message = f"Unable to configure {hostname}: {reason}"
         logger.error(message)
         raise click.ClickException(message) from error
 
@@ -152,13 +160,13 @@ def add_worker(
     hostname: str, password: str, model_name: str | None, model_version: str | None, address: str | None
 ) -> None:
     """
-    Add a new pioreactor worker to the cluster. The pioreactor should already have the worker image installed and is turned on.
+    Add an idle Pioreactor to the cluster. The Pioreactor must be powered on and running this release.
 
     \b
     Steps, each safe to retry:
       1. find the worker on the network, and set up SSH keys to it
       2. register it with the leader
-      3. copy the shared config.ini to it, and run `pio cluster join` on it
+      3. send the shared config to `pio cluster join` on the unit for validation and installation
       4. reboot it
     """
     # Exit through ClickException, so stderr ends with `Error: <reason>`: the UI shows that line.
@@ -172,6 +180,14 @@ def add_worker(
 
     if (model_name is None) != (model_version is None):
         raise click.BadParameter("Provide both --model-name and --model-version.")
+
+    # A second CLI setup must not adopt a registration while the first may still roll it back.
+    try:
+        click.get_current_context().with_resource(
+            local_file_lock(f"worker-setup-{quote(hostname, safe='')}.lock", blocking=False)
+        )
+    except BlockingIOError as error:
+        raise click.ClickException(f"Setup is already in progress for {hostname}.") from error
 
     logger = create_logger(
         "add_pioreactor",
@@ -216,7 +232,16 @@ def add_worker(
         raise click.ClickException(message)
 
     if worker_address is not None:
-        _join_worker_to_cluster(logger, hostname, worker_address, model_name, model_version)
+        try:
+            _join_worker_to_cluster(logger, hostname, worker_address, model_name, model_version)
+        except click.ClickException:
+            if r.status_code == 201 and (added_at := r.json().get("added_at")):
+                try:
+                    rollback = delete_from_leader(f"/api/workers/{hostname}/registration/{added_at}")
+                    rollback.raise_for_status()
+                except HTTPException as error:
+                    logger.warning(f"Could not roll back the inventory registration for {hostname}: {error}")
+            raise
         try:
             networking.ssh(worker_address, "sudo reboot")
         except SSHError as error:
@@ -256,12 +281,8 @@ def assign_worker_to_experiment(worker: pt.Unit, experiment: pt.Experiment) -> N
             json={"pioreactor_unit": worker},
         )
         r.raise_for_status()
-    except HTTPErrorStatus:
-        if r.status_code >= 500:
-            click.echo("Server error. Could not complete.")
-        else:
-            click.echo("Not valid data. Check hostname or experiment.")
-        raise click.Abort()
+    except HTTPErrorStatus as error:
+        raise click.ClickException(summarize_error_response(r)) from error
     except HTTPException:
         click.echo("Not able to connect to leader's backend.")
         raise click.Abort()
@@ -431,7 +452,7 @@ def cluster_status() -> None:
             r.raise_for_status()
             experiment = r.json()["experiment"]
         except HTTPException:
-            experiment = "unknown"
+            experiment = ""
 
         return ip, state, reachable, app_version, experiment
 

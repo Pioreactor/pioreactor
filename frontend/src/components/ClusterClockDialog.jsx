@@ -9,7 +9,6 @@ import CircularProgress from "@mui/material/CircularProgress";
 import Dialog from "@mui/material/Dialog";
 import DialogContent from "@mui/material/DialogContent";
 import DialogTitle from "@mui/material/DialogTitle";
-import IconButton from "@mui/material/IconButton";
 import Table from "@mui/material/Table";
 import TableBody from "@mui/material/TableBody";
 import TableCell from "@mui/material/TableCell";
@@ -17,10 +16,10 @@ import TableContainer from "@mui/material/TableContainer";
 import TableHead from "@mui/material/TableHead";
 import TableRow from "@mui/material/TableRow";
 import TextField from "@mui/material/TextField";
-import CloseIcon from "@mui/icons-material/Close";
 import { Link } from "react-router";
 import PioreactorIcon from "./PioreactorIcon";
 import { checkTaskCallback, getSuccessfulUnitTaskResults } from "../utils/tasks";
+import DialogCloseButton from "./DialogCloseButton";
 
 dayjs.extend(utc);
 
@@ -110,15 +109,20 @@ function ClusterClockDialog({open, onClose, leaderHostname}) {
         body: JSON.stringify({ utc_clock_time: dayjs(timestampLocal, "YYYY-MM-DD HH:mm:ss").utc().format() }),
       });
       if (!response.ok) {
-        throw new Error(`Request failed with status: ${response.status}`);
+        const payload = await response.json().catch(() => null);
+        throw new Error(payload?.error || `Could not set the leader clock (HTTP ${response.status}).`);
       }
       const broadcastData = await response.json();
-      await checkTaskCallback(broadcastData.result_url_path);
+      const {result} = await checkTaskCallback(broadcastData.result_url_path);
+      const failedUnits = Object.entries(result).filter(([, outcome]) => !outcome.ok || outcome.value !== true);
+      if (failedUnits.length) {
+        throw new Error(`Clock sync failed on ${failedUnits.map(([unit]) => unit).join(", ")}. Check the units and retry.`);
+      }
       await new Promise((resolve) => setTimeout(resolve, 1000));
 
       fetchBroadcastData();
     } catch (err) {
-      setError("Unable to update cluster clocks. Check your connection and retry.");
+      setError(err.message || "Unable to update cluster clocks. Check your connection and retry.");
       console.error("Error posting timestamp:", err);
     } finally {
       setUpdatingClock(false);
@@ -129,13 +133,7 @@ function ClusterClockDialog({open, onClose, leaderHostname}) {
     <Dialog open={open} onClose={onClose} fullWidth maxWidth="sm">
       <DialogTitle sx={{ pr: 6 }}>
         Cluster clocks
-        <IconButton
-          aria-label="close"
-          onClick={onClose}
-          sx={{ position: "absolute", right: 8, top: 8 }}
-        >
-          <CloseIcon />
-        </IconButton>
+        <DialogCloseButton onClick={onClose} />
       </DialogTitle>
       <DialogContent>
         {loading && (

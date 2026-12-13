@@ -1,4 +1,3 @@
-import React from "react";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { TextDecoder, TextEncoder } from "util";
@@ -35,7 +34,8 @@ jest.mock("../providers/ExperimentContext", () => ({
   useExperiment: () => ({
     experimentMetadata: {
       experiment: "experiment a",
-      created_at: "2026-06-11T10:30:00Z",
+      created_at: "2026-06-10T10:30:00Z",
+      started_at: "2026-06-11T10:30:00Z",
     },
   }),
 }));

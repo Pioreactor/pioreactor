@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import configparser
+import gzip
 import ipaddress
 import math
 import re
@@ -10,10 +11,13 @@ import typing as t
 import uuid
 import zipfile
 from contextlib import ExitStack
+from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
+from urllib.parse import quote
 
 from flask import Blueprint
 from flask import jsonify
@@ -25,6 +29,7 @@ from huey.exceptions import HueyException
 from huey.exceptions import TaskException
 from msgspec import convert
 from msgspec import DecodeError
+from msgspec import Raw
 from msgspec import to_builtins
 from msgspec import UNSET
 from msgspec import ValidationError
@@ -35,6 +40,7 @@ from pioreactor import structs
 from pioreactor.config import build_config
 from pioreactor.config import ConfigParserMod
 from pioreactor.config import get_leader_hostname
+from pioreactor.config import normalize_ini_text
 from pioreactor.config import remove_config_values_in_file
 from pioreactor.experiment_profiles.profile_struct import Profile
 from pioreactor.experiment_profiles.validate import validate_profile
@@ -59,6 +65,7 @@ from pioreactor.release_archive import ReleaseArchiveVerificationError
 from pioreactor.release_archive import verify_release_archive
 from pioreactor.structs import CalibrationBase
 from pioreactor.structs import Dataset
+from pioreactor.utils.locks import local_file_lock
 from pioreactor.utils.networking import is_using_local_access_point
 from pioreactor.utils.networking import resolve_to_address
 from pioreactor.utils.timing import current_utc_datetime
@@ -85,11 +92,13 @@ from pioreactor.web.utils import abort_with_payload
 from pioreactor.web.utils import attach_cache_control
 from pioreactor.web.utils import create_task_response
 from pioreactor.web.utils import decode_request_body
+from pioreactor.web.utils import decode_ui_descriptor
 from pioreactor.web.utils import DelayedResponseReturnValue
 from pioreactor.web.utils import is_valid_unix_filename
 from pioreactor.web.utils import load_automation_descriptors
 from pioreactor.web.utils import load_background_job_descriptors
 from pioreactor.web.utils import load_settings_collection_descriptors
+from pioreactor.web.utils import read_requested_clock_time
 from pioreactor.web.utils import validate_sqlite_identifier
 from pioreactor.web.utils import wait_for_bool_task_result
 from pioreactor.whoami import is_testing_env
@@ -110,6 +119,7 @@ STAGED_RELEASE_ARCHIVE_PREFIX = "pioreactor_update_archive_"
 MAX_RECENT_LOG_LINES = 100
 MAX_TIME_SERIES_LOOKBACK_HOURS = 1_000_000
 MAX_TIME_SERIES_TARGET_POINTS = 1_000_000
+MIN_TIME_SERIES_GZIP_BYTES = 1024
 
 TimeSeriesDataSource = t.Literal[
     "growth_rates",
@@ -136,6 +146,53 @@ def as_json_response(json: str | bytes) -> Response:
     return Response(json, mimetype="application/json")
 
 
+def time_series_response(data: str | bytes) -> Response:
+    response = as_json_response(data)
+    body = response.get_data()
+    encodings = request.accept_encodings
+    # Identity is acceptable by default unless the client excludes it explicitly or via '*'.
+    identity_allowed = encodings["identity"] > 0 or encodings.find("identity") == -1
+    prefers_gzip = encodings.best_match(("gzip", "identity")) == "gzip"
+    if prefers_gzip and (len(body) >= MIN_TIME_SERIES_GZIP_BYTES or not identity_allowed):
+        response.set_data(gzip.compress(body, compresslevel=1, mtime=0))
+        response.headers["Content-Encoding"] = "gzip"
+    elif not identity_allowed:
+        return Response(status=406, headers={"Vary": "Accept-Encoding"})
+
+    response.vary.add("Accept-Encoding")
+    return attach_cache_control(response)
+
+
+def time_series_cutoff_timestamp(experiment: str, cutoff_timestamp: str) -> str:
+    """Clamp the lookback to experiment start, retaining lookback for missing experiments."""
+    row = query_app_db("SELECT started_at FROM experiments WHERE experiment=?", (experiment,), one=True)
+    if row is None:
+        return cutoff_timestamp
+    assert isinstance(row, dict)
+    return max(cutoff_timestamp, row["started_at"])
+
+
+def query_time_series_points(ordered_query: str, args: tuple[t.Any, ...]) -> Raw:
+    """Encode an ordered (x, y) query as one JSON array without building a Python dict per point."""
+    # SQLite's 15 significant digits cover eight integer digits plus our seven decimal places.
+    # Use 17 digits for larger doubles and match msgspec's JSON null for infinities.
+    row = query_app_db(
+        f"""
+        SELECT CAST(json_group_array(
+            json_object('x', x, 'y', CASE
+                WHEN abs(y) < 1e8 THEN y
+                WHEN abs(y) < ? THEN json(printf('%!.17g', y))
+            END)
+        ) AS BLOB) AS points
+        FROM ({ordered_query})
+        """,
+        (math.inf, *args),
+        one=True,
+    )
+    assert isinstance(row, dict)
+    return Raw(row["points"])
+
+
 def query_time_series_from_database(
     experiment: str,
     data_source: TimeSeriesDataSource,
@@ -148,7 +205,9 @@ def query_time_series_from_database(
     index = f"{data_source}_ix"
     end = current_utc_datetime()
     end_timestamp = to_iso_format(end)
-    cutoff_timestamp = to_iso_format(end - timedelta(hours=lookback_hours))
+    cutoff_timestamp = time_series_cutoff_timestamp(
+        experiment, to_iso_format(end - timedelta(hours=lookback_hours))
+    )
 
     if pioreactor_unit is not None:
         units = [pioreactor_unit]
@@ -185,7 +244,7 @@ def query_time_series_from_database(
         series = [(unit, None) for unit in units]
 
     response_series: list[str] = []
-    response_data: list[list[dict[str, t.Any]]] = []
+    response_data: list[Raw] = []
 
     # Table, column, and index names above come only from TIME_SERIES_SOURCE_CONFIG.
     for unit, channel in series:
@@ -217,21 +276,19 @@ def query_time_series_from_database(
             continue
 
         if probe["n"] <= target_points:
-            all_rows = query_app_db(
+            points = query_time_series_points(
                 f"""
-                SELECT timestamp,
+                SELECT timestamp AS x,
                        round({value_column}, ?) AS y
                 {series_filter}
                 LIMIT ?
                 """,
                 (rounding_digits, *series_args, target_points),
             )
-            assert isinstance(all_rows, list)
-            rows = all_rows
         else:
             last_row = query_app_db(
                 f"""
-                SELECT timestamp,
+                SELECT timestamp AS x,
                        round({value_column}, ?) AS y
                 FROM {data_source} INDEXED BY {index}
                 WHERE experiment=?
@@ -255,9 +312,11 @@ def query_time_series_from_database(
             assert isinstance(last_row, dict)
 
             if target_points == 1:
-                rows = [last_row]
+                points = Raw(encode([last_row]))
             else:
-                sampled_rows = query_app_db(
+                last_timestamp = last_row["x"]
+                # Several targets can fall in the same gap. IN returns the next reading only once.
+                points = query_time_series_points(
                     f"""
                     WITH RECURSIVE targets(i, target_timestamp) AS (
                         SELECT 0, ?
@@ -274,53 +333,45 @@ def query_time_series_from_database(
                                END
                         FROM targets
                         WHERE i + 1 < ?
-                    ), chosen AS MATERIALIZED (
-                        SELECT i,
-                               (
-                                   SELECT t.rowid
-                                   FROM {data_source} AS t INDEXED BY {index}
-                                   WHERE t.experiment=?
-                                     AND t.pioreactor_unit=?
-                                     {channel_filter}
-                                     AND t.timestamp >= targets.target_timestamp
-                                     AND t.timestamp <= ?
-                                   ORDER BY t.timestamp, t.rowid
-                                   LIMIT 1
-                               ) AS selected_rowid
-                        FROM targets
-                    ), unique_chosen AS (
-                        SELECT selected_rowid, MIN(i) AS i
-                        FROM chosen
-                        WHERE selected_rowid IS NOT NULL
-                        GROUP BY selected_rowid
                     )
-                    SELECT t.timestamp,
+                    SELECT t.timestamp AS x,
                            round(t.{value_column}, ?) AS y
-                    FROM unique_chosen
-                    JOIN {data_source} AS t ON t.rowid=unique_chosen.selected_rowid
-                    ORDER BY unique_chosen.i
+                    FROM {data_source} AS t
+                    WHERE t.rowid IN (
+                        SELECT (
+                            SELECT s.rowid
+                            FROM {data_source} AS s INDEXED BY {index}
+                            WHERE s.experiment=?
+                              AND s.pioreactor_unit=?
+                              {channel_filter}
+                              AND s.timestamp >= targets.target_timestamp
+                              AND s.timestamp <= ?
+                            ORDER BY s.timestamp, s.rowid
+                            LIMIT 1
+                        )
+                        FROM targets
+                    )
+                    ORDER BY t.timestamp, t.rowid
                     """,
                     (
                         probe["first_timestamp"],
                         target_points,
-                        last_row["timestamp"],
+                        last_timestamp,
                         probe["first_timestamp"],
-                        last_row["timestamp"],
+                        last_timestamp,
                         probe["first_timestamp"],
                         target_points,
                         target_points,
+                        rounding_digits,
                         experiment,
                         unit,
                         *channel_args,
-                        last_row["timestamp"],
-                        rounding_digits,
+                        last_timestamp,
                     ),
                 )
-                assert isinstance(sampled_rows, list)
-                rows = sampled_rows
 
         response_series.append(f"{unit}-{channel}" if partition_by_channel else unit)
-        response_data.append([{"x": row["timestamp"], "y": row["y"]} for row in rows])
+        response_data.append(points)
 
     return encode({"series": response_series, "data": response_data})
 
@@ -452,8 +503,9 @@ def _get_experiment_metadata_query(source: str) -> str:
         SELECT
             e.experiment,
             e.created_at,
+            e.started_at,
             e.description,
-            round((strftime('%s','now') - strftime('%s', e.created_at))/60/60, 0) AS delta_hours,
+            round((strftime('%s','now') - strftime('%s', e.started_at))/60/60, 0) AS delta_hours,
             COALESCE(worker_counts.worker_count, 0) AS worker_count,
             experiment_tags_grouped.tags
         FROM {source} e
@@ -511,13 +563,6 @@ def _get_leader_unit_specific_config_path() -> Path:
     return get_dot_pioreactor_path() / "unit_config.ini"
 
 
-def _normalize_ini_text(code: str) -> str:
-    # https://github.com/Pioreactor/pioreactor/issues/539
-    code = code.replace(chr(8211), chr(45))
-    code = code.replace(chr(8212), chr(45))
-    return code
-
-
 def _read_text(path: Path, *, allow_missing: bool = False) -> str:
     if not path.exists():
         if allow_missing:
@@ -546,11 +591,11 @@ def _render_leader_merged_config() -> dict[str, dict[str, str]]:
         _read_text(_get_shared_config_path()),
         _read_text(_get_leader_unit_specific_config_path(), allow_missing=True),
     )
-    return {section: dict(config[section]) for section in config.sections()}
+    return config.as_dict()
 
 
 def _validate_shared_config(code: str) -> str:
-    normalized = _normalize_ini_text(code)
+    normalized = normalize_ini_text(code)
     config = ConfigParserMod()
     config.read_string(normalized)
 
@@ -689,6 +734,11 @@ def get_camera_worker_response(
         response = get_from_unit(
             registered_worker_or_abort(pioreactor_unit),
             worker_endpoint,
+            headers={
+                name: request.headers[name]
+                for name in ("If-None-Match", "If-Modified-Since")
+                if name in request.headers
+            },
             timeout=timeout,
         )
         response.raise_for_status()
@@ -699,6 +749,11 @@ def get_camera_worker_response(
         response.content,
         status=response.status_code,
         content_type=response.headers.get("Content-Type", default_content_type),
+        headers={
+            name: response.headers[name]
+            for name in ("ETag", "Last-Modified", "Cache-Control")
+            if name in response.headers
+        },
     )
 
 
@@ -706,7 +761,7 @@ def get_camera_worker_response(
 def get_camera_statuses_for_experiment(experiment: str) -> ResponseReturnValue:
     task = fanout.broadcast_across_existing_workers_ever_assigned_to_experiment(
         "GET",
-        f"/unit_api/camera/experiments/{experiment}/status",
+        f"/unit_api/camera/experiments/{quote(experiment, safe="")}/status",
         experiment=experiment,
         timeout=5,
     )
@@ -736,7 +791,7 @@ def get_camera_status_for_worker(pioreactor_unit: str, experiment: str) -> Respo
 
     return get_camera_worker_response(
         pioreactor_unit,
-        f"/unit_api/camera/experiments/{experiment}/status",
+        f"/unit_api/camera/experiments/{quote(experiment, safe="")}/status",
         timeout=10,
         error_message=f"Fetching camera status failed on {pioreactor_unit}.",
         default_content_type="application/json",
@@ -786,7 +841,7 @@ def get_camera_focus_preview_for_worker(pioreactor_unit: str, session_id: str) -
                 "GET",
                 create_webserver_path(
                     resolve_registered_worker_address(pioreactor_unit),
-                    f"/unit_api/camera/focus_sessions/{session_id}/preview.jpg",
+                    f"/unit_api/camera/focus_sessions/{quote(session_id, safe="")}/preview.jpg",
                 ),
                 timeout=20,
             )
@@ -842,7 +897,7 @@ def list_camera_stills_for_worker_experiment(pioreactor_unit: str, experiment: s
 
     return get_camera_worker_response(
         pioreactor_unit,
-        f"/unit_api/camera/experiments/{experiment}/stills",
+        f"/unit_api/camera/experiments/{quote(experiment, safe="")}/stills",
         timeout=20,
         error_message=f"Fetching camera stills failed on {pioreactor_unit}.",
         default_content_type="application/json",
@@ -865,7 +920,7 @@ def capture_camera_still_for_worker_experiment(
         multicast_to_worker(
             "POST",
             pioreactor_unit,
-            f"/unit_api/camera/experiments/{experiment}/stills",
+            f"/unit_api/camera/experiments/{quote(experiment, safe="")}/stills",
         )
     )
 
@@ -886,7 +941,7 @@ def get_camera_still_for_worker_experiment(
 
     return get_camera_worker_response(
         pioreactor_unit,
-        f"/unit_api/camera/experiments/{experiment}/stills/{image_id}.jpg",
+        f"/unit_api/camera/experiments/{quote(experiment, safe="")}/stills/{quote(image_id, safe="")}.jpg",
         timeout=20,
         error_message=f"Fetching camera still failed on {pioreactor_unit}.",
         default_content_type="image/jpeg",
@@ -912,7 +967,7 @@ def delete_camera_still_for_worker_experiment(
     try:
         response = delete_from_unit(
             registered_worker_or_abort(pioreactor_unit),
-            f"/unit_api/camera/experiments/{experiment}/stills/{image_id}.jpg",
+            f"/unit_api/camera/experiments/{quote(experiment, safe="")}/stills/{quote(image_id, safe="")}.jpg",
             timeout=20,
         )
         response.raise_for_status()
@@ -946,7 +1001,7 @@ def rename_camera_still_for_worker_experiment(
     try:
         response = patch_into_unit(
             registered_worker_or_abort(pioreactor_unit),
-            f"/unit_api/camera/experiments/{experiment}/stills/{image_id}.jpg",
+            f"/unit_api/camera/experiments/{quote(experiment, safe="")}/stills/{quote(image_id, safe="")}.jpg",
             json=body,
             timeout=20,
         )
@@ -978,7 +1033,7 @@ def get_zipped_camera_stills_for_worker_experiment(
 
     try:
         worker_address = resolve_registered_worker_address(pioreactor_unit)
-        worker_endpoint = f"/unit_api/camera/experiments/{experiment}/stills.zip"
+        worker_endpoint = f"/unit_api/camera/experiments/{quote(experiment, safe="")}/stills.zip"
         worker_response = response_stack.enter_context(
             yield_response(
                 "GET",
@@ -1041,7 +1096,7 @@ def get_task_result_for_worker(pioreactor_unit: str, task_id: str) -> ResponseRe
     try:
         response = get_from_unit(
             registered_worker_or_abort(pioreactor_unit),
-            f"/unit_api/task_results/{task_id}",
+            f"/unit_api/task_results/{quote(task_id, safe="")}",
             timeout=10,
         )
         response.raise_for_status()
@@ -1224,7 +1279,7 @@ def run_job_on_unit_in_experiment(
 
     t = tasks.multicast(
         "POST",
-        f"/unit_api/jobs/run/job_name/{job_name}",
+        f"/unit_api/jobs/run/job_name/{quote(job_name, safe="")}",
         [worker["pioreactor_unit"] for worker in assigned_workers],
         json=[
             {
@@ -1260,7 +1315,7 @@ def blink_worker(pioreactor_unit: str) -> ResponseReturnValue:
     with create_client() as client:
         # Blink requests are transient commands; use QoS 1 so the monitor side is not capped at QoS 0.
         msg = client.publish(
-            f"pioreactor/{pioreactor_unit}/{UNIVERSAL_EXPERIMENT}/monitor/flicker_led_response_okay",
+            f"pioreactor/{pioreactor_unit}/{UNIVERSAL_EXPERIMENT}/monitor/commands/identify",
             1,
             qos=QOS.AT_LEAST_ONCE,
         )
@@ -1341,7 +1396,7 @@ def update_bioreactor_on_unit(pioreactor_unit: str, experiment: str) -> DelayedR
     if pioreactor_unit == UNIVERSAL_IDENTIFIER:
         task = tasks.multicast(
             "PATCH",
-            f"/unit_api/bioreactor/experiments/{experiment}",
+            f"/unit_api/bioreactor/experiments/{quote(experiment, safe="")}",
             get_all_workers_in_experiment(experiment),
             json={"values": body.values},
         )
@@ -1349,7 +1404,7 @@ def update_bioreactor_on_unit(pioreactor_unit: str, experiment: str) -> DelayedR
         task = multicast_to_worker(
             "PATCH",
             pioreactor_unit,
-            f"/unit_api/bioreactor/experiments/{experiment}",
+            f"/unit_api/bioreactor/experiments/{quote(experiment, safe="")}",
             json={"values": body.values},
         )
 
@@ -1404,19 +1459,20 @@ def set_system_utc_clock() -> DelayedResponseReturnValue:
       "utc_clock_time": "2025-01-31T12:34:56Z"
     }
     """
-    body = decode_request_body(structs.SetClockTimeRequest)
-    # first update the leader:
-    task1 = tasks.multicast(
-        "POST",
-        "/unit_api/system/utc_clock",
-        [get_leader_hostname()],
-        json={"utc_clock_time": body.utc_clock_time},
-    )
-    task1.get(blocking=True, timeout=20)
-
-    # then tell the workers to update to leader's value (via chrony)
-    task2 = fanout.broadcast_across_workers("POST", "/unit_api/system/utc_clock")
-    return create_task_response(task2)
+    timestamp = read_requested_clock_time()
+    try:
+        result = tasks.update_clock(timestamp).get(blocking=True, timeout=20)
+    except (HueyException, TaskException) as error:
+        abort_with(502, "Could not confirm the leader clock update.", cause=str(error))
+    if result is not True:
+        abort_with(
+            502,
+            "Could not set the leader clock.",
+            remediation="Check the leader and retry before syncing worker clocks.",
+        )
+    leader = get_leader_hostname()
+    workers = [worker for worker in get_all_workers() if worker != leader]
+    return create_task_response(tasks.multicast("POST", "/unit_api/system/utc_clock", workers))
 
 
 # util
@@ -1532,30 +1588,21 @@ def get_level_filter(min_level: str) -> tuple[str, tuple[str, ...]]:
     return f"level IN ({placeholders})", selected_levels
 
 
-def build_experiment_logs_query(levels: tuple[str, ...]) -> str:
-    log_columns = "l.timestamp, l.level, l.pioreactor_unit, l.message, l.task, l.experiment"
+def build_logs_query(
+    levels: tuple[str, ...], skip: int, experiment: str | None = None
+) -> tuple[str, tuple[str | int, ...]]:
+    if experiment is None:
+        predicate = "level = ?"
+        params = levels
+    else:
+        predicate = "experiment = ? AND level = ?"
+        params = tuple(arg for level in levels for arg in (experiment, level))
 
-    if len(levels) == 1:
-        return f"""
-            SELECT {log_columns}
-            FROM logs AS l
-            WHERE l.experiment=?
-                AND l.level=?
-            ORDER BY l.timestamp DESC LIMIT 100 OFFSET ?;"""
-
-    level_queries = "\nUNION ALL\n".join(
-        f"""SELECT {log_columns}
-            FROM logs AS l
-            WHERE l.experiment=?
-                AND l.level=?"""
-        for _ in levels
-    )
-    return f"""
-        SELECT timestamp, level, pioreactor_unit, message, task, experiment
-        FROM (
-            {level_queries}
-        )
-        ORDER BY timestamp DESC LIMIT 100 OFFSET ?;"""
+    # Each level has a timestamp-ordered index range. SQLite merges them and stops at the page limit.
+    select = f"""SELECT timestamp, level, pioreactor_unit, message, task, experiment
+                 FROM logs WHERE {predicate}"""
+    query = "\nUNION ALL\n".join([select] * len(levels))
+    return f"{query} ORDER BY timestamp DESC LIMIT 100 OFFSET ?", (*params, skip)
 
 
 @api_bp.route("/experiments/<experiment>/recent_logs", methods=["GET"])
@@ -1583,39 +1630,13 @@ def get_recent_logs(experiment: str) -> ResponseReturnValue:
 
 
 @api_bp.route("/logs", methods=["GET"])
-def get_logs() -> ResponseReturnValue:
-    """Shows event logs from all units, uses pagination."""
-
+@api_bp.route("/experiments/<experiment>/logs", methods=["GET"], endpoint="get_exp_logs")
+def get_logs(experiment: str | None = None) -> ResponseReturnValue:
+    """Return a page of logs from all units, optionally scoped to one experiment."""
     skip = parse_integer_query_parameter("skip", 0, minimum=0)
-    min_level = request.args.get("min_level", "INFO")
-    level_filter, level_params = get_level_filter(min_level)
-
-    recent_logs = query_app_db(
-        f"""SELECT l.timestamp, level, l.pioreactor_unit, message, task, l.experiment
-            FROM logs AS l
-            WHERE {level_filter}
-            ORDER BY l.timestamp DESC LIMIT 100 OFFSET ?;""",
-        (*level_params, skip),
-    )
-
-    return jsonify(recent_logs)
-
-
-@api_bp.route("/experiments/<experiment>/logs", methods=["GET"])
-def get_exp_logs(experiment: str) -> ResponseReturnValue:
-    """Shows event logs from all units, uses pagination."""
-
-    skip = parse_integer_query_parameter("skip", 0, minimum=0)
-    min_level = request.args.get("min_level", "INFO")
-    levels = get_levels_for_min_level(min_level)
-    query_args = tuple(arg for level in levels for arg in (experiment, level)) + (skip,)
-
-    recent_logs = query_app_db(
-        build_experiment_logs_query(levels),
-        query_args,
-    )
-
-    return jsonify(recent_logs)
+    levels = get_levels_for_min_level(request.args.get("min_level", "INFO"))
+    query, params = build_logs_query(levels, skip, experiment)
+    return jsonify(query_app_db(query, params))
 
 
 @api_bp.route("/workers/<pioreactor_unit>/experiments/<experiment>/recent_logs", methods=["GET"])
@@ -1687,14 +1708,15 @@ def get_system_logs_for_unit(pioreactor_unit: str) -> ResponseReturnValue:
     min_level = request.args.get("min_level", "INFO")
     level_filter, level_params = get_level_filter(min_level)
 
+    # Match the partial index predicate even on SQLite builds without STAT4.
     recent_logs = query_app_db(
         f"""SELECT l.timestamp, l.level, l.pioreactor_unit, l.message, l.task, l.experiment
             FROM logs AS l
-            WHERE (l.experiment=?)
+            WHERE l.experiment = '{UNIVERSAL_EXPERIMENT}'
                 AND (l.pioreactor_unit=? or l.pioreactor_unit=?)
                 AND {level_filter}
             ORDER BY l.timestamp DESC LIMIT 100 OFFSET ?;""",
-        (UNIVERSAL_EXPERIMENT, pioreactor_unit, UNIVERSAL_IDENTIFIER, *level_params, skip),
+        (pioreactor_unit, UNIVERSAL_IDENTIFIER, *level_params, skip),
     )
 
     return jsonify(recent_logs)
@@ -1789,7 +1811,7 @@ def get_growth_rates(experiment: str) -> ResponseReturnValue:
         target_points=target_points,
         pioreactor_unit=None,
     )
-    return attach_cache_control(as_json_response(growth_rates))
+    return time_series_response(growth_rates)
 
 
 @api_bp.route("/experiments/<experiment>/time_series/temperature_readings", methods=["GET"])
@@ -1804,7 +1826,7 @@ def get_temperature_readings(experiment: str) -> ResponseReturnValue:
         target_points=target_points,
         pioreactor_unit=None,
     )
-    return attach_cache_control(as_json_response(temperature_readings))
+    return time_series_response(temperature_readings)
 
 
 @api_bp.route("/experiments/<experiment>/time_series/od_readings_filtered", methods=["GET"])
@@ -1819,7 +1841,7 @@ def get_od_readings_filtered(experiment: str) -> ResponseReturnValue:
         target_points=target_points,
         pioreactor_unit=None,
     )
-    return attach_cache_control(as_json_response(filtered_od_readings))
+    return time_series_response(filtered_od_readings)
 
 
 @api_bp.route("/experiments/<experiment>/time_series/od_readings", methods=["GET"])
@@ -1834,7 +1856,7 @@ def get_od_readings(experiment: str) -> ResponseReturnValue:
         target_points=target_points,
         pioreactor_unit=None,
     )
-    return attach_cache_control(as_json_response(raw_od_readings))
+    return time_series_response(raw_od_readings)
 
 
 @api_bp.route("/experiments/<experiment>/time_series/od_readings_fused", methods=["GET"])
@@ -1848,7 +1870,7 @@ def get_od_readings_fused(experiment: str) -> ResponseReturnValue:
         target_points=target_points,
         pioreactor_unit=None,
     )
-    return attach_cache_control(as_json_response(fused_od_readings))
+    return time_series_response(fused_od_readings)
 
 
 @api_bp.route("/experiments/<experiment>/time_series/raw_od_readings", methods=["GET"])
@@ -1863,12 +1885,16 @@ def get_od_raw_readings(experiment: str) -> ResponseReturnValue:
         target_points=target_points,
         pioreactor_unit=None,
     )
-    return attach_cache_control(as_json_response(raw_od_readings))
+    return time_series_response(raw_od_readings)
 
 
 @api_bp.route("/experiments/<experiment>/time_series/<data_source>/<column>", methods=["GET"])
 def get_fallback_time_series(experiment: str, data_source: str, column: str) -> ResponseReturnValue:
     lookback, target_points = parse_time_series_query_parameters()
+
+    cutoff_timestamp = time_series_cutoff_timestamp(
+        experiment, to_iso_format(current_utc_datetime() - timedelta(hours=lookback))
+    )
 
     try:
         data_source = validate_sqlite_identifier(data_source)
@@ -1885,7 +1911,7 @@ def get_fallback_time_series(experiment: str, data_source: str, column: str) -> 
                                timestamp,
                                {column} AS y
                         FROM {data_source}
-                        WHERE experiment=? AND timestamp > STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'NOW',?) AND {column} IS NOT NULL
+                        WHERE experiment=? AND timestamp > ? AND {column} IS NOT NULL
                     )
                 ), steps AS (
                     SELECT unit,
@@ -1903,7 +1929,7 @@ def get_fallback_time_series(experiment: str, data_source: str, column: str) -> 
                     GROUP BY numbered.unit
                 );
                 """,
-            (experiment, f"-{lookback} hours", target_points, target_points, target_points),
+            (experiment, cutoff_timestamp, target_points, target_points, target_points),
             one=True,
         )
 
@@ -1912,7 +1938,7 @@ def get_fallback_time_series(experiment: str, data_source: str, column: str) -> 
         abort_with(400, str(e))
 
     assert isinstance(r, dict)
-    return attach_cache_control(as_json_response(r["json"]))
+    return time_series_response(r["json"])
 
 
 @api_bp.route("/workers/<pioreactor_unit>/experiments/<experiment>/time_series/growth_rates", methods=["GET"])
@@ -1926,7 +1952,7 @@ def get_growth_rates_per_unit(pioreactor_unit: str, experiment: str) -> Response
         target_points=target_points,
         pioreactor_unit=pioreactor_unit,
     )
-    return attach_cache_control(as_json_response(growth_rates))
+    return time_series_response(growth_rates)
 
 
 @api_bp.route(
@@ -1943,7 +1969,7 @@ def get_temperature_readings_per_unit(pioreactor_unit: str, experiment: str) -> 
         target_points=target_points,
         pioreactor_unit=pioreactor_unit,
     )
-    return attach_cache_control(as_json_response(temperature_readings))
+    return time_series_response(temperature_readings)
 
 
 @api_bp.route(
@@ -1960,7 +1986,7 @@ def get_od_readings_filtered_per_unit(pioreactor_unit: str, experiment: str) -> 
         target_points=target_points,
         pioreactor_unit=pioreactor_unit,
     )
-    return attach_cache_control(as_json_response(filtered_od_readings))
+    return time_series_response(filtered_od_readings)
 
 
 @api_bp.route("/workers/<pioreactor_unit>/experiments/<experiment>/time_series/od_readings", methods=["GET"])
@@ -1974,7 +2000,7 @@ def get_od_readings_per_unit(pioreactor_unit: str, experiment: str) -> ResponseR
         target_points=target_points,
         pioreactor_unit=pioreactor_unit,
     )
-    return attach_cache_control(as_json_response(raw_od_readings))
+    return time_series_response(raw_od_readings)
 
 
 @api_bp.route(
@@ -1991,7 +2017,7 @@ def get_od_readings_fused_per_unit(pioreactor_unit: str, experiment: str) -> Res
         target_points=target_points,
         pioreactor_unit=pioreactor_unit,
     )
-    return attach_cache_control(as_json_response(fused_od_readings))
+    return time_series_response(fused_od_readings)
 
 
 @api_bp.route(
@@ -2008,7 +2034,7 @@ def get_od_raw_readings_per_unit(pioreactor_unit: str, experiment: str) -> Respo
         target_points=target_points,
         pioreactor_unit=pioreactor_unit,
     )
-    return attach_cache_control(as_json_response(raw_od_readings))
+    return time_series_response(raw_od_readings)
 
 
 @api_bp.route(
@@ -2019,6 +2045,10 @@ def get_fallback_time_series_per_unit(
     pioreactor_unit: str, experiment: str, data_source: str, column: str
 ) -> ResponseReturnValue:
     lookback, target_points = parse_time_series_query_parameters()
+
+    cutoff_timestamp = time_series_cutoff_timestamp(
+        experiment, to_iso_format(current_utc_datetime() - timedelta(hours=lookback))
+    )
 
     try:
         data_source = validate_sqlite_identifier(data_source)
@@ -2035,7 +2065,7 @@ def get_fallback_time_series_per_unit(
                                timestamp,
                                {column} AS y
                         FROM {data_source}
-                        WHERE experiment=? AND timestamp > STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'NOW',?) AND pioreactor_unit=? AND {column} IS NOT NULL
+                        WHERE experiment=? AND timestamp > ? AND pioreactor_unit=? AND {column} IS NOT NULL
                     )
                 ), steps AS (
                     SELECT unit,
@@ -2053,7 +2083,7 @@ def get_fallback_time_series_per_unit(
                     GROUP BY numbered.unit
                 );
                 """,
-            (experiment, f"-{lookback} hours", pioreactor_unit, target_points, target_points, target_points),
+            (experiment, cutoff_timestamp, pioreactor_unit, target_points, target_points, target_points),
             one=True,
         )
 
@@ -2062,7 +2092,7 @@ def get_fallback_time_series_per_unit(
         abort_with(400, str(e))
 
     assert isinstance(r, dict)
-    return attach_cache_control(as_json_response(r["json"]))
+    return time_series_response(r["json"])
 
 
 @api_bp.route("/experiments/<experiment>/media_rates", methods=["GET"])
@@ -2072,7 +2102,10 @@ def get_media_rates(experiment: str) -> ResponseReturnValue:
 
     """
     try:
-        media_rate_window_start = to_iso_format(current_utc_datetime() - timedelta(hours=3))
+        # Exclude setup doses while retaining the three-hour average.
+        media_rate_window_start = time_series_cutoff_timestamp(
+            experiment, to_iso_format(current_utc_datetime() - timedelta(hours=3))
+        )
         rows = query_app_db(
             """
             SELECT
@@ -2275,7 +2308,7 @@ def get_zipped_dot_pioreactor(pioreactor_unit: str) -> ResponseReturnValue:
                     with remote_zip.open(file_info) as file_data:
                         contents = file_data.read()
                     new_name = f"{worker}/{file_info.filename}"
-                    aggregate_zip.writestr(new_name, contents)
+                    aggregate_zip.writestr(new_name, contents, compress_type=file_info.compress_type)
 
     aggregate_buffer.seek(0)
     return send_file(
@@ -2371,19 +2404,23 @@ def import_dot_pioreactor_archive(pioreactor_unit: str) -> ResponseReturnValue:
 @api_bp.route("/workers/<pioreactor_unit>/calibrations/<device>", methods=["GET"])
 def get_calibrations(pioreactor_unit: str, device: str) -> DelayedResponseReturnValue:
     if pioreactor_unit == UNIVERSAL_IDENTIFIER:
-        task = fanout.broadcast_across_workers("GET", f"/unit_api/calibrations/{device}")
+        task = fanout.broadcast_across_workers("GET", f"/unit_api/calibrations/{quote(device, safe="")}")
     else:
-        task = multicast_to_worker("GET", pioreactor_unit, f"/unit_api/calibrations/{device}")
+        task = multicast_to_worker("GET", pioreactor_unit, f"/unit_api/calibrations/{quote(device, safe="")}")
     return create_task_response(task)
 
 
 @api_bp.route("/workers/<pioreactor_unit>/calibrations/<device>/<calibration_name>", methods=["GET"])
 def get_calibration(pioreactor_unit: str, device: str, calibration_name: str) -> DelayedResponseReturnValue:
     if pioreactor_unit == UNIVERSAL_IDENTIFIER:
-        task = fanout.broadcast_across_workers("GET", f"/unit_api/calibrations/{device}/{calibration_name}")
+        task = fanout.broadcast_across_workers(
+            "GET", f"/unit_api/calibrations/{quote(device, safe="")}/{quote(calibration_name, safe="")}"
+        )
     else:
         task = multicast_to_worker(
-            "GET", pioreactor_unit, f"/unit_api/calibrations/{device}/{calibration_name}"
+            "GET",
+            pioreactor_unit,
+            f"/unit_api/calibrations/{quote(device, safe="")}/{quote(calibration_name, safe="")}",
         )
     return create_task_response(task)
 
@@ -2391,19 +2428,44 @@ def get_calibration(pioreactor_unit: str, device: str, calibration_name: str) ->
 @api_bp.route("/workers/<pioreactor_unit>/estimators/<device>", methods=["GET"])
 def get_estimators_by_device(pioreactor_unit: str, device: str) -> DelayedResponseReturnValue:
     if pioreactor_unit == UNIVERSAL_IDENTIFIER:
-        task = fanout.broadcast_across_workers("GET", f"/unit_api/estimators/{device}")
+        task = fanout.broadcast_across_workers("GET", f"/unit_api/estimators/{quote(device, safe="")}")
     else:
-        task = multicast_to_worker("GET", pioreactor_unit, f"/unit_api/estimators/{device}")
+        task = multicast_to_worker("GET", pioreactor_unit, f"/unit_api/estimators/{quote(device, safe="")}")
     return create_task_response(task)
 
 
 @api_bp.route("/workers/<pioreactor_unit>/estimators/<device>/<estimator_name>", methods=["GET"])
 def get_estimator(pioreactor_unit: str, device: str, estimator_name: str) -> DelayedResponseReturnValue:
     if pioreactor_unit == UNIVERSAL_IDENTIFIER:
-        task = fanout.broadcast_across_workers("GET", f"/unit_api/estimators/{device}/{estimator_name}")
+        task = fanout.broadcast_across_workers(
+            "GET", f"/unit_api/estimators/{quote(device, safe="")}/{quote(estimator_name, safe="")}"
+        )
     else:
-        task = multicast_to_worker("GET", pioreactor_unit, f"/unit_api/estimators/{device}/{estimator_name}")
+        task = multicast_to_worker(
+            "GET",
+            pioreactor_unit,
+            f"/unit_api/estimators/{quote(device, safe="")}/{quote(estimator_name, safe="")}",
+        )
     return create_task_response(task)
+
+
+@api_bp.route("/workers/<pioreactor_unit>/calibrations/<device>/<calibration_name>", methods=["PATCH"])
+def update_calibration_measurements(
+    pioreactor_unit: str, device: str, calibration_name: str
+) -> DelayedResponseReturnValue:
+    if pioreactor_unit == UNIVERSAL_IDENTIFIER:
+        abort_with(400, "Edit recorded measurements on one Pioreactor at a time.")
+    body = decode_request_body(structs.UpdateCalibrationMeasurementsRequest)
+    return create_task_response(
+        tasks.update_worker_calibration_measurements(
+            registered_worker_or_abort(pioreactor_unit),
+            device,
+            calibration_name,
+            body.included,
+            body.y_values,
+            body.x_values,
+        )
+    )
 
 
 @api_bp.route("/workers/<pioreactor_unit>/calibrations/<device>", methods=["POST"])
@@ -2438,9 +2500,13 @@ def create_calibration(pioreactor_unit: str, device: str) -> DelayedResponseRetu
     cache.invalidate_calibrations_cache(pioreactor_unit)
 
     if pioreactor_unit == UNIVERSAL_IDENTIFIER:
-        task = fanout.broadcast_across_workers("POST", f"/unit_api/calibrations/{device}", payload)
+        task = fanout.broadcast_across_workers(
+            "POST", f"/unit_api/calibrations/{quote(device, safe="")}", payload
+        )
     else:
-        task = multicast_to_worker("POST", pioreactor_unit, f"/unit_api/calibrations/{device}", json=payload)
+        task = multicast_to_worker(
+            "POST", pioreactor_unit, f"/unit_api/calibrations/{quote(device, safe="")}", json=payload
+        )
     return create_task_response(task)
 
 
@@ -2506,7 +2572,7 @@ def get_calibration_session(pioreactor_unit: str, session_id: str) -> ResponseRe
     try:
         response = get_from_unit(
             registered_worker_or_abort(pioreactor_unit),
-            f"/unit_api/calibrations/sessions/{session_id}",
+            f"/unit_api/calibrations/sessions/{quote(session_id, safe="")}",
             timeout=30,
         )
         response.raise_for_status()
@@ -2546,8 +2612,8 @@ def advance_calibration_session(pioreactor_unit: str, session_id: str) -> Respon
     try:
         response = post_into_unit(
             registered_worker_or_abort(pioreactor_unit),
-            f"/unit_api/calibrations/sessions/{session_id}/inputs",
-            json={"inputs": body.inputs},
+            f"/unit_api/calibrations/sessions/{quote(session_id, safe="")}/inputs",
+            json=to_builtins(body),
             timeout=300,
         )
         response.raise_for_status()
@@ -2580,7 +2646,7 @@ def abort_calibration_session(pioreactor_unit: str, session_id: str) -> Response
     try:
         response = post_into_unit(
             registered_worker_or_abort(pioreactor_unit),
-            f"/unit_api/calibrations/sessions/{session_id}/abort",
+            f"/unit_api/calibrations/sessions/{quote(session_id, safe="")}/abort",
             timeout=30,
         )
         response.raise_for_status()
@@ -2602,13 +2668,14 @@ def set_active_calibration(
 
     if pioreactor_unit == UNIVERSAL_IDENTIFIER:
         task = fanout.broadcast_across_workers(
-            "PATCH", f"/unit_api/active_calibrations/{device}/{calibration_name}"
+            "PATCH",
+            f"/unit_api/active_calibrations/{quote(device, safe="")}/{quote(calibration_name, safe="")}",
         )
     else:
         task = multicast_to_worker(
             "PATCH",
             pioreactor_unit,
-            f"/unit_api/active_calibrations/{device}/{calibration_name}",
+            f"/unit_api/active_calibrations/{quote(device, safe="")}/{quote(calibration_name, safe="")}",
         )
     return create_task_response(task)
 
@@ -2621,11 +2688,13 @@ def set_active_estimator(
 
     if pioreactor_unit == UNIVERSAL_IDENTIFIER:
         task = fanout.broadcast_across_workers(
-            "PATCH", f"/unit_api/active_estimators/{device}/{estimator_name}"
+            "PATCH", f"/unit_api/active_estimators/{quote(device, safe="")}/{quote(estimator_name, safe="")}"
         )
     else:
         task = multicast_to_worker(
-            "PATCH", pioreactor_unit, f"/unit_api/active_estimators/{device}/{estimator_name}"
+            "PATCH",
+            pioreactor_unit,
+            f"/unit_api/active_estimators/{quote(device, safe="")}/{quote(estimator_name, safe="")}",
         )
     return create_task_response(task)
 
@@ -2635,9 +2704,13 @@ def remove_active_status_calibration(pioreactor_unit: str, device: str) -> Delay
     cache.invalidate_calibrations_cache(pioreactor_unit)
 
     if pioreactor_unit == UNIVERSAL_IDENTIFIER:
-        task = fanout.broadcast_across_workers("DELETE", f"/unit_api/active_calibrations/{device}")
+        task = fanout.broadcast_across_workers(
+            "DELETE", f"/unit_api/active_calibrations/{quote(device, safe="")}"
+        )
     else:
-        task = multicast_to_worker("DELETE", pioreactor_unit, f"/unit_api/active_calibrations/{device}")
+        task = multicast_to_worker(
+            "DELETE", pioreactor_unit, f"/unit_api/active_calibrations/{quote(device, safe="")}"
+        )
     return create_task_response(task)
 
 
@@ -2646,9 +2719,13 @@ def remove_active_status_estimator(pioreactor_unit: str, device: str) -> Delayed
     cache.invalidate_estimators_cache(pioreactor_unit)
 
     if pioreactor_unit == UNIVERSAL_IDENTIFIER:
-        task = fanout.broadcast_across_workers("DELETE", f"/unit_api/active_estimators/{device}")
+        task = fanout.broadcast_across_workers(
+            "DELETE", f"/unit_api/active_estimators/{quote(device, safe="")}"
+        )
     else:
-        task = multicast_to_worker("DELETE", pioreactor_unit, f"/unit_api/active_estimators/{device}")
+        task = multicast_to_worker(
+            "DELETE", pioreactor_unit, f"/unit_api/active_estimators/{quote(device, safe="")}"
+        )
     return create_task_response(task)
 
 
@@ -2660,13 +2737,13 @@ def delete_calibration(
 
     if pioreactor_unit == UNIVERSAL_IDENTIFIER:
         task = fanout.broadcast_across_workers(
-            "DELETE", f"/unit_api/calibrations/{device}/{calibration_name}"
+            "DELETE", f"/unit_api/calibrations/{quote(device, safe="")}/{quote(calibration_name, safe="")}"
         )
     else:
         task = multicast_to_worker(
             "DELETE",
             pioreactor_unit,
-            f"/unit_api/calibrations/{device}/{calibration_name}",
+            f"/unit_api/calibrations/{quote(device, safe="")}/{quote(calibration_name, safe="")}",
         )
     return create_task_response(task)
 
@@ -2676,10 +2753,14 @@ def delete_estimator(pioreactor_unit: str, device: str, estimator_name: str) -> 
     cache.invalidate_estimators_cache(pioreactor_unit)
 
     if pioreactor_unit == UNIVERSAL_IDENTIFIER:
-        task = fanout.broadcast_across_workers("DELETE", f"/unit_api/estimators/{device}/{estimator_name}")
+        task = fanout.broadcast_across_workers(
+            "DELETE", f"/unit_api/estimators/{quote(device, safe="")}/{quote(estimator_name, safe="")}"
+        )
     else:
         task = multicast_to_worker(
-            "DELETE", pioreactor_unit, f"/unit_api/estimators/{device}/{estimator_name}"
+            "DELETE",
+            pioreactor_unit,
+            f"/unit_api/estimators/{quote(device, safe="")}/{quote(estimator_name, safe="")}",
         )
     return create_task_response(task)
 
@@ -2872,7 +2953,7 @@ def get_job_settings_for_worker(
     job_name: str,
     experiment: str,
 ) -> DelayedResponseReturnValue:
-    endpoint = f"/unit_api/jobs/settings/job_name/{job_name}"
+    endpoint = f"/unit_api/jobs/settings/job_name/{quote(job_name, safe="")}"
     if pioreactor_unit == UNIVERSAL_IDENTIFIER:
         task = fanout.broadcast_across_workers_in_experiment("GET", endpoint, experiment)
     else:
@@ -2894,7 +2975,9 @@ def get_job_setting_for_worker(
     setting: str,
     experiment: str,
 ) -> DelayedResponseReturnValue:
-    endpoint = f"/unit_api/jobs/settings/job_name/{job_name}/setting/{setting}"
+    endpoint = (
+        f"/unit_api/jobs/settings/job_name/{quote(job_name, safe="")}/setting/{quote(setting, safe="")}"
+    )
     if pioreactor_unit == UNIVERSAL_IDENTIFIER:
         task = fanout.broadcast_across_workers_in_experiment("GET", endpoint, experiment)
     else:
@@ -3034,7 +3117,7 @@ def get_automation_descriptors_for_worker(pioreactor_unit: str, automation_type:
     try:
         response = get_from_unit(
             registered_worker_or_abort(pioreactor_unit),
-            f"/unit_api/automations/descriptors/{automation_type}",
+            f"/unit_api/automations/descriptors/{quote(automation_type, safe="")}",
             timeout=10,
         )
         response.raise_for_status()
@@ -3166,9 +3249,9 @@ def load_chart_descriptors() -> list[structs.ChartDescriptor]:
     descriptors: dict[str, structs.ChartDescriptor] = {}
     for file in files:
         try:
-            descriptor = yaml_decode(file.read_bytes(), type=structs.ChartDescriptor)
+            descriptor = decode_ui_descriptor(file.read_bytes(), structs.ChartDescriptor)
             descriptors[descriptor.chart_key] = descriptor
-        except (ValidationError, DecodeError) as e:
+        except (ValidationError, DecodeError, OSError) as e:
             publish_to_error_log(f"Yaml error in {Path(file).name}: {e}", "get_chart_descriptors")
 
     return list(descriptors.values())
@@ -3208,6 +3291,9 @@ def update_app() -> DelayedResponseReturnValue:
 def update_app_from_release_archive() -> DelayedResponseReturnValue:
     """
     Update the Pioreactor app across the cluster from a staged release archive.
+
+    The terminal task response includes a `units` map. The leader completes its installation
+    locally. Each remote worker reports whether its update was submitted or which stage failed.
 
     JSON body:
     {
@@ -3254,11 +3340,16 @@ def update_app_from_release_archive() -> DelayedResponseReturnValue:
     )
     shutil.copy2(body.release_archive_location, staged_release_archive_location)
 
-    task = tasks.update_app_from_release_archive_across_cluster(
+    task = tasks.queue_archive_update(
         staged_release_archive_location,
         units=body.units,
     )
     return create_task_response(task)
+
+
+@lru_cache(maxsize=128)
+def decode_exportable_dataset(contents: bytes) -> Dataset:
+    return yaml_decode(contents, type=Dataset)
 
 
 @api_bp.route("/datasets/exportable", methods=["GET"])
@@ -3269,7 +3360,7 @@ def get_exportable_datasets() -> ResponseReturnValue:
         parsed_yaml = []
         for file in builtins + plugins:
             try:
-                dataset = yaml_decode(file.read_bytes(), type=Dataset)
+                dataset = decode_exportable_dataset(file.read_bytes())
                 parsed_yaml.append(dataset)
             except (ValidationError, DecodeError) as e:
                 publish_to_error_log(f"Yaml error in {Path(file).name}: {e}", "get_exportable_datasets")
@@ -3296,7 +3387,7 @@ def preview_exportable_dataset(target_dataset: str) -> ResponseReturnValue:
 
     for file in builtins + plugins:
         try:
-            dataset = yaml_decode(file.read_bytes(), type=Dataset)
+            dataset = decode_exportable_dataset(file.read_bytes())
             if dataset.dataset_name == target_dataset:
                 query = f"SELECT * FROM ({dataset.table or dataset.query}) LIMIT ?;"
                 result = query_app_db(query, (n_rows,))
@@ -3421,10 +3512,12 @@ def create_experiment() -> ResponseReturnValue:
     tags = _normalize_experiment_tags(body.tags)
 
     try:
+        created_at = current_utc_timestamp()
         row_count = modify_app_db(
-            "INSERT INTO experiments (created_at, experiment, description) VALUES (?, ?, ?)",
+            "INSERT INTO experiments (created_at, started_at, experiment, description) VALUES (?, ?, ?, ?)",
             (
-                current_utc_timestamp(),
+                created_at,
+                created_at,
                 proposed_experiment_name,
                 body.description or "",
             ),
@@ -3440,7 +3533,7 @@ def create_experiment() -> ResponseReturnValue:
             )
 
         publish_to_experiment_log(
-            f"New experiment created: `{body.experiment}`",
+            f"New experiment `{body.experiment}`",
             proposed_experiment_name,
             "create_experiment",
             level="INFO",
@@ -3548,6 +3641,20 @@ def upsert_unit_labels(experiment: str) -> ResponseReturnValue:
     unit = body.unit
     label = body.label
 
+    if label != "":
+        label_owner = query_app_db(
+            "SELECT pioreactor_unit FROM pioreactor_unit_labels WHERE experiment=? AND label=? AND pioreactor_unit != ?",
+            (experiment, label, unit),
+            one=True,
+        )
+        if label_owner is not None:
+            assert isinstance(label_owner, dict)
+            abort_with(
+                409,
+                f"`{label_owner['pioreactor_unit']}` already uses the label `{label}` in this experiment.",
+                remediation="Choose a different label.",
+            )
+
     try:
         if (
             label == ""
@@ -3573,8 +3680,8 @@ def upsert_unit_labels(experiment: str) -> ResponseReturnValue:
 def update_experiment(experiment: str) -> ResponseReturnValue:
     body = decode_request_body(structs.UpdateExperimentRequest)
 
-    if (body.description is UNSET) and (body.tags is UNSET):
-        abort_with(400, "Missing description or tags")
+    if (body.description is UNSET) and (body.tags is UNSET) and (body.started_at is UNSET):
+        abort_with(400, "Missing description, tags or started_at")
 
     existing_experiment = _get_experiment_metadata(experiment)
     if existing_experiment is None:
@@ -3595,6 +3702,22 @@ def update_experiment(experiment: str) -> ResponseReturnValue:
                 (experiment, tag, current_utc_timestamp()),
             )
 
+    if body.started_at is not UNSET:
+        # Persist a canonical UTC timestamp: data cutoffs compare ISO strings.
+        started_at = to_iso_format(body.started_at.astimezone(timezone.utc))
+        modify_app_db(
+            "UPDATE experiments SET started_at = ? WHERE experiment = ?",
+            (started_at, experiment),
+        )
+        if started_at != existing_experiment["started_at"]:
+            publish_to_experiment_log(
+                f"Changed start time for experiment `{experiment}` from "
+                f"{existing_experiment['started_at']} to {started_at}.",
+                experiment,
+                "update_experiment",
+                level="INFO",
+            )
+
     updated_experiment = _get_experiment_metadata(experiment)
     if updated_experiment is None:
         abort_with(404, f"Experiment {experiment} not found")
@@ -3611,14 +3734,28 @@ def get_experiment(experiment: str) -> ResponseReturnValue:
         abort_with(404, f"Experiment {experiment} not found")
 
 
-def load_experiment_chart_preferences(experiment: str) -> dict[str, list[str] | None]:
+HEX_COLOR_RE = re.compile(r"#[0-9A-Fa-f]{6}")
+
+
+def load_experiment_chart_preferences(experiment: str) -> dict[str, t.Any]:
     row = query_app_db(
         "SELECT overview_chart_keys, pioreactor_chart_keys FROM experiment_chart_preferences WHERE experiment = ?",
         (experiment,),
         one=True,
     )
+    color_rows = query_app_db(
+        "SELECT pioreactor_unit, color FROM experiment_unit_colors WHERE experiment = ?",
+        (experiment,),
+    )
+    assert isinstance(color_rows, list)
+    overview_unit_colors = {r["pioreactor_unit"]: r["color"] for r in color_rows}
+
     if row is None:
-        return {"overview_chart_keys": None, "pioreactor_chart_keys": None}
+        return {
+            "overview_chart_keys": None,
+            "pioreactor_chart_keys": None,
+            "overview_unit_colors": overview_unit_colors,
+        }
 
     assert isinstance(row, dict)
     return {
@@ -3632,6 +3769,7 @@ def load_experiment_chart_preferences(experiment: str) -> dict[str, list[str] | 
             if row["pioreactor_chart_keys"] is not None
             else None
         ),
+        "overview_unit_colors": overview_unit_colors,
     }
 
 
@@ -3647,13 +3785,28 @@ def get_experiment_chart_preferences(experiment: str) -> ResponseReturnValue:
 def update_experiment_chart_preferences(experiment: str) -> ResponseReturnValue:
     body = decode_request_body(structs.UpdateExperimentChartPreferencesRequest)
 
-    if body.overview_chart_keys is UNSET and body.pioreactor_chart_keys is UNSET:
+    if (
+        body.overview_chart_keys is UNSET
+        and body.pioreactor_chart_keys is UNSET
+        and body.overview_unit_colors is UNSET
+    ):
         abort_with(
             400,
             "Missing chart preferences",
             cause="No supported chart preference field was provided.",
-            remediation="Provide overview_chart_keys or pioreactor_chart_keys.",
+            remediation="Provide overview_chart_keys, pioreactor_chart_keys or overview_unit_colors.",
         )
+
+    if body.overview_unit_colors is not UNSET:
+        if invalid_colors := sorted(
+            color for color in body.overview_unit_colors.values() if not HEX_COLOR_RE.fullmatch(color)
+        ):
+            abort_with(
+                400,
+                "Line colors must be hex colors",
+                cause=f"Invalid colors: {', '.join(invalid_colors)}.",
+                remediation="Use colors like #0077BB.",
+            )
 
     if _get_experiment_metadata(experiment) is None:
         abort_with(404, f"Experiment {experiment} not found")
@@ -3711,6 +3864,14 @@ def update_experiment_chart_preferences(experiment: str) -> ResponseReturnValue:
                 ),
             ),
         )
+
+    if body.overview_unit_colors is not UNSET:
+        modify_app_db("DELETE FROM experiment_unit_colors WHERE experiment = ?", (experiment,))
+        for unit, color in body.overview_unit_colors.items():
+            modify_app_db(
+                "INSERT INTO experiment_unit_colors (experiment, pioreactor_unit, color) VALUES (?, ?, ?)",
+                (experiment, unit, color),
+            )
 
     return jsonify(load_experiment_chart_preferences(experiment))
 
@@ -3972,7 +4133,7 @@ def update_specific_config_for_pioreactor_unit(pioreactor_unit: str) -> Response
         )
 
     body = decode_request_body(structs.CodePatch)
-    code = _normalize_ini_text(body.code)
+    code = normalize_ini_text(body.code)
 
     response: MureqResponse | None = None
     try:
@@ -4212,40 +4373,29 @@ def update_experiment_profile(filename: str) -> ResponseReturnValue:
 def get_experiment_profiles() -> ResponseReturnValue:
     try:
         profile_path = get_dot_pioreactor_path() / "experiment_profiles"
-        files = sorted(
-            ((file, file.stat()) for file in profile_path.glob("*.y*ml")),
-            key=lambda item: item[1].st_mtime,
-            reverse=True,
-        )
 
         parsed_yaml = []
-        for file, file_stat in files:
-            # allow empty files, it's annoying to users otherwise (and maybe theres a bug that wipes yamls?)
-            if file_stat.st_size == 0:
-                parsed_yaml.append(
-                    {
-                        "experimentProfile": Profile(
-                            version="1.0", experiment_profile_name=f"temporary name: {file.stem}"
-                        ),
-                        "file": Path(file).name,
-                        "fullpath": Path(file).as_posix(),
-                    }
-                )
+        for file in profile_path.glob("*.y*ml"):
+            try:
+                file_stat = file.stat()
+                # allow empty files, it's annoying to users otherwise (and maybe theres a bug that wipes yamls?)
+                if file_stat.st_size == 0:
+                    profile = Profile(version="1.0", experiment_profile_name=f"temporary name: {file.stem}")
+                else:
+                    profile = yaml_decode(file.read_bytes(), type=Profile)
+            except (ValidationError, DecodeError, OSError) as e:
+                publish_to_error_log(f"Yaml error in {file.name}: {e}", "get_experiment_profiles")
                 continue
 
-            try:
-                profile = yaml_decode(file.read_bytes(), type=Profile)
-                parsed_yaml.append(
-                    {
-                        "experimentProfile": profile,
-                        "file": Path(file).name,
-                        "fullpath": Path(file).as_posix(),
-                    }
+            parsed_yaml.append(
+                (
+                    file_stat.st_mtime,
+                    {"experimentProfile": profile, "file": file.name, "fullpath": file.as_posix()},
                 )
-            except (ValidationError, DecodeError) as e:
-                publish_to_error_log(f"Yaml error in {Path(file).name}: {e}", "get_experiment_profiles")
+            )
 
-        return attach_cache_control(jsonify(parsed_yaml), max_age=5)
+        parsed_yaml.sort(key=lambda item: item[0], reverse=True)
+        return attach_cache_control(jsonify([entry for _, entry in parsed_yaml]), max_age=5)
     except Exception as e:
         publish_to_error_log(str(e), "get_experiment_profiles")
         abort_with(400, str(e))
@@ -4410,18 +4560,34 @@ def add_worker() -> ResponseReturnValue:
             remediation="Use the Pioreactor hostname, without a .local suffix. Don't use the IP address, or any non-alphanumeric characters.",
         )
 
+    added_at = datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
     nrows = modify_app_db(
         """
         INSERT INTO workers (pioreactor_unit, added_at, is_active, model_name, model_version)
-        VALUES (?, STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'NOW'), 1, ?, ?)
+        VALUES (?, ?, 1, ?, ?)
         ON CONFLICT(pioreactor_unit) DO NOTHING
         """,
-        (pioreactor_unit, model_name, model_version),
+        (pioreactor_unit, added_at, model_name, model_version),
     )
     if nrows > 0:
-        return {"status": "success"}, 201
+        return {"status": "success", "added_at": added_at}, 201
 
     return {"status": "success"}, 200
+
+
+@api_bp.route("/workers/<pioreactor_unit>/registration/<added_at>", methods=["DELETE"])
+def rollback_worker_registration(pioreactor_unit: str, added_at: str) -> ResponseReturnValue:
+    """Undo the inventory row created by a failed setup, without contacting the worker."""
+    modify_app_db(
+        """
+        DELETE FROM workers WHERE pioreactor_unit = ? AND added_at = ?
+        AND NOT EXISTS (
+            SELECT 1 FROM experiment_worker_assignments WHERE pioreactor_unit = workers.pioreactor_unit
+        )
+        """,
+        (pioreactor_unit, added_at),
+    )
+    return "", 204
 
 
 @api_bp.route("/workers/<pioreactor_unit>", methods=["DELETE"])
@@ -4447,7 +4613,7 @@ def delete_worker(pioreactor_unit: str) -> ResponseReturnValue:
                 "POST",
                 "/unit_api/cluster/leave",
                 [pioreactor_unit],
-                json={"stop_activities": True},
+                json={"stop_activities": True, "leader": HOSTNAME},
             )
 
         cache.invalidate_merged_config_cache(pioreactor_unit)
@@ -4646,24 +4812,25 @@ def _get_worker_model_definition(pioreactor_unit: str, model_name: str, model_ve
 
 @api_bp.route("/workers/<pioreactor_unit>", methods=["GET"])
 def get_worker(pioreactor_unit: str) -> ResponseReturnValue:
-    # Query the database for a worker
+    # experiment is the worker's current assignment, or null when unassigned.
     result = query_app_db(
         """
-        SELECT pioreactor_unit, added_at, is_active, model_name, model_version
-        FROM workers
-        WHERE pioreactor_unit = ?
+        SELECT w.pioreactor_unit, w.added_at, w.is_active, w.model_name, w.model_version, a.experiment
+        FROM workers w
+        LEFT JOIN experiment_worker_assignments a
+          on w.pioreactor_unit = a.pioreactor_unit
+        WHERE w.pioreactor_unit = ?
         """,
         (pioreactor_unit,),
         one=True,
     )
 
-    # Check if the worker is found and assigned to the experiment
     if result:
         return jsonify(result)
     else:
         abort_with(
             404,
-            "Worker not found",
+            f"Worker `{pioreactor_unit}` not found.",
             cause=f"Worker '{pioreactor_unit}' not in leader database.",
             remediation="Check the unit name or add the worker to the inventory.",
         )
@@ -4676,7 +4843,7 @@ def publish_worker_experiment_assignment(
     pioreactor_unit: str,
     experiment: str | None,
     assigned_at: str | None,
-) -> None:
+) -> bool:
     topic = f"pioreactor/{pioreactor_unit}/$experiment/assignment"
     payload = {
         "pioreactor_unit": pioreactor_unit,
@@ -4686,12 +4853,14 @@ def publish_worker_experiment_assignment(
     }
 
     try:
-        publish(topic, encode(payload), retain=True)
+        publish(topic, encode(payload), retain=True, qos=QOS.AT_LEAST_ONCE)
     except Exception as error:
         logger.error(
             f"Unable to publish retained experiment assignment for `{pioreactor_unit}`: {error}",
             exc_info=True,
         )
+        return False
+    return True
 
 
 @api_bp.route("/workers/assignments", methods=["GET"])
@@ -4740,6 +4909,7 @@ def get_active_experiments() -> ResponseReturnValue:
 
 
 @api_bp.route("/workers/assignments", methods=["DELETE"])
+@local_file_lock("experiment-assignments.lock")
 def remove_all_workers_from_all_experiments() -> DelayedResponseReturnValue:
     workers = query_app_db("SELECT pioreactor_unit FROM experiment_worker_assignments")
 
@@ -4843,62 +5013,49 @@ def get_list_of_historical_workers_for_experiment(experiment: str) -> ResponseRe
 
 
 @api_bp.route("/experiments/<experiment>/workers", methods=["PUT"])
+@local_file_lock("experiment-assignments.lock", shared=True)
 def add_worker_to_experiment(experiment: str) -> ResponseReturnValue:
-    """Assign a worker, treating a retry of the current assignment as a no-op.
+    """Assign a worker and publish the current assignment, including on a retry.
 
     Assigning the worker to a different experiment remains a reassignment: it
     closes the previous history entry and stops jobs from that experiment.
+    Serialize assignment changes through their retained publication so an older
+    request cannot overwrite the broker with a superseded assignment.
     """
     data = decode_request_body(structs.AddWorkerToExperimentRequest)
     pioreactor_unit = data.pioreactor_unit
 
     registered_worker_or_abort(pioreactor_unit)
+    with local_file_lock(f"experiment-assignment-{quote(pioreactor_unit, safe='')}.lock"):
+        return _assign_worker(pioreactor_unit, experiment)
 
+
+def _assign_worker(pioreactor_unit: str, experiment: str) -> ResponseReturnValue:
     # Reassignment is modeled as replacing the worker's current assignment row.
     # With recursive triggers enabled on the app DB connection, the implicit delete
     # from INSERT OR REPLACE updates experiment_worker_assignments_history correctly.
-    existing_assignment = query_app_db(
-        "SELECT experiment FROM experiment_worker_assignments WHERE pioreactor_unit = ?",
+    previous = query_app_db(
+        "SELECT experiment, assigned_at FROM experiment_worker_assignments WHERE pioreactor_unit = ?",
         (pioreactor_unit,),
         one=True,
     )
-    previous_experiment = None
-    if isinstance(existing_assignment, dict):
-        previous_experiment = existing_assignment.get("experiment")
-
-    if previous_experiment == experiment:
-        return {"status": "success"}, 200
-
-    row_counts = modify_app_db(
-        """
-        INSERT OR REPLACE INTO experiment_worker_assignments (pioreactor_unit, experiment, assigned_at)
-        SELECT ?, ?, STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'NOW')
-        WHERE NOT EXISTS (
-            SELECT 1
-            FROM experiment_worker_assignments
-            WHERE pioreactor_unit = ? AND experiment = ?
+    if isinstance(previous, dict) and previous["experiment"] == experiment:
+        assigned_at = previous["assigned_at"]
+    else:
+        assigned_at = current_utc_timestamp()
+        row_count = modify_app_db(
+            "INSERT OR REPLACE INTO experiment_worker_assignments (pioreactor_unit, experiment, assigned_at) "
+            "VALUES (?, ?, ?)",
+            (pioreactor_unit, experiment, assigned_at),
         )
-        """,
-        (pioreactor_unit, experiment, pioreactor_unit, experiment),
-    )
-    if row_counts > 0:
-        assignment = query_app_db(
-            "SELECT assigned_at FROM experiment_worker_assignments WHERE pioreactor_unit = ?",
-            (pioreactor_unit,),
-            one=True,
-        )
-        assigned_at = assignment["assigned_at"] if isinstance(assignment, dict) else None
-        publish_worker_experiment_assignment(pioreactor_unit, experiment, assigned_at)
-
-        # The SQLite replace updates assignment history, but it does not stop any
-        # still-running jobs from the previous experiment. That cleanup is an
-        # application-level side effect, so we do it explicitly here on reassignment.
-        if previous_experiment and previous_experiment != experiment:
+        if row_count == 0:
+            abort_with(500, "Failed to assign the worker.", remediation="Check database logs and retry.")
+        if isinstance(previous, dict):
             multicast_to_worker(
                 "POST",
                 pioreactor_unit,
                 "/unit_api/jobs/stop",
-                json={"experiment": previous_experiment},
+                json={"experiment": previous["experiment"]},
             )
 
         publish_to_experiment_log(
@@ -4908,31 +5065,24 @@ def add_worker_to_experiment(experiment: str) -> ResponseReturnValue:
             level="INFO",
         )
 
-        return {"status": "success"}, 200
-
-    current_assignment = query_app_db(
-        "SELECT experiment FROM experiment_worker_assignments WHERE pioreactor_unit = ?",
-        (pioreactor_unit,),
-        one=True,
-    )
-    if isinstance(current_assignment, dict) and current_assignment.get("experiment") == experiment:
-        # A concurrent identical request completed between the initial read
-        # and the conditional write.
-        return {"status": "success"}, 200
-
-    abort_with(
-        500,
-        "Failed to add to database.",
-        cause="Failed to insert assignment into database.",
-        remediation="Check database logs and retry.",
-    )
+    if not publish_worker_experiment_assignment(pioreactor_unit, experiment, assigned_at):
+        abort_with(
+            503,
+            "Assignment saved, but publishing it to the MQTT broker failed.",
+            remediation="Retry the same assignment once the MQTT broker is available.",
+        )
+    return {"status": "success"}, 200
 
 
 @api_bp.route("/experiments/<experiment>/workers/<pioreactor_unit>", methods=["DELETE"])
+@local_file_lock("experiment-assignments.lock", shared=True)
 def remove_worker_from_experiment(experiment: str, pioreactor_unit: str) -> ResponseReturnValue:
     registered_worker_or_abort(pioreactor_unit)
+    with local_file_lock(f"experiment-assignment-{quote(pioreactor_unit, safe='')}.lock"):
+        return _unassign_worker(pioreactor_unit, experiment)
 
-    # unassign
+
+def _unassign_worker(pioreactor_unit: str, experiment: str) -> ResponseReturnValue:
     row_count = modify_app_db(
         "DELETE FROM experiment_worker_assignments WHERE pioreactor_unit = ? AND experiment = ?",
         (pioreactor_unit, experiment),
@@ -4957,6 +5107,7 @@ def remove_worker_from_experiment(experiment: str, pioreactor_unit: str) -> Resp
 
 
 @api_bp.route("/experiments/<experiment>/workers", methods=["DELETE"])
+@local_file_lock("experiment-assignments.lock")
 def remove_workers_from_experiment(experiment: str) -> DelayedResponseReturnValue:
     workers = query_app_db(
         "SELECT pioreactor_unit FROM experiment_worker_assignments WHERE experiment = ?",
@@ -4974,7 +5125,7 @@ def remove_workers_from_experiment(experiment: str) -> DelayedResponseReturnValu
 
     task = fanout.broadcast_across_workers("POST", "/unit_api/jobs/stop", json={"experiment": experiment})
     publish_to_experiment_log(
-        f"Removed all workers from `{experiment}`.",
+        f"Removed all workers from experiment `{experiment}`.",
         experiment=experiment,
         level="INFO",
         task="assignment",

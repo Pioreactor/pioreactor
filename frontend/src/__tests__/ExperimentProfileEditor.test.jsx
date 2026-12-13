@@ -1,4 +1,3 @@
-import React from "react";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { TextDecoder, TextEncoder } from "util";
 
@@ -6,7 +5,8 @@ global.TextEncoder = TextEncoder;
 global.TextDecoder = TextDecoder;
 
 const { MemoryRouter } = require("react-router");
-const { ExperimentProfileEditorContent, formatProfileSaveError } = require("../ExperimentProfileEditor");
+const { ExperimentProfileEditorContent } = require("../ExperimentProfileEditor");
+const { formatProfileSaveError } = require("../utils/experimentProfiles");
 
 function getEditorTextarea() {
   const textarea = document.querySelector(".npm__react-simple-code-editor__textarea");
@@ -67,6 +67,7 @@ describe("ExperimentProfileEditorContent", () => {
     fireEvent.click(screen.getByRole("button", { name: /save/i }));
 
     expect(screen.getByRole("button", { name: /saving/i })).toBeDisabled();
+    expect(screen.getByRole("progressbar")).toBeInTheDocument();
 
     await screen.findByText("YAML is invalid");
     await waitFor(() => expect(screen.getByRole("button", { name: /save/i })).not.toBeDisabled());

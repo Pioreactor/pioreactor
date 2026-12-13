@@ -1,10 +1,13 @@
 # -*- coding: utf-8 -*-
 # test_cli.py
 import json
+import os
 import re
 import sqlite3
 import stat
 import subprocess
+import sys
+import threading
 import time
 from datetime import datetime
 from datetime import UTC
@@ -22,7 +25,6 @@ from pioreactor import bioreactor
 from pioreactor import exc
 from pioreactor import structs
 from pioreactor import whoami
-from pioreactor.background_jobs.dosing_automation import start_dosing_automation
 from pioreactor.cli.pio import pio
 from pioreactor.cli.pios import kill
 from pioreactor.cli.pios import parse_click_arguments
@@ -36,7 +38,6 @@ from pioreactor.config import resolve_global_config_path
 from pioreactor.config import resolve_local_config_path
 from pioreactor.config import temporary_config_change
 from pioreactor.mureq import Response
-from pioreactor.utils import is_pio_job_running
 from pioreactor.utils import local_intermittent_storage
 from pioreactor.utils import local_persistent_storage
 from pioreactor.utils.job_manager import JobManager
@@ -56,14 +57,9 @@ def restore_config_singleton_after_cli_test() -> Iterator[None]:
     config_module.config = original_config
     config_module.get_config.cache_clear()
     config_module.get_leader_hostname.cache_clear()
-    config_module._get_leader_address.cache_clear()
+    config_module.get_leader_address.cache_clear()
     config_module._get_mqtt_address.cache_clear()
     whoami.am_I_leader.cache_clear()
-
-
-def pause() -> None:
-    # to avoid race conditions
-    time.sleep(0.5)
 
 
 def test_run_exits_if_command_not_found() -> None:
@@ -117,14 +113,18 @@ def test_pio_mqtt_subscribes_with_exactly_once(monkeypatch) -> None:
     with temporary_config_change(config_module.config, "mqtt", "username", "custom-user"):
         with temporary_config_change(config_module.config, "mqtt", "password", "custom-password"):
             runner = CliRunner()
-            result = runner.invoke(pio, ["mqtt", "-t", "pioreactor/unit/exp/dosing_events"])
+            result = runner.invoke(pio, ["mqtt", "-t", "pioreactor/unit/exp/events/dosing"])
 
     assert result.exit_code == 0
     assert captured_args == [
         "mosquitto_sub",
+        "-h",
+        config_module.mqtt_address,
+        "-p",
+        str(config_module.get_mqtt_connection()[1]),
         "-v",
         "-t",
-        "pioreactor/unit/exp/dosing_events",
+        "pioreactor/unit/exp/events/dosing",
         "-q",
         "2",
         "-F",
@@ -427,6 +427,8 @@ broker_address=local-broker
     )
 
     monkeypatch.setenv("DOT_PIOREACTOR", str(tmp_path))
+    monkeypatch.delenv("GLOBAL_CONFIG", raising=False)
+    monkeypatch.delenv("LOCAL_CONFIG", raising=False)
     get_config.cache_clear()
     try:
         runner = CliRunner()
@@ -505,11 +507,70 @@ def test_pio_status_handles_unassigned_experiment(monkeypatch) -> None:
     result = runner.invoke(pio, ["status"])
 
     assert result.exit_code == 0
-    identity_line = next(line for line in result.output.splitlines() if line.startswith("identity"))
-    assert "OK" in identity_line
-    assert "experiment=" in identity_line
-    assert whoami.NO_EXPERIMENT not in identity_line
+    experiment_line = next(
+        line for line in result.output.splitlines() if line.startswith("identity:experiment")
+    )
+    assert experiment_line.split() == ["identity:experiment", "OK"]
     assert "worker is not assigned to an experiment" not in result.output
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+def test_pio_status_field_returns_value(json_output: bool) -> None:
+    args = ["status", "identity:unit"] + (["--json"] if json_output else [])
+    result = CliRunner().invoke(pio, args)
+
+    assert result.exit_code == 0
+    if json_output:
+        assert json.loads(result.output) == {
+            "status": "OK",
+            "checks": [{"name": "identity:unit", "status": "OK", "details": whoami.get_unit_name()}],
+        }
+    else:
+        assert result.output == f"{whoami.get_unit_name()}\n"
+
+
+def test_pio_status_rejects_unknown_field() -> None:
+    result = CliRunner().invoke(pio, ["status", "unknown"])
+
+    assert result.exit_code == 2
+    assert "Unknown status field: unknown" in result.output
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+@pytest.mark.parametrize(
+    ("field", "target", "expected_status"),
+    [
+        ("identity:experiment", "pioreactor.whoami.get_assigned_experiment_name", "WARN"),
+        ("cluster:workers", "pioreactor.cli.status_checks.get_workers_in_inventory", "WARN"),
+        ("jobs:running", "pioreactor.utils.job_manager.JobManager.count_running_jobs", "FAIL"),
+    ],
+)
+def test_pio_status_field_lookup_failure_exits_nonzero(
+    monkeypatch: pytest.MonkeyPatch,
+    json_output: bool,
+    field: str,
+    target: str,
+    expected_status: str,
+) -> None:
+    def raise_lookup_error(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("lookup unavailable")
+
+    monkeypatch.setattr("pioreactor.whoami.am_I_leader", lambda: True)
+    monkeypatch.setattr(target, raise_lookup_error)
+
+    args = ["status", field] + (["--json"] if json_output else [])
+    result = CliRunner().invoke(pio, args)
+
+    assert result.exit_code == 1
+    if json_output:
+        payload = json.loads(result.output)
+        assert payload["status"] == expected_status
+        assert len(payload["checks"]) == 1
+        assert payload["checks"][0]["name"] == field
+        assert payload["checks"][0]["status"] == expected_status
+        assert "lookup unavailable" in payload["checks"][0]["details"]
+    else:
+        assert "lookup unavailable" in result.output
 
 
 def test_pio_status_json_outputs_machine_readable_checks() -> None:
@@ -523,10 +584,16 @@ def test_pio_status_json_outputs_machine_readable_checks() -> None:
 
     checks = payload["checks"]
     assert isinstance(checks, list)
-    identity_check = next(check for check in checks if check["name"] == "identity")
-    assert set(identity_check) == {"name", "status", "details"}
-    assert identity_check["status"] in {"OK", "WARN", "FAIL"}
-    assert "unit=" in identity_check["details"]
+    identity_checks = [check for check in checks if check["name"].startswith("identity:")]
+    assert [check["name"] for check in identity_checks] == [
+        "identity:unit",
+        "identity:role",
+        "identity:experiment",
+    ]
+    for check in identity_checks:
+        assert set(check) == {"name", "status", "details"}
+        assert check["status"] == "OK"
+    assert identity_checks[0]["details"] == whoami.get_unit_name()
 
     model_check = next(check for check in checks if check["name"] == "model")
     assert model_check["status"] == "OK"
@@ -540,7 +607,7 @@ def test_pio_status_json_outputs_machine_readable_checks() -> None:
     }
 
 
-def test_pio_status_counts_long_running_jobs() -> None:
+def test_pio_status_excludes_long_running_jobs() -> None:
     with JobManager() as job_manager:
         job_manager.register_and_set_running(
             unit=whoami.get_unit_name(),
@@ -569,7 +636,7 @@ def test_pio_status_counts_long_running_jobs() -> None:
     assert running_jobs_check == {
         "name": "jobs:running",
         "status": "OK",
-        "details": "count=2",
+        "details": "count=1",
     }
 
 
@@ -645,6 +712,25 @@ def test_pio_status_warns_on_model_hardware_mismatch(monkeypatch: pytest.MonkeyP
     }
 
 
+@pytest.mark.parametrize("is_leader", [True, False])
+@pytest.mark.parametrize("include_self", [True, False])
+def test_pio_status_counts_non_self_workers(
+    monkeypatch: pytest.MonkeyPatch, is_leader: bool, include_self: bool
+) -> None:
+    workers = ("worker1", "worker2") + ((whoami.get_unit_name(),) if include_self else ())
+    monkeypatch.setattr("pioreactor.whoami.am_I_leader", lambda: is_leader)
+    monkeypatch.setattr("pioreactor.cli.status_checks.get_workers_in_inventory", lambda: workers)
+
+    result = CliRunner().invoke(pio, ["status", "--json"])
+
+    assert result.exit_code == 0
+    checks = json.loads(result.output)["checks"]
+    worker_checks = [check for check in checks if check["name"] == "cluster:workers"]
+    assert worker_checks == (
+        [{"name": "cluster:workers", "status": "OK", "details": "2"}] if is_leader else []
+    )
+
+
 def test_pio_status_handles_internal_errors_without_aborting(monkeypatch) -> None:
 
     def raise_is_worker() -> bool:
@@ -711,195 +797,122 @@ def test_pio_status_handles_i2c_scan_errors_without_aborting(
     assert "scan failed (i2c unavailable)" in i2c_line
 
 
-def test_pio_repair_runs_dot_pioreactor_and_runtime_permission_commands(
+def test_pio_repair_restores_permissions_and_restarts_inactive_services(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     dot_pioreactor = tmp_path / ".pioreactor"
-    dot_pioreactor.mkdir()
-    commands: list[list[str]] = []
+    storage = dot_pioreactor / "storage"
+    storage.mkdir(parents=True)
+    dot_pioreactor.chmod(0o700)
+    storage.chmod(0o700)
+    config_file = dot_pioreactor / "config.ini"
+    config_file.touch(mode=0o600)
+    outside = tmp_path / "outside"
+    outside.touch(mode=0o600)
+    link = storage / "external"
+    link.symlink_to(outside)
+
+    runtime = tmp_path / "runtime"
+    exports = runtime / "exports"
+    cache = runtime / "cache"
+    exports.mkdir(parents=True)
+    cache.mkdir()
+    sidecar = cache / "huey.db-wal"
+    sidecar.touch(mode=0o600)
+    for name, age_minutes in [
+        ("stale.csv", 40),
+        ("stale.tmp", 40),
+        ("export_old.zip", 400),
+        ("fresh.csv", 1),
+        ("export_recent.zip", 60),
+        ("keep.zip", 400),
+    ]:
+        file = exports / name
+        file.touch()
+        when = time.time() - age_minutes * 60
+        os.utime(file, (when, when))
+
+    # Run the actual file selection, chmod, and cleanup locally. Record ownership and service
+    # operations at the OS boundary so the test needs neither root nor systemd.
+    owners: dict[Path, str] = {}
+    inactive = {"huey.service", "pioreactor_startup_run@mqtt_to_db_streaming.service"}
+    restarted: list[str] = []
+    real_run = subprocess.run
+
+    def run(command: list[str], check: bool) -> subprocess.CompletedProcess[bytes]:
+        args = command[1:] if command[0] == "sudo" else command.copy()
+        args = [
+            str(runtime) + arg.removeprefix("/run/pioreactor") if arg.startswith("/run/pioreactor") else arg
+            for arg in args
+        ]
+        for arg in args:
+            if Path(arg).is_absolute():
+                assert Path(arg).resolve().is_relative_to(tmp_path.resolve())
+        if args[0] == "systemctl":
+            if args[1] == "is-active":
+                return subprocess.CompletedProcess(args, 3 if args[-1] in inactive else 0)
+            assert args[1] == "restart"
+            restarted.append(args[-1])
+        elif "chown" in args:
+            owner_at = args.index("pioreactor:www-data")
+            if args[0] == "find":
+                selector = args[: args.index("-exec")]
+                # The test files have their developer's UID/GID. Use different numeric IDs to
+                # represent the intended service account on machines where it doesn't exist.
+                for flag, account, other_id in [
+                    ("-user", "pioreactor", os.getuid() + 1),
+                    ("-group", "www-data", os.getgid() + 1),
+                ]:
+                    if flag in selector:
+                        i = selector.index(flag) + 1
+                        assert selector[i] == account
+                        selector[i] = str(other_id)
+                selected = real_run([*selector, "-print0"], capture_output=True, check=True).stdout
+                targets = [Path(os.fsdecode(name)) for name in selected.split(b"\0") if name]
+            else:
+                targets = [Path(name) for name in args[owner_at + 1 :]]
+            for target in targets:
+                owners[target if "-h" in args else target.resolve()] = args[owner_at]
+        elif args[0] == "install":
+            target = Path(args[-1])
+            owner = args[args.index("-o") + 1]
+            group = args[args.index("-g") + 1]
+            owners[target] = f"{owner}:{group}"
+            for flag in ("-o", "-g"):
+                i = args.index(flag)
+                del args[i : i + 2]
+            return real_run(args, check=check)
+        else:
+            assert args[0] in {"find", "chmod", "touch"}
+            return real_run(args, check=check)
+        return subprocess.CompletedProcess(args, 0)
 
     monkeypatch.setenv("DOT_PIOREACTOR", str(dot_pioreactor))
-    monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
-
-    class DummyResult:
-        def __init__(self, returncode: int = 0) -> None:
-            self.returncode = returncode
-
-    def record_command(command: list[str], check: bool) -> DummyResult:
-        commands.append(command)
-        assert check is True
-        return DummyResult()
-
-    def record_run(command: list[str], check: bool) -> DummyResult:
-        if command == ["/usr/bin/systemctl", "is-active", "--quiet", "lighttpd.service"]:
-            commands.append(command)
-            assert check is False
-            return DummyResult()
-        if command == ["/usr/bin/systemctl", "is-active", "--quiet", "huey.service"]:
-            commands.append(command)
-            assert check is False
-            return DummyResult(returncode=3)
-        if command == [
-            "/usr/bin/systemctl",
-            "is-active",
-            "--quiet",
-            "pioreactor_startup_run@monitor.service",
-        ]:
-            commands.append(command)
-            assert check is False
-            return DummyResult()
-        if command == [
-            "/usr/bin/systemctl",
-            "is-active",
-            "--quiet",
-            "pioreactor_startup_run@mqtt_to_db_streaming.service",
-        ]:
-            commands.append(command)
-            assert check is False
-            return DummyResult(returncode=3)
-        return record_command(command, check)
-
-    monkeypatch.setattr("subprocess.run", record_run)
+    monkeypatch.setattr("shutil.which", lambda name: name)
     monkeypatch.setattr("pioreactor.cli.pio.whoami.am_I_leader", lambda: True)
+    monkeypatch.setattr(subprocess, "run", run)
 
-    runner = CliRunner()
-    result = runner.invoke(pio, ["repair"])
+    result = CliRunner().invoke(pio, ["repair"])
 
-    assert result.exit_code == 0
-    assert len(commands) == 19
-    assert commands[0] == [
-        "/usr/bin/sudo",
-        "/usr/bin/find",
-        str(dot_pioreactor),
-        "-mindepth",
-        "0",
-        "(",
-        "!",
-        "-user",
-        "pioreactor",
-        "-o",
-        "!",
-        "-group",
-        "www-data",
-        ")",
-        "-exec",
-        "/usr/bin/chown",
-        "-h",
-        "pioreactor:www-data",
-        "{}",
-        "+",
-    ]
-    assert commands[1] == ["/usr/bin/sudo", "/usr/bin/chmod", "g+w", str(dot_pioreactor)]
-    assert commands[2][-4:] == ["/usr/bin/chmod", "g+w", "{}", "+"]
-    assert commands[3][-7:] == ["-perm", "-2000", "-exec", "/usr/bin/chmod", "g+s", "{}", "+"]
-    assert commands[4] == [
-        "/usr/bin/sudo",
-        "/usr/bin/install",
-        "-d",
-        "-o",
-        "pioreactor",
-        "-g",
-        "www-data",
-        "-m",
-        "2775",
-        "/run/pioreactor",
-    ]
-    assert commands[5] == [
-        "/usr/bin/sudo",
-        "/usr/bin/install",
-        "-d",
-        "-o",
-        "pioreactor",
-        "-g",
-        "www-data",
-        "-m",
-        "2775",
-        "/run/pioreactor/exports",
-    ]
-    assert commands[6] == [
-        "/usr/bin/sudo",
-        "/usr/bin/find",
-        "/run/pioreactor/exports",
-        "-maxdepth",
-        "1",
-        "-type",
-        "f",
-        "(",
-        "(",
-        "-name",
-        "*.tmp",
-        "-o",
-        "-name",
-        "*.csv",
-        ")",
-        "-mmin",
-        "+30",
-        "-o",
-        "(",
-        "-name",
-        "export_*.zip",
-        "-mmin",
-        "+360",
-        ")",
-        ")",
-        "-delete",
-    ]
-    assert commands[7][-2:] == ["2770", "/run/pioreactor/cache"]
-    assert commands[8] == [
-        "/usr/bin/sudo",
-        "/usr/bin/touch",
-        "/run/pioreactor/cache/local_intermittent_pioreactor_metadata.sqlite",
-        "/run/pioreactor/cache/huey.db",
-    ]
-    assert commands[9][-2:] == [
-        "/run/pioreactor/cache/local_intermittent_pioreactor_metadata.sqlite",
-        "/run/pioreactor/cache/huey.db",
-    ]
-    assert commands[10][-3:] == [
-        "0660",
-        "/run/pioreactor/cache/local_intermittent_pioreactor_metadata.sqlite",
-        "/run/pioreactor/cache/huey.db",
-    ]
-    assert commands[11][-6:] == [
-        "-exec",
-        "/usr/bin/chown",
-        "-h",
-        "pioreactor:www-data",
-        "{}",
-        "+",
-    ]
-    assert commands[12][-5:] == ["-exec", "/usr/bin/chmod", "0660", "{}", "+"]
-    assert commands[13] == ["/usr/bin/systemctl", "is-active", "--quiet", "lighttpd.service"]
-    assert commands[14] == ["/usr/bin/systemctl", "is-active", "--quiet", "huey.service"]
-    assert commands[15] == ["/usr/bin/sudo", "/usr/bin/systemctl", "restart", "huey.service"]
-    assert commands[16] == [
-        "/usr/bin/systemctl",
-        "is-active",
-        "--quiet",
-        "pioreactor_startup_run@monitor.service",
-    ]
-    assert commands[17] == [
-        "/usr/bin/systemctl",
-        "is-active",
-        "--quiet",
-        "pioreactor_startup_run@mqtt_to_db_streaming.service",
-    ]
-    assert commands[18] == [
-        "/usr/bin/sudo",
-        "/usr/bin/systemctl",
-        "restart",
-        "pioreactor_startup_run@mqtt_to_db_streaming.service",
-    ]
-    assert f"Repaired ownership and group permissions for {dot_pioreactor}." in result.output
-    assert "Repaired runtime directories under /run/pioreactor." in result.output
-    assert "Cleared stale runtime export artifacts from /run/pioreactor/exports." in result.output
-    assert "Repaired runtime cache files under /run/pioreactor/cache." in result.output
-    assert "Restarted inactive pioreactor-web.target services: huey.service." in result.output
-    assert (
-        "Restarted inactive pioreactor startup services: "
-        "pioreactor_startup_run@mqtt_to_db_streaming.service."
-    ) in result.output
-    assert "Repair complete." in result.output
+    assert result.exit_code == 0, result.exception
+    cache_files = {cache / "local_intermittent_pioreactor_metadata.sqlite", cache / "huey.db", sidecar}
+    for target in (dot_pioreactor, storage, config_file, link, runtime, exports, cache, *cache_files):
+        assert owners[target] == "pioreactor:www-data"
+    assert outside not in owners
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o600
+    assert config_file.stat().st_mode & stat.S_IWGRP
+    assert not config_file.stat().st_mode & (0o111 | stat.S_IRWXO)
+    assert storage.stat().st_mode & stat.S_IWGRP
+    for directory, permissions in [(runtime, 0o775), (exports, 0o775), (cache, 0o770)]:
+        assert directory.stat().st_mode & 0o777 == permissions
+    if sys.platform.startswith("linux"):  # APFS does not retain directory setgid.
+        assert all(
+            directory.stat().st_mode & stat.S_ISGID
+            for directory in (dot_pioreactor, storage, runtime, exports, cache)
+        )
+    assert all(stat.S_IMODE(file.stat().st_mode) == 0o660 for file in cache_files)
+    assert {file.name for file in exports.iterdir()} == {"fresh.csv", "export_recent.zip", "keep.zip"}
+    assert sorted(restarted) == sorted(inactive)
 
 
 def test_pio_repair_does_not_check_mqtt_to_db_streaming_on_workers(
@@ -1397,22 +1410,34 @@ def test_pios_jobs_set_publishes_to_each_resolved_target(monkeypatch: pytest.Mon
     ]
 
 
-@pytest.mark.skip(
-    reason="pio-e3fo: In-process dosing job records the pytest PID; pio kill sends SIGTERM to pytest. Run this integration scenario in a child process."
-)
 def test_pio_kill_cleans_up_automations_correctly() -> None:
-    exp = "test_pio_kill_cleans_up_automations_correctly"
-    unit = "testing_unit"
-    with start_dosing_automation("silent", unit=unit, experiment=exp):
-        pause()
-
-        assert is_pio_job_running("dosing_automation")
-
-        runner = CliRunner()
-        result = runner.invoke(pio, ["kill", "--job-name", "dosing_automation"])
-
-        assert result.exit_code == 0
-        assert wait_for(lambda: not is_pio_job_running("dosing_automation"))
+    executable = Path(sys.executable).with_name("pio")
+    with (
+        JobManager() as jobs,
+        subprocess.Popen(
+            [executable, "run", "dosing_automation", "--automation-name", "silent"],
+            env={**os.environ, "TESTING": "1", "EXPERIMENT": "test_pio_kill"},
+        ) as child,
+    ):
+        try:
+            assert wait_for(
+                lambda: jobs.get_setting_from_running_job("dosing_automation", "$state", timeout=0)
+                == "ready",
+                timeout=15,
+            )
+            (job_id,) = [
+                job_id
+                for name, pid, job_id in jobs.list_jobs()
+                if name == "dosing_automation" and pid == child.pid
+            ]
+            result = CliRunner().invoke(pio, ["kill", "--job-id", str(job_id)])
+            assert result.exit_code == 0, result.output
+            assert "Requested stop for 1 job." in result.output
+            child.wait(timeout=10)
+            assert not jobs.does_pid_exist(child.pid)
+        finally:
+            if child.poll() is None:
+                child.kill()
 
 
 def test_pios_run_requests() -> None:
@@ -1551,6 +1576,37 @@ def test_pios_cp_copies_to_explicit_target(monkeypatch: pytest.MonkeyPatch, tmp_
     assert copied == [("unit1", source.as_posix(), target, 15)]
 
 
+def test_pios_cp_limits_parallel_copies(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from pioreactor.utils.networking import MAX_PARALLEL_COPIES
+
+    source = tmp_path / "release.zip"
+    source.write_text("archive", encoding="utf-8")
+    units = tuple(f"unit{i}" for i in range(9))
+    lock = threading.Lock()
+    in_flight = 0
+    max_in_flight = 0
+    copied: list[str] = []
+
+    def fake_cp_file_across_cluster(unit: str, localpath: str, remotepath: str, timeout: int) -> None:
+        nonlocal in_flight, max_in_flight
+        with lock:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+        time.sleep(0.05)
+        with lock:
+            in_flight -= 1
+            copied.append(unit)
+
+    monkeypatch.setattr("pioreactor.cli.pios.resolve_all_worker_units", lambda _units, _experiments: units)
+    monkeypatch.setattr("pioreactor.cli.pios.cp_file_across_cluster", fake_cp_file_across_cluster)
+
+    result = CliRunner().invoke(pios, ["cp", source.as_posix(), "-y"])
+
+    assert result.exit_code == 0
+    assert sorted(copied) == sorted(units)
+    assert max_in_flight == MAX_PARALLEL_COPIES
+
+
 def test_pios_update_requires_explicit_subcommand() -> None:
     runner = CliRunner()
     git_sha = "a0b1c2d3"
@@ -1604,59 +1660,142 @@ def test_pio_update_app_runs_argv_without_shell(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr("pioreactor.cli.pio.geteuid", lambda: 1000)
     monkeypatch.setattr("pioreactor.cli.pio.subprocess.run", fake_run)
     monkeypatch.setattr("pioreactor.logging.create_logger", lambda *_args, **_kwargs: FakeLogger())
-    monkeypatch.setattr("pioreactor.pubsub.publish", lambda *_args, **_kwargs: None)
+    published: list[bytes] = []
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "26.12.1")
+    monkeypatch.setattr("pioreactor.pubsub.publish", lambda topic, payload: published.append(payload))
 
     result = runner.invoke(pio, ["update", "app", "--branch", "main", "--repo", "pioreactor/pioreactor"])
 
     assert result.exit_code == 0
+    assert b'"app":"26.12.1"' in published[-1]
     assert len(run_calls) >= 1
     assert all(call_kwargs.get("shell") is not True for _command, call_kwargs in run_calls)
     assert run_calls[0][0][:3] == ["/opt/pioreactor/venv/bin/pip", "install", "--force-reinstall"]
 
 
-def test_pio_update_app_allows_release_archive_sql_step_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    runner = CliRunner()
-    run_calls: list[list[str]] = []
+@pytest.mark.parametrize(
+    ("database_exists", "migration", "optimization_fails", "expected_exit"),
+    [
+        pytest.param(True, "CREATE TABLE migrated (id INTEGER);", False, 0, id="joined-worker"),
+        pytest.param(True, "", False, 0, id="empty-release-migration"),
+        pytest.param(True, "CREATE TABLE migrated (id INTEGER);", True, 0, id="optional-optimization-fails"),
+        pytest.param(
+            True,
+            "BEGIN;\nCREATE TABLE migrated (id INTEGER);\nINSERT INTO missing VALUES (1);\nCOMMIT;",
+            False,
+            1,
+            id="broken-migration-rolls-back",
+        ),
+        pytest.param(False, "CREATE TABLE migrated (id INTEGER);", False, 0, id="worker-without-database"),
+    ],
+)
+def test_pio_update_app_release_database_migration(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    database_exists: bool,
+    migration: str,
+    optimization_fails: bool,
+    expected_exit: int,
+) -> None:
+    database_path = tmp_path / "pioreactor.sqlite"
+    if database_exists:
+        database_path.touch()
+    release_dir = tmp_path / "release_26.3.0"
+    release_dir.mkdir()
+    (release_dir / "update.sql").write_text(migration, encoding="utf-8")
+    real_run = subprocess.run
+    commands: list[list[str]] = []
+    logger = Mock()
+    publish = Mock()
 
-    class FakeCompletedProcess:
-        stdout = ""
-        stderr = ""
-
-        def __init__(self, returncode: int) -> None:
-            self.returncode = returncode
-
-    class FakeLogger:
-        def debug(self, *_args: object, **_kwargs: object) -> None:
-            return
-
-        def notice(self, *_args: object, **_kwargs: object) -> None:
-            return
-
-        def error(self, *_args: object, **_kwargs: object) -> None:
-            return
-
-    def fake_run(command: list[str], **_kwargs: object) -> FakeCompletedProcess:
-        run_calls.append(command)
+    def run_update_step(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
         if command[:2] == ["sudo", "sqlite3"]:
-            return FakeCompletedProcess(1)
-        return FakeCompletedProcess(0)
+            assert str(database_path) in command
+            if optimization_fails and command[-1].startswith("PRAGMA optimize"):
+                return subprocess.CompletedProcess(command, 1, "", "optimization failed")
+            return real_run(command[1:], capture_output=True, text=True)
+        return subprocess.CompletedProcess(command, 0, "", "")
 
+    monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path))
     monkeypatch.setattr("pioreactor.cli.pio.whoami.is_testing_env", lambda: False)
     monkeypatch.setattr("pioreactor.cli.pio.whoami.check_firstboot_successful", lambda: True)
-    monkeypatch.setattr("pioreactor.cli.pio.whoami.am_I_leader", lambda: True)
+    monkeypatch.setattr("pioreactor.cli.pio.whoami.am_I_leader", lambda: False)
     monkeypatch.setattr("pioreactor.cli.pio.whoami.am_I_a_worker", lambda: True)
     monkeypatch.setattr("pioreactor.cli.pio.geteuid", lambda: 1000)
-    monkeypatch.setattr("pioreactor.cli.pio.subprocess.run", fake_run)
-    monkeypatch.setattr("pioreactor.logging.create_logger", lambda *_args, **_kwargs: FakeLogger())
-    monkeypatch.setattr("pioreactor.pubsub.publish", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(subprocess, "run", run_update_step)
+    monkeypatch.setattr("pioreactor.logging.create_logger", Mock(return_value=logger))
+    monkeypatch.setattr("pioreactor.pubsub.publish", publish)
 
-    result = runner.invoke(
-        pio,
-        ["update", "app", "--source", "/tmp/release_26.3.0.zip", "--defer-web-restart"],
-    )
+    with temporary_config_change(config_module.config, "storage", "database", str(database_path)):
+        result = CliRunner().invoke(
+            pio,
+            ["update", "app", "--source", str(tmp_path / "release_26.3.0.zip"), "--defer-web-restart"],
+        )
 
-    assert result.exit_code == 0
-    assert any(command[:2] == ["sudo", "sqlite3"] for command in run_calls)
+    assert result.exit_code == expected_exit, result.output
+    succeeded = expected_exit == 0
+    assert logger.notice.called == succeeded
+    assert publish.called == succeeded
+    assert any(cmd[-1].endswith("/post_update.sh") for cmd in commands) == succeeded
+    assert any(cmd[-1].startswith("PRAGMA optimize") for cmd in commands) == (database_exists and succeeded)
+    assert database_path.exists() == database_exists
+    if database_exists:
+        with sqlite3.connect(database_path) as connection:
+            migrated = connection.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'migrated'"
+            ).fetchone()
+        assert (migrated is not None) == (bool(migration) and succeeded)
+
+
+@pytest.mark.parametrize("is_leader", [True, False])
+def test_pio_update_app_cleans_up_staged_release_archives(
+    monkeypatch: pytest.MonkeyPatch, is_leader: bool
+) -> None:
+    from pioreactor.cli.pio import build_staged_release_archive_location
+    from pioreactor.cli.pio import get_update_app_commands
+
+    monkeypatch.setattr("pioreactor.cli.pio.whoami.am_I_leader", lambda: is_leader)
+    monkeypatch.setattr("pioreactor.cli.pio.whoami.am_I_a_worker", lambda: True)
+    source = build_staged_release_archive_location("release_26.11.0.zip")
+
+    commands, _ = get_update_app_commands(None, "pioreactor/pioreactor", source, None)
+    commands_by_argv = {tuple(command): priority for command, priority, _ in commands}
+
+    sweep = next(command for command in commands_by_argv if command[:2] == ("sudo", "find"))
+    assert commands_by_argv[sweep] < 0
+    assert sweep[-3:] == ("-path", source, "-delete")
+    # the leader keeps its archive: its update task copies it to workers, then removes it.
+    assert (("sudo", "rm", "-f", source) in commands_by_argv) is (not is_leader)
+
+
+def test_pio_update_app_never_removes_a_usb_release_archive(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pioreactor.cli.pio import get_update_app_commands
+
+    monkeypatch.setattr("pioreactor.cli.pio.whoami.am_I_leader", lambda: False)
+    monkeypatch.setattr("pioreactor.cli.pio.whoami.am_I_a_worker", lambda: True)
+    source = "/run/pioreactor/usb/usb-1/release_26.11.0.zip"
+
+    commands, _ = get_update_app_commands(None, "pioreactor/pioreactor", source, None)
+
+    assert not any(source in command and command[1] == "rm" for command, _, _ in commands)
+
+
+def test_pio_update_app_parses_version_from_archive_filename_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    import tempfile
+
+    from pioreactor.cli.pio import get_update_app_commands
+
+    monkeypatch.setattr("pioreactor.cli.pio.whoami.am_I_leader", lambda: False)
+    monkeypatch.setattr("pioreactor.cli.pio.whoami.am_I_a_worker", lambda: True)
+    source = "/home/pioreactor/release_archives/release_26.11.0.zip"
+
+    commands, version_installed = get_update_app_commands(None, "pioreactor/pioreactor", source, None)
+
+    assert version_installed == "26.11.0"
+    assert ["sudo", "rm", "-rf", f"{tempfile.gettempdir()}/release_26.11.0"] in [
+        command for command, _, _ in commands
+    ]
 
 
 def test_pio_update_app_rejects_malicious_branch() -> None:
@@ -1745,25 +1884,32 @@ def test_pios_update_app_ssh_fallback_includes_repo(monkeypatch) -> None:
     assert all("--repo org/repo" in command for command in commands)
 
 
-def test_pios_update_app_identity_rejection_does_not_fall_back_to_ssh(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("json_output", [False, True], ids=["text", "json"])
+def test_pios_update_app_reports_partial_failure_without_ssh_on_identity_rejection(
+    monkeypatch: pytest.MonkeyPatch, json_output: bool
 ) -> None:
     ssh = Mock()
-    request = Mock(
-        return_value=Response(
-            "http://wrong-worker/unit_api/system/update/app",
-            409,
-            {},
-            b'{"error":"Worker hostname mismatch"}',
-        )
-    )
-    monkeypatch.setattr("pioreactor.pubsub.post_into", request)
+
+    def worker_response(
+        address: str, endpoint: str, *, headers: dict[str, str], **kwargs: object
+    ) -> Response:
+        unit = headers["X-Pioreactor-Target"]
+        if unit == "unit1":
+            return Response(address + endpoint, 409, {}, b'{"error":"Worker hostname mismatch"}')
+        return Response(address + endpoint, 202, {}, b'{"unit":"unit2","task_id":"queued"}')
+
+    monkeypatch.setattr("pioreactor.pubsub.post_into", worker_response)
     monkeypatch.setattr("pioreactor.cli.pios.ssh", ssh)
 
-    result = CliRunner().invoke(pios, ["update", "app", "--units", "unit1", "-y"])
+    args = ["update", "app", "--units", "unit1", "--units", "unit2", "-y"]
+    result = CliRunner().invoke(pios, args + (["--json"] if json_output else []))
 
-    assert result.exit_code != 0
-    assert request.call_args.kwargs["headers"] == {"X-Pioreactor-Target": "unit1"}
+    assert result.exit_code == 1
+    if json_output:
+        assert [json.loads(line) for line in result.stdout.splitlines()] == [
+            {"unit": "unit1", "status": "error"},
+            {"unit": "unit2", "task_id": "queued", "status": "success"},
+        ]
     ssh.assert_not_called()
 
 

@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+from queue import Queue
 from unittest.mock import call
 from unittest.mock import MagicMock
 
@@ -11,9 +12,21 @@ from pioreactor.actions.led_intensity import led_intensity
 from pioreactor.actions.led_intensity import LedChannel
 from pioreactor.actions.led_intensity import lock_leds_temporarily
 from pioreactor.exc import HardwareNotFoundError
+from pioreactor.pubsub import QOS
+from pioreactor.pubsub import subscribe_and_callback
+from pioreactor.types import MQTTMessage
 from pioreactor.utils import local_intermittent_storage
 from pioreactor.utils.job_manager import JobManager
 from pioreactor.whoami import get_unit_name
+
+
+def test_led_change_event_publishes_at_qos_one() -> None:
+    unit = get_unit_name()
+    experiment = "test_led_change_event_publishes_at_qos_one"
+    messages: Queue[MQTTMessage] = Queue()
+    with subscribe_and_callback(messages.put, f"pioreactor/{unit}/{experiment}/events/led_change"):
+        assert led_intensity({"A": 25.0}, unit=unit, experiment=experiment)
+        assert messages.get(timeout=2).qos == QOS.AT_LEAST_ONCE
 
 
 def test_led_intensity_reuses_one_dac_for_multiple_channels(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -56,6 +69,17 @@ def test_led_intensity_preserves_partial_write_behavior_on_hardware_error(
     with local_intermittent_storage("leds") as cache:
         assert cache.get("A", 0.0) == pytest.approx(0.0)
         assert cache.get("C", 0.0) == pytest.approx(0.0)
+
+
+def test_led_intensity_validates_every_channel_before_touching_the_dac(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dac = MagicMock(A=8, B=9, C=10, D=11)
+    monkeypatch.setattr("pioreactor.utils.mock.Mock_DAC", MagicMock(return_value=dac))
+
+    assert not led_intensity({"A": 10.0, "C": 150.0}, verbose=False, source_of_event="test")
+
+    dac.set_intensity_to.assert_not_called()
 
 
 def test_lock_will_prevent_led_from_updating() -> None:
@@ -160,10 +184,31 @@ def test_led_intensity_can_be_killed_by_pio_kill() -> None:
     from pioreactor.cli.pio import kill
 
     runner = CliRunner()
-    runner.invoke(click_led_intensity, ["--A", "10"])
+    assert runner.invoke(click_led_intensity, ["--A", "10"]).exit_code == 0
+    with JobManager() as job_manager:
+        assert job_manager.is_job_running("led_intensity")
 
     result = runner.invoke(kill, ["--job-name", "led_intensity"])
-    assert result.output.strip() == "Killed 1 job."
+    assert result.exit_code == 0, result.output
+    with JobManager() as job_manager, local_intermittent_storage("leds") as cache:
+        assert not job_manager.is_job_running("led_intensity")
+        assert cache.getfloat("A") == 0.0
+
+
+def test_pio_kill_reports_leds_that_could_not_be_turned_off() -> None:
+    from pioreactor.actions.led_intensity import click_led_intensity
+    from pioreactor.cli.pio import kill
+
+    runner = CliRunner()
+    assert runner.invoke(click_led_intensity, ["--A", "10"]).exit_code == 0
+    with lock_leds_temporarily(["A"]):
+        result = runner.invoke(kill, ["--job-name", "led_intensity"])
+
+    assert result.exit_code == 1
+    assert "Requested stop for 0 jobs." in result.output
+    with JobManager() as job_manager, local_intermittent_storage("leds") as cache:
+        assert job_manager.is_job_running("led_intensity")
+        assert cache.getfloat("A") == 10.0
 
 
 def test_turning_all_leds_off_from_the_cli_ends_the_led_intensity_job() -> None:
@@ -296,3 +341,25 @@ def test_led_intensity_invalid_inputs_do_not_modify_storage(desired_state) -> No
         for channel in ALL_LED_CHANNELS:
             # If present, values should be default
             assert cache.get(channel, 0.0) == pytest.approx(0.0)
+
+
+def test_led_lock_left_by_a_dead_process_is_reclaimed() -> None:
+    import subprocess
+
+    dead_process = subprocess.Popen(["true"])
+    dead_process.wait()
+
+    with local_intermittent_storage("led_locks") as cache:
+        cache["B"] = f"{dead_process.pid}:123"
+
+    try:
+        assert not is_led_channel_locked("B")
+        assert led_intensity({"B": 20.0}, verbose=False, source_of_event="test")
+
+        with lock_leds_temporarily(["B"]) as lock_owner:
+            with local_intermittent_storage("led_locks") as cache:
+                assert cache.get("B") == lock_owner
+    finally:
+        led_intensity({"B": 0.0}, verbose=False, source_of_event="test")
+        with local_intermittent_storage("led_locks") as cache:
+            cache.pop("B")

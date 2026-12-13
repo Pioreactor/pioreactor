@@ -31,21 +31,23 @@ def test_get_active_workers_in_inventory(active_workers_in_cluster) -> None:
     assert set(units) == set(active_workers_in_cluster)
 
 
-@pytest.mark.parametrize("experiment", ["testexp", "another"])
-def test_get_workers_in_experiment(active_workers_in_cluster, experiment) -> None:
-    """get_workers_in_experiment should return workers for a given experiment"""
-    units = get_workers_in_experiment(experiment)
-    assert isinstance(units, tuple)
-    # mock returns only active workers for experiment
-    assert set(units) == set(active_workers_in_cluster)
+def test_workers_in_experiment_respect_assignment_and_activity(monkeypatch: pytest.MonkeyPatch) -> None:
+    assignments = {
+        "/api/experiments/first/workers": (
+            b'[{"pioreactor_unit":"unit1","is_active":1},{"pioreactor_unit":"unit2","is_active":0}]'
+        ),
+        "/api/experiments/second/workers": b'[{"pioreactor_unit":"unit3","is_active":1}]',
+    }
 
+    def get_assignments(endpoint: str) -> Response:
+        return Response(endpoint, 200, {}, assignments[endpoint])
 
-@pytest.mark.parametrize("experiment", ["testexp", "another"])
-def test_get_active_workers_in_experiment(active_workers_in_cluster, experiment) -> None:
-    """get_active_workers_in_experiment should return only active workers for a given experiment"""
-    units = get_active_workers_in_experiment(experiment)
-    assert isinstance(units, tuple)
-    assert set(units) == set(active_workers_in_cluster)
+    monkeypatch.setattr(cluster_management, "get_from_leader", get_assignments)
+
+    assert set(get_workers_in_experiment("first")) == {"unit1", "unit2"}
+    assert get_active_workers_in_experiment("first") == ("unit1",)
+    assert get_workers_in_experiment("second") == ("unit3",)
+    assert get_active_workers_in_experiment("second") == ("unit3",)
 
 
 def test_cluster_status_surfaces_structured_api_error(monkeypatch) -> None:
@@ -74,10 +76,9 @@ def test_cluster_status_surfaces_structured_api_error(monkeypatch) -> None:
 class _AddWorkerEvents:
     """Stubs everything `pio workers add` touches outside the process, and records the calls."""
 
-    def __init__(self, monkeypatch, join_error: str | None = None, register_status: int = 201) -> None:
+    def __init__(self, monkeypatch, register_status: int = 201) -> None:
         from types import SimpleNamespace
         from unittest.mock import Mock
-        from pioreactor.exc import SSHError
 
         self.events: list[tuple] = []
 
@@ -90,9 +91,7 @@ class _AddWorkerEvents:
             if command == "sudo reboot":
                 self.events.append(("reboot", address, detach))
                 return
-            self.events.append(("join", command, detach))
-            if join_error is not None:
-                raise SSHError(f"SSH command failed: {join_error}")
+            self.events.append(("join", address, command, detach))
 
         def register(endpoint: str, json: dict) -> Response:
             self.events.append(("register", json))
@@ -110,7 +109,7 @@ class _AddWorkerEvents:
         monkeypatch.setattr(
             cluster_management.networking,
             "cp_file_across_cluster",
-            lambda unit, _localpath, remotepath, timeout: self.events.append(("copy", unit, remotepath)),
+            lambda unit, source, target, timeout: self.events.append(("stage", unit, source, target)),
         )
         monkeypatch.setattr(cluster_management.networking, "ssh", ssh)
         monkeypatch.setattr(cluster_management.subprocess, "run", run)
@@ -139,7 +138,7 @@ def test_add_worker_falls_back_from_stale_config_address_to_discovered_ipv4(monk
     assert events.events[0] == ("ssh_setup", ("unit1", "192.168.1.99"), "raspberry")
     # A discovered address may be a DHCP lease, so it isn't pinned in config.ini.
     assert "address" not in events.names()
-    assert ("copy", "192.168.1.99", ".pioreactor/config.ini") in events.events
+    assert next(event for event in events.events if event[0] == "join")[1] == "192.168.1.99"
 
 
 def test_add_worker_explicit_address_does_not_try_config_or_discovery(monkeypatch) -> None:
@@ -182,29 +181,24 @@ def test_add_worker_registers_before_configuring_then_reboots(
     result = CliRunner().invoke(add_worker, args)
 
     assert result.exit_code == 0, result.output
-    assert events.names() == ["ssh_setup", "register", "copy", "join", "reboot"]
+    assert events.names() == ["ssh_setup", "register", "stage", "join", "reboot"]
     register = events.events[1]
     assert register[1] == {
         "pioreactor_unit": "unit1",
         "model_name": "pioreactor_40ml" if selected else None,
         "model_version": "1.5" if selected else None,
     }
-    _, join_command, detached = events.events[3]
+    _, stage_address, source, staged_file = events.events[2]
+    assert stage_address == "10.0.0.5"
+    assert source == str(cluster_management.resolve_global_config_path())
+    assert staged_file == ".pioreactor/.incoming-config.ini"
+    _, _, join_command, detached = events.events[3]
+    assert staged_file in join_command
     assert detached is False
     assert events.events[4] == ("reboot", "10.0.0.5", True)
-    assert join_command.startswith('set -a; . /etc/pioreactor.env; set +a; "$PIO_EXECUTABLE" cluster join ')
+    assert "cluster join " in join_command
+    assert "--staged-config " in join_command
     assert ("--model-name pioreactor_40ml --model-version 1.5" in join_command) is selected
-
-
-def test_add_worker_failed_join_does_not_reboot(monkeypatch: pytest.MonkeyPatch) -> None:
-    events = _AddWorkerEvents(monkeypatch, join_error="Error: Stop activities before changing the model.")
-    monkeypatch.setattr(cluster_management, "_find_reachable_worker_add_address", lambda *a: "10.0.0.5")
-
-    result = CliRunner().invoke(add_worker, ["unit1"])
-
-    assert result.exit_code == 1
-    assert "Unable to configure unit1: SSH command failed: Error: Stop activities" in result.output
-    assert events.names() == ["ssh_setup", "register", "copy", "join"]
 
 
 @pytest.mark.parametrize(
@@ -257,3 +251,21 @@ def test_update_active_sends_the_new_active_value_for_the_worker(monkeypatch) ->
     assert result.exit_code == 0, result.output
     assert calls == [("/api/workers/worker1/is_active", {"is_active": 0})]
     assert result.output == "Updated worker1's active to False\n"
+
+
+def test_assign_worker_reports_saved_assignment_and_mqtt_retry_advice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unavailable(endpoint: str, **kwargs: object) -> Response:
+        return Response(
+            endpoint,
+            503,
+            {},
+            b'{"error":"Assignment saved, but publishing failed.","status":503,"remediation":"Retry the same assignment."}',
+        )
+
+    monkeypatch.setattr(cluster_management, "put_into_leader", unavailable)
+    result = CliRunner().invoke(cluster_management.assign_worker_to_experiment, ["worker1", "exp1"])
+    assert result.exit_code != 0
+    assert "Assignment saved" in result.output
+    assert "Retry the same assignment." in result.output

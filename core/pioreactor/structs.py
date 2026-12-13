@@ -18,6 +18,7 @@ from pioreactor import exc
 from pioreactor import types as pt
 from pioreactor.logging import create_logger
 from pioreactor.utils.files import is_valid_unix_filename
+from pioreactor.utils.files import write_file_atomically
 from pioreactor.utils.timing import current_utc_datetime
 
 
@@ -103,8 +104,8 @@ class AutomationSettings(JSONPrintedStruct):
 
 class AutomationEvent(JSONPrintedStruct, tag=True, tag_field="event_name"):
     """
-    Automations can return an AutomationEvent from their `execute` method, and it
-    will get published to MQTT under /latest_event
+    An automation publishes each event returned by `execute` to
+    `events/<family>_automation` without retention.
     """
 
     message: str | None = None
@@ -240,10 +241,27 @@ class CalibrationBase(Struct, tag_field="calibration_type", kw_only=True):
     x: str
     y: str
     recorded_data: dict[t.Literal["x", "y"], list[X | Y]]
+    included: list[bool] | None = None
 
     def __post_init__(self) -> None:
         if len(self.recorded_data["x"]) != len(self.recorded_data["y"]):
             raise ValueError("Lists in `recorded_data` should have the same lengths")
+        if self.included is not None:
+            if len(self.included) != len(self.recorded_data["x"]) or any(
+                type(value) is not bool for value in self.included
+            ):
+                raise ValueError("Inclusion mask must contain one boolean per recorded measurement.")
+            if not any(self.included):
+                raise ValueError("Include at least one recorded measurement.")
+
+    def included_recorded_data(self) -> dict[t.Literal["x", "y"], list[float]]:
+        """Return the observations used by the curve, retaining all original rows on the artifact."""
+        if self.included is None:
+            return self.recorded_data
+        return {
+            axis: [value for value, included in zip(values, self.included) if included]
+            for axis, values in self.recorded_data.items()
+        }
 
     @property
     def calibration_type(self) -> str:
@@ -262,12 +280,10 @@ class CalibrationBase(Struct, tag_field="calibration_type", kw_only=True):
         logger = create_logger("calibrations", experiment="$experiment")
 
         out_file = self.path_on_disk_for_device(device)
-        device_dir = out_file.parent
-        device_dir.mkdir(parents=True, exist_ok=True)
+        out_file.parent.mkdir(parents=True, exist_ok=True)
 
-        # Serialize to YAML
-        with out_file.open("wb") as f:
-            f.write(yaml_encode(self))
+        self.__post_init__()
+        write_file_atomically(out_file, yaml_encode(self))
 
         logger.info(f"Saved {device} calibration `{self.calibration_name}` to {out_file}")
         return str(out_file)
@@ -368,12 +384,13 @@ class CalibrationBase(Struct, tag_field="calibration_type", kw_only=True):
         else:
             raise NotImplementedError(f"Unsupported curve_type: {self.curve_data_.type}")
 
-        if len(self.recorded_data["x"]) == 0:
+        recorded_x = self.included_recorded_data()["x"]
+        if len(recorded_x) == 0:
             from math import inf
 
             min_X, max_X = -inf, inf
         else:
-            min_X, max_X = min(self.recorded_data["x"]), max(self.recorded_data["x"])
+            min_X, max_X = min(recorded_x), max(recorded_x)
 
         if len(plausible_sols_) == 0:
             raise exc.NoSolutionsFoundError("No solutions found")
@@ -426,12 +443,8 @@ class EstimatorBase(Struct, tag_field="estimator_type", kw_only=True):
         logger = create_logger("estimators", experiment="$experiment")
 
         out_file = self.path_on_disk_for_device(device)
-        device_dir = out_file.parent
-        device_dir.mkdir(parents=True, exist_ok=True)
-
-        # Serialize to YAML
-        with out_file.open("wb") as f:
-            f.write(yaml_encode(self))
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        write_file_atomically(out_file, yaml_encode(self))
 
         logger.info(f"Saved estimator `{self.estimator_name}` to {out_file}")
         return str(out_file)
@@ -718,6 +731,7 @@ class CreateExperimentRequest(Struct, forbid_unknown_fields=True):
 
 
 class UpdateExperimentRequest(Struct, forbid_unknown_fields=True):
+    started_at: t.Annotated[datetime, Meta(tz=True)] | UnsetType = UNSET
     description: str | None | UnsetType = UNSET
     tags: list[str] | UnsetType = UNSET
 
@@ -725,6 +739,8 @@ class UpdateExperimentRequest(Struct, forbid_unknown_fields=True):
 class UpdateExperimentChartPreferencesRequest(Struct, forbid_unknown_fields=True):
     overview_chart_keys: list[str] | None | UnsetType = UNSET
     pioreactor_chart_keys: list[str] | None | UnsetType = UNSET
+    # Replaces every chosen Overview line color for the experiment; units left out use automatic colors.
+    overview_unit_colors: dict[str, str] | UnsetType = UNSET
 
 
 class UpsertUnitLabelRequest(Struct, forbid_unknown_fields=True):
@@ -789,6 +805,12 @@ class InstallPluginFromLeaderCopyRequest(Struct, forbid_unknown_fields=True):
     filename: str
 
 
+class UpdateCalibrationMeasurementsRequest(Struct, forbid_unknown_fields=True):
+    included: list[bool]
+    y_values: list[float] | None = None
+    x_values: list[float] | None = None
+
+
 class CreateCalibrationRequest(Struct, forbid_unknown_fields=True):
     calibration_data: str
     set_as_active: bool = False
@@ -801,6 +823,7 @@ class StartCalibrationSessionRequest(Struct, forbid_unknown_fields=True):
 
 class AdvanceCalibrationSessionRequest(Struct, forbid_unknown_fields=True):
     inputs: dict[str, t.Any] = {}
+    expected_step_id: str | None = None
 
 
 class UpdateJobSettingsRequest(Struct, forbid_unknown_fields=True):
@@ -851,6 +874,8 @@ class ChangeWorkerModelRequest(Struct, forbid_unknown_fields=True):
 class LeaveClusterRequest(Struct, forbid_unknown_fields=True):
     # The leader removing a unit stops its activities; a unit leaving on its own asks for them to be stopped first.
     stop_activities: bool = False
+    # The leader asking. A unit ignores a leader that isn't its own.
+    leader: str | None = None
 
 
 class AddWorkerToExperimentRequest(Struct, forbid_unknown_fields=True):

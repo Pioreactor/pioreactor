@@ -391,7 +391,7 @@ import pioreactor.background_jobs.growth_rate_calculating
 
                 for _ in range(3):
                     publish(
-                        f"pioreactor/{unit}/{experiment}/dosing_events",
+                        f"pioreactor/{unit}/{experiment}/events/dosing",
                         dosing_event_payload,
                     )
                     if wait_for(lambda: calc._post_dose_observations_remaining > 0, timeout=2.0):
@@ -608,7 +608,8 @@ import pioreactor.background_jobs.growth_rate_calculating
                     with pytest.raises(RuntimeError, match="stopped before job shutdown"):
                         calc.block_until_disconnected()
 
-    def test_zero_reference_and_zero_od_coming_in(self) -> None:
+    @pytest.mark.parametrize("cached", [False, True])
+    def test_zero_reference_and_zero_od_coming_in(self, cached: bool) -> None:
         unit = get_unit_name()
         experiment = "test_zero_reference_and_zero_od_coming_in"
         with temporary_config_changes(
@@ -620,7 +621,10 @@ import pioreactor.background_jobs.growth_rate_calculating
             ],
         ):
             with local_persistent_storage("od_normalization_mean") as cache:
-                cache[experiment] = json.dumps({"1": 0})
+                if cached:
+                    cache[experiment] = json.dumps({"1": 0})
+                else:
+                    cache.pop(experiment, None)
 
             reading = create_od_raw_batched(
                 ["1"],
@@ -635,10 +639,39 @@ import pioreactor.background_jobs.growth_rate_calculating
                         "stream_mqtt_growth_rate_events",
                         return_value=iter([reading]),
                     ):
-                        with pytest.raises(ValueError, match="Non-positive OD normalization factor"):
+                        source = "saved baseline" if cached else "warmup median"
+                        with pytest.raises(
+                            ValueError, match=rf"^Channel 1’s starting OD was 0\.0 \({source}\)"
+                        ) as error:
                             calc.block_until_disconnected()
 
+                    assert ("clear_cache" in str(error.value)) == cached
+                    with local_persistent_storage("od_normalization_mean") as cache:
+                        assert (experiment in cache) == cached
                     assert wait_for(lambda: len(bucket) > 0, timeout=5.0)
+
+    @pytest.mark.parametrize("calibrated", [True, False])
+    def test_baseline_error_identifies_channel_correction(self, calibrated: bool) -> None:
+        experiment = f"test_baseline_error_identifies_channel_correction_{calibrated}"
+        reading = create_od_raw_batched(["2"], [0.0], ["90"], "2010-01-01T12:00:35.000Z")
+        if calibrated:
+            reading.ods["2"] = structs.CalibratedODReading(
+                timestamp=reading.timestamp,
+                angle="90",
+                od=0.0,
+                channel="2",
+                ir_led_intensity=80,
+                calibration_name="yeast",
+            )
+            expected = "Check channel 2’s raw voltage against calibration `yeast` used in this warmup"
+        else:
+            with local_persistent_storage("od_blank") as cache:
+                cache[experiment] = json.dumps({"1": 0.9, "2": 0.125})
+            expected = "The stored blank for channel 2 is 0.125 V"
+
+        with GrowthRateCalculator(unit=get_unit_name(), experiment=experiment) as calc:
+            with pytest.raises(ValueError, match=expected):
+                calc._get_precomputed_normalization_factors([reading])
 
     def test_empty_cached_normalization_dicts_are_recomputed(self, monkeypatch: pytest.MonkeyPatch) -> None:
         experiment = "test_empty_cached_normalization_dicts_are_recomputed"

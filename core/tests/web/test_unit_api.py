@@ -14,6 +14,7 @@ from unittest.mock import Mock
 
 import pytest
 from flask.testing import FlaskClient
+from huey import SqliteHuey
 from huey.exceptions import TaskException
 from msgspec.yaml import encode as yaml_encode
 from pioreactor.bioreactor import set_bioreactor_value
@@ -21,9 +22,11 @@ from pioreactor.camera import camera_focus_preview_path
 from pioreactor.camera import store_camera_still
 from pioreactor.config import ConfigParserMod
 from pioreactor.structs import OD600Calibration
+from pioreactor.structs import ODFusionEstimator
 from pioreactor.structs import PolyFitCoefficients
 from pioreactor.structs import SimplePeristalticPumpCalibration
 from pioreactor.utils import local_persistent_storage
+from pioreactor.utils.sqlite_cache import cache as SqliteCache
 from pioreactor.web import unit_api
 from pioreactor.web.app import HOSTNAME
 
@@ -48,6 +51,76 @@ def _build_valid_calibration_yaml(calibration_name: str) -> str:
         voltage=3.3,
     )
     return yaml_encode(calibration).decode()
+
+
+@pytest.mark.parametrize("kind", ["calibrations", "estimators"])
+@pytest.mark.parametrize("initial_active", ["a", None])
+def test_artifact_listing_reads_active_selection_once_per_device(
+    client: FlaskClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    kind: str,
+    initial_active: str | None,
+) -> None:
+    monkeypatch.setattr(
+        unit_api, "CALIBRATION_PATH" if kind == "calibrations" else "ESTIMATOR_PATH", tmp_path
+    )
+    for device in ("device1", "device2"):
+        directory = tmp_path / device
+        directory.mkdir()
+        (directory / "0_broken.yaml").write_text("[invalid", encoding="utf-8")
+        for name in ("a", "b"):
+            if kind == "calibrations":
+                content = _build_valid_calibration_yaml(name)
+            else:
+                content = yaml_encode(
+                    ODFusionEstimator(
+                        estimator_name=name,
+                        calibrated_on_pioreactor_unit="unit1",
+                        created_at=datetime.now(UTC),
+                        ir_led_intensity=80.0,
+                        angles=[],
+                        mu_splines={},
+                        sigma_splines_log={},
+                        min_logc=-2.0,
+                        max_logc=2.0,
+                        sigma_floor=0.01,
+                        recorded_data={},
+                    )
+                ).decode()
+            (directory / f"{name}.yaml").write_text(content, encoding="utf-8")
+
+    table = f"active_{kind}"
+    with local_persistent_storage(table) as storage:
+        for device in ("device1", "device2"):
+            if initial_active is not None:
+                storage[device] = initial_active
+
+    reads: list[object] = []
+    original_get = SqliteCache.get
+
+    def get_and_switch(self: SqliteCache, key: object, default: object = None) -> object:
+        value = original_get(self, key, default)
+        if self.table_name == f"cache_{table}":
+            reads.append(key)
+            # A separate connection activates b after this request's first read.
+            with local_persistent_storage(table) as writer:
+                writer[key] = "b"
+        return value
+
+    monkeypatch.setattr(SqliteCache, "get", get_and_switch)
+    name_key = "calibration_name" if kind == "calibrations" else "estimator_name"
+    for expected_active in (initial_active, "b"):
+        reads.clear()
+        response = client.get(f"/unit_api/{kind}")
+        assert response.status_code == 200
+        assert reads == ["device1", "device2"]
+        payload = response.get_json()
+        for device in ("device1", "device2"):
+            assert {row[name_key]: row["is_active"] for row in payload[device]} == {
+                "a": expected_active == "a",
+                "b": expected_active == "b",
+            }
 
 
 def test_task_results_pending(client) -> None:
@@ -174,6 +247,25 @@ def test_leave_cluster_refuses_on_the_leader(client: FlaskClient, monkeypatch: p
 
     assert response.status_code == 409
     assert "leader" in response.get_json()["error"]
+    leave.assert_not_called()
+
+
+def test_leave_cluster_ignores_a_leader_that_is_not_its_own(
+    client: FlaskClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    leave = Mock()
+    monkeypatch.setattr(unit_api.tasks, "leave_cluster_and_reboot", leave)
+    monkeypatch.setattr("pioreactor.cluster_membership.activities_are_running", lambda: False)
+    shared_config = ConfigParserMod()
+    shared_config.read_dict({"cluster.topology": {"leader_hostname": "its_leader"}})
+    monkeypatch.setattr("pioreactor.cluster_membership._read_shared_config", lambda: shared_config)
+
+    response = client.post(
+        "/unit_api/cluster/leave", json={"stop_activities": True, "leader": "another_leader"}
+    )
+
+    assert response.status_code == 409
+    assert "another_leader" in response.get_json()["error"]
     leave.assert_not_called()
 
 
@@ -545,29 +637,49 @@ def test_zipped_dot_pioreactor_skips_symlink_outside_root(
         assert "outside-link" not in archive.namelist()
 
 
-def test_task_results_complete_is_preserved_across_polls(client, monkeypatch) -> None:
+def test_zipped_dot_pioreactor_skips_database_backups(
+    client: FlaskClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    dot_pioreactor = tmp_path / ".pioreactor"
+    storage = dot_pioreactor / "storage"
+    storage.mkdir(parents=True)
+    (storage / "pioreactor.sqlite.backup").write_bytes(b"own")
+    (storage / "leader1.pioreactor.sqlite.backup").write_bytes(b"leader's")
+    (storage / "notes.txt").write_text("kept", encoding="utf-8")
+    (storage / "camera_stills").mkdir()
+    (storage / "camera_stills" / "still.jpg").write_bytes(b"jpeg")
+    monkeypatch.setenv("DOT_PIOREACTOR", str(dot_pioreactor))
+
+    response = client.get("/unit_api/zipped_dot_pioreactor")
+
+    assert response.status_code == 200
+    with zipfile.ZipFile(BytesIO(response.data)) as archive:
+        names = archive.namelist()
+        assert archive.getinfo("storage/notes.txt").compress_type == zipfile.ZIP_DEFLATED
+        assert archive.read("storage/camera_stills/still.jpg") == b"jpeg"
+        assert archive.getinfo("storage/camera_stills/still.jpg").compress_type == zipfile.ZIP_STORED
+    assert not any(name.endswith(".sqlite.backup") for name in names)
+
+
+def test_health_gives_the_leader_address_only_on_other_units(client, monkeypatch) -> None:
     import pioreactor.web.unit_api as mod
 
-    preserve_values: list[bool] = []
+    assert client.get("/unit_api/health").get_json()["leader_address"] is None
 
-    def fake_result(task_id: str, preserve: bool = False) -> dict[str, bool]:
-        assert task_id == "task-1"
-        preserve_values.append(preserve)
-        return {"ok": True}
+    monkeypatch.setattr(mod.whoami, "am_I_leader", lambda: False)
+    monkeypatch.setattr(mod, "get_leader_address", lambda: "leader1.local")
+    assert client.get("/unit_api/health").get_json()["leader_address"] == "leader1.local"
 
-    monkeypatch.setattr(mod.huey.storage, "has_data_for_key", lambda task_id: task_id == "task-1")
-    monkeypatch.setattr(mod.huey, "result", fake_result)
 
-    first = client.get("/unit_api/task_results/task-1")
-    second = client.get("/unit_api/task_results/task-1")
-
-    assert first.status_code == 200
-    assert second.status_code == 200
-    assert first.get_json()["status"] == "succeeded"
-    assert second.get_json()["status"] == "succeeded"
-    assert first.get_json()["result"] == {"ok": True}
-    assert second.get_json()["result"] == {"ok": True}
-    assert preserve_values == [True, True]
+def test_task_results_complete_is_preserved_across_polls(client: FlaskClient) -> None:
+    unit = "archive_update"
+    fanout = {unit: unit_api.tasks.fanout_success(unit, True)}
+    result = unit_api.tasks.finished_task_result(fanout)
+    for _ in range(2):
+        response = client.get(f"/unit_api/task_results/{result.id}")
+        assert response.status_code == 200
+        assert response.get_json()["status"] == "succeeded"
+        assert response.get_json()["result"] == fanout
 
 
 def test_task_results_complete_when_stored_result_is_none(client, monkeypatch) -> None:
@@ -606,6 +718,35 @@ def test_task_results_failed_when_taskexception_contains_plain_error(client, mon
     data = resp.get_json()
     assert data["status"] == "failed"
     assert data["error"] == "Command exited during startup grace window. Exit code 2. No such command."
+
+
+def test_task_rate_limit_rejection_is_terminal_and_readable(
+    client: FlaskClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    queue = SqliteHuey(filename=tmp_path / "rate-limit.db")
+    monkeypatch.setattr(unit_api, "huey", queue)
+
+    @queue.task()
+    @queue.rate_limit("power-actions", limit=1, per=15, retry=False)
+    def limited_operation() -> bool:
+        return True
+
+    first = limited_operation()
+    queue.execute(queue.dequeue())
+    assert first.get() is True
+
+    rejected = limited_operation()
+    queue.execute(queue.dequeue())
+    response = client.get(f"/unit_api/task_results/{rejected.id}")
+
+    assert response.status_code == 200
+    assert response.get_json()["status"] == "failed"
+    assert response.get_json()["error"] == (
+        "Too many requests for this operation. Wait a moment, then try again."
+    )
+    assert queue.pending_count() == 0
+    assert queue.scheduled_count() == 0
+    queue.storage.close()
 
 
 @pytest.mark.parametrize("lock_name", ["delete-experiment-lock", "plugins-lock"])
@@ -1042,16 +1183,24 @@ published_settings:
     assert "leds" in setting_keys
 
 
-def test_get_automation_descriptors_endpoint_returns_builtin_and_plugin_automations(client) -> None:
+def test_get_automation_descriptors_endpoint_returns_builtin_and_plugin_automations(
+    client: FlaskClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("DOT_PIOREACTOR", str(tmp_path))
+    for root, name in [(tmp_path, "builtin_dosing"), (tmp_path / "plugins", "plugin_dosing")]:
+        folder = root / "ui" / "automations" / "dosing"
+        folder.mkdir(parents=True)
+        (folder / f"{name}.yaml").write_bytes(
+            yaml_encode({"automation_name": name, "display_name": name, "description": name})
+        )
+
     response = client.get("/unit_api/automations/descriptors/dosing")
 
     assert response.status_code == 200
-    data = response.get_json()
-    assert isinstance(data, list)
-
-    automation_names = {automation["automation_name"] for automation in data}
-    assert "chemostat" in automation_names
-    assert "turbidostat" in automation_names
+    assert {automation["automation_name"] for automation in response.get_json()} == {
+        "builtin_dosing",
+        "plugin_dosing",
+    }
 
 
 def test_get_bioreactor_values_endpoint_returns_defaults(client) -> None:
@@ -1504,7 +1653,7 @@ def test_upload_od_calibration_rejects_wrong_device(
 
     monkeypatch.setattr(calibrations, "CALIBRATION_PATH", tmp_path / "calibrations")
     save_file = Mock()
-    monkeypatch.setattr(unit_api.tasks, "save_file", save_file)
+    monkeypatch.setattr(unit_api.tasks, "save_uploaded_calibration", save_file)
     calibration = OD600Calibration(
         calibration_name="wrong_device",
         calibrated_on_pioreactor_unit="unit1",
@@ -1532,17 +1681,11 @@ def test_upload_od_calibration_saves_to_matching_device(
     client: FlaskClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     from pioreactor import calibrations
-    from pioreactor.web import tasks
 
     calibration_root = tmp_path / "calibrations"
     (calibration_root / "od90").mkdir(parents=True)
     monkeypatch.setattr(calibrations, "CALIBRATION_PATH", calibration_root)
-    save_file = tasks.save_file.call_local
-
-    def execute_save(path: str, content: str) -> FakeTaskResult:
-        return FakeTaskResult(save_file(path, content))
-
-    monkeypatch.setattr(tasks, "save_file", execute_save)
+    monkeypatch.setattr(unit_api.tasks.huey, "immediate", True)
     calibration = OD600Calibration(
         calibration_name="copied_od90",
         calibrated_on_pioreactor_unit="unit1",
@@ -1568,7 +1711,9 @@ def test_upload_od_calibration_saves_to_matching_device(
 def test_create_calibration_sets_active_when_requested(client, monkeypatch) -> None:
     import pioreactor.web.unit_api as mod
 
-    monkeypatch.setattr(mod.tasks, "save_file", lambda *_args, **_kwargs: FakeTaskResult(True))
+    monkeypatch.setattr(
+        mod.tasks, "save_uploaded_calibration", lambda *_args, **_kwargs: FakeTaskResult(True)
+    )
 
     response = client.post(
         "/unit_api/calibrations/media_pump",
@@ -1586,7 +1731,9 @@ def test_create_calibration_sets_active_when_requested(client, monkeypatch) -> N
 def test_create_calibration_does_not_set_active_by_default(client, monkeypatch) -> None:
     import pioreactor.web.unit_api as mod
 
-    monkeypatch.setattr(mod.tasks, "save_file", lambda *_args, **_kwargs: FakeTaskResult(True))
+    monkeypatch.setattr(
+        mod.tasks, "save_uploaded_calibration", lambda *_args, **_kwargs: FakeTaskResult(True)
+    )
 
     response = client.post(
         "/unit_api/calibrations/media_pump",
@@ -1601,7 +1748,9 @@ def test_create_calibration_does_not_set_active_by_default(client, monkeypatch) 
 def test_create_calibration_rejects_non_boolean_set_as_active(client, monkeypatch) -> None:
     import pioreactor.web.unit_api as mod
 
-    monkeypatch.setattr(mod.tasks, "save_file", lambda *_args, **_kwargs: FakeTaskResult(True))
+    monkeypatch.setattr(
+        mod.tasks, "save_uploaded_calibration", lambda *_args, **_kwargs: FakeTaskResult(True)
+    )
 
     response = client.post(
         "/unit_api/calibrations/media_pump",
@@ -1614,22 +1763,40 @@ def test_create_calibration_rejects_non_boolean_set_as_active(client, monkeypatc
     assert response.status_code == 400
 
 
-def test_create_calibration_returns_error_if_save_fails(client, monkeypatch) -> None:
-    import pioreactor.web.unit_api as mod
+@pytest.mark.parametrize("candidate_name", ["reference", "replacement"])
+def test_create_calibration_returns_error_if_save_fails(
+    client: FlaskClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, candidate_name: str
+) -> None:
+    from pioreactor import calibrations
 
-    monkeypatch.setattr(mod.tasks, "save_file", lambda *_args, **_kwargs: FakeTaskResult(False))
+    monkeypatch.setattr(calibrations, "CALIBRATION_PATH", tmp_path)
+    monkeypatch.setattr(unit_api.tasks.huey, "immediate", True)
+    endpoint = "/unit_api/calibrations/media_pump"
+    original = _build_valid_calibration_yaml("reference")
+    path = tmp_path / "media_pump" / "reference.yaml"
+    path.parent.mkdir()
+    initial = client.post(endpoint, json={"calibration_data": original, "set_as_active": True})
+    assert initial.status_code == 201
+    path.chmod(0o664)
+    candidate = _build_valid_calibration_yaml(candidate_name).replace("hz: 250.0", "hz: 500.0")
 
-    response = client.post(
-        "/unit_api/calibrations/media_pump",
-        json={
-            "calibration_data": _build_valid_calibration_yaml("failed_write"),
-            "set_as_active": True,
-        },
-    )
+    def fail_replace(self: Path, target: Path) -> None:
+        raise OSError("disk error")
 
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", fail_replace)
+        response = client.post(endpoint, json={"calibration_data": candidate, "set_as_active": True})
     assert response.status_code == 500
-    with local_persistent_storage("active_calibrations") as cache:
-        assert cache.get("media_pump") is None
+    assert list(path.parent.iterdir()) == [path]
+    assert path.read_bytes() == original.encode()
+    active = calibrations.load_active_calibration("media_pump")
+    assert active is not None and active.calibration_name == "reference" and active.hz == 250.0
+
+    response = client.post(endpoint, json={"calibration_data": candidate, "set_as_active": True})
+    assert response.status_code == 201
+    active = calibrations.load_active_calibration("media_pump")
+    assert active is not None and active.calibration_name == candidate_name and active.hz == 500.0
+    assert path.stat().st_mode & 0o777 == 0o664
 
 
 @pytest.mark.parametrize(
@@ -1663,7 +1830,9 @@ def test_calibration_and_estimator_routes_reject_invalid_path_components(
 def test_create_calibration_accepts_valid_filename_characters(client, monkeypatch) -> None:
     import pioreactor.web.unit_api as mod
 
-    monkeypatch.setattr(mod.tasks, "save_file", lambda *_args, **_kwargs: FakeTaskResult(True))
+    monkeypatch.setattr(
+        mod.tasks, "save_uploaded_calibration", lambda *_args, **_kwargs: FakeTaskResult(True)
+    )
 
     response = client.post(
         "/unit_api/calibrations/media-pump_2.1",
