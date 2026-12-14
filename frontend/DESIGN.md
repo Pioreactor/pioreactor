@@ -249,8 +249,25 @@ locations:
 
 - A sentence-style header when the controls complete a readable operational
   heading.
-- A compact toolbar or `Card` immediately below the page header.
+- A filter toolbar immediately below the page header.
 - A section toolbar immediately above the content they affect.
+
+#### Filter toolbars
+
+Use `src/components/FilterToolbar.jsx` for page-level filters and selectors
+below the page header. Experiments and Export data are reference
+implementations.
+
+- The toolbar sits on the page canvas, not inside a `Card`, so the content
+  below remains the only Card.
+- Controls are small, outlined, and labelled. The toolbar gives outlined
+  inputs and toggle groups the surface fill so they read as controls on the
+  canvas.
+- Text fields and selects use a fixed width, normally `320px` for a primary
+  field such as a search or an experiment selector, with `maxWidth: "100%"`.
+  Do not stretch a field to fill the row.
+- Controls sit 16px apart, wrap on narrow screens, and leave 16px before the
+  content.
 
 #### Sentence-style headers
 
@@ -713,7 +730,8 @@ configuration editor, may show what will change before it is saved.
   focused shared component.
 - A shared component should encode a settled rule, not hide unresolved design
   differences.
-- `PageHeader` owns standard page headers. `DialogCloseButton` owns dialog
+- `PageHeader` owns standard page headers. `FilterToolbar` owns page-level
+  filter rows. `DialogCloseButton` owns dialog
   close controls. `EmptyState` owns empty-region messages. `TableRows.jsx` owns zebra and
   navigable rows; `LogTableCells.jsx` owns log-cell spacing and severity fills.
   Log Source cells stay on one line; only Message cells break long tokens.

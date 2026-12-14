@@ -18,6 +18,7 @@ from pioreactor.background_jobs.monitor import button_controls_enabled_from_conf
 from pioreactor.background_jobs.monitor import Monitor
 from pioreactor.pubsub import collect_all_logs_of_level
 from pioreactor.types import MQTTMessage
+from pioreactor.utils.job_manager import JobManager
 from pioreactor.utils.timing import current_utc_datetime
 from pioreactor.whoami import get_unit_name
 
@@ -375,6 +376,43 @@ def test_monitor_logs_bioreactor_projection_failures_under_message_experiment(mo
         "experiment": experiment,
         "task": "bioreactor",
     }
+
+
+@pytest.mark.parametrize("state", [b"init", b"ready", b"sleeping"])
+def test_bridge_only_disconnects_retained_states_without_a_matching_job(
+    monkeypatch: pytest.MonkeyPatch, state: bytes
+) -> None:
+    monitor = object.__new__(Monitor)
+    monitor.unit = get_unit_name()
+    monitor._dosing_event_messages = Queue()
+    subscribe = Mock()
+    publish = Mock()
+    monkeypatch.setattr(monitor, "subscribe_and_callback", subscribe)
+    monkeypatch.setattr(monitor, "publish", publish)
+    monkeypatch.setattr("pioreactor.background_jobs.monitor.uses_local_mqtt_bridge", lambda: True)
+    monitor.start_passive_listeners()
+    subscribe.assert_any_call(monitor.reconcile_retained_job_state, f"pioreactor/{monitor.unit}/+/+/$state")
+
+    message = MQTTMessage()
+    message.topic = f"pioreactor/{monitor.unit}/current/test_job/$state"
+    message.payload = state
+    message.retain = True
+    with JobManager() as jobs:
+        job_id = jobs.register_and_set_running(
+            monitor.unit, "current", "test_job", "user", 12345, "leader", False
+        )
+        try:
+            monitor.reconcile_retained_job_state(message)
+            message.topic = f"pioreactor/{monitor.unit}/previous/test_job/$state"
+            message.retain = False
+            monitor.reconcile_retained_job_state(message)
+            publish.assert_not_called()
+
+            message.retain = True
+            monitor.reconcile_retained_job_state(message)
+            publish.assert_called_once_with(message.topic, "disconnected", retain=True)
+        finally:
+            jobs.set_not_running(job_id)
 
 
 def test_monitor_queues_dosing_events_instead_of_processing_them_in_the_mqtt_callback(

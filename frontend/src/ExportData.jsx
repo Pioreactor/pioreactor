@@ -31,6 +31,7 @@ import SelectButton from "./components/SelectButton";
 import PluginChip from "./components/PluginChip";
 import { useExperiment } from './providers/ExperimentContext';
 import EmptyState from "./components/EmptyState";
+import FilterToolbar from "./components/FilterToolbar";
 
 
 const SYSTEM_EXPERIMENT_LABEL = "<System>";
@@ -109,7 +110,7 @@ function ExperimentSelect({ value, onChange }) {
       label="Experiment"
       value={value || ""}
       onChange={(event) => onChange(event.target.value)}
-      sx={{ width: 320, maxWidth: "100%", backgroundColor: uiColors.surface }}
+      sx={{ width: 320, maxWidth: "100%" }}
       slotProps={{ select: { MenuProps: { slotProps: { paper: { style: { maxHeight: 250 } } } } } }}
     >
       {selectableValues.map((name) => (
@@ -604,7 +605,7 @@ function ExportDataContainer() {
       />
       {feedback}
 
-      <Box sx={{ display: "flex", gap: 2, alignItems: "center", flexWrap: "wrap", mb: 2 }}>
+      <FilterToolbar>
         <ExperimentSelect value={state.experimentSelection} onChange={handleExperimentSelectionChange} />
         <TextField
           select
@@ -612,7 +613,7 @@ function ExportDataContainer() {
           label="Time range"
           value={state.useTimeFilter ? "custom" : "all"}
           onChange={handleTimeRangeChange}
-          sx={{ width: 180, backgroundColor: uiColors.surface }}
+          sx={{ width: 180 }}
         >
           <MenuItem value="all">All time</MenuItem>
           <MenuItem value="custom">Custom range</MenuItem>
@@ -623,7 +624,6 @@ function ExportDataContainer() {
               label="Start time"
               type="datetime-local"
               size="small"
-              sx={{ backgroundColor: uiColors.surface }}
               slotProps={{ inputLabel: { shrink: true } }}
               value={state.startTime || ''}
               onChange={(e) =>
@@ -634,7 +634,6 @@ function ExportDataContainer() {
               label="End time"
               type="datetime-local"
               size="small"
-              sx={{ backgroundColor: uiColors.surface }}
               slotProps={{ inputLabel: { shrink: true } }}
               value={state.endTime || ''}
               onChange={(e) =>
@@ -647,7 +646,7 @@ function ExportDataContainer() {
           control={<Checkbox checked={state.partitionByUnitSelection} onChange={handlePartitionByChange} name="partition_by_unit" />}
           label="One CSV per Pioreactor"
         />
-      </Box>
+      </FilterToolbar>
 
       <Card sx={{ display: "flex", flexDirection: { xs: "column", lg: "row" }, alignItems: "stretch" }}>
         <Box

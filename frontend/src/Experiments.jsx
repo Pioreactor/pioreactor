@@ -43,6 +43,7 @@ import { fetchTaskResult, TaskPollingTimeoutError } from "./utils/tasks";
 import Snackbar from "./components/Snackbar";
 import { textIcon } from "./theme";
 import EmptyState from "./components/EmptyState";
+import FilterToolbar from "./components/FilterToolbar";
 
 const TAGS_TO_SHOW = 6;
 
@@ -343,49 +344,46 @@ function ExperimentsContainer(props) {
       />
 
 
-      <Card sx={{ mb: 2 }}>
-        <Box sx={{ p: 2 }}>
-          <Stack direction={{ xs: "column", md: "row" }} spacing={1.5} useFlexGap sx={{ flexWrap: "wrap" }}>
-            <TextField
-              size="small"
-              label="Search experiments"
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              sx={{ minWidth: { xs: "100%", md: 260 } }}
-            />
-            <ToggleButtonGroup
-              size="small"
-              exclusive
-              value={statusFilter}
-              onChange={(_event, nextValue) => {
-                if (nextValue) {
-                  setStatusFilter(nextValue);
-                }
-              }}
-            >
-              <ToggleButton value="all">
-                All
-              </ToggleButton>
-              <ToggleButton value="active">
-                Active
-              </ToggleButton>
-              <ToggleButton value="inactive">
-                Inactive
-              </ToggleButton>
-            </ToggleButtonGroup>
-            <Autocomplete
-              multiple
-              size="small"
-              options={allTagOptions}
-              value={selectedTags}
-              onChange={(_event, nextValue) => setSelectedTags(nextValue)}
-              filterSelectedOptions
-              sx={{ minWidth: { xs: "100%", md: 280 }, flexGrow: 1 }}
-              renderInput={(params) => <TextField {...params} label="Filter by tags" />}
-            />
-          </Stack>
-        </Box>
-      </Card>
+      <FilterToolbar>
+        <TextField
+          size="small"
+          label="Search experiments"
+          value={search}
+          onChange={(event) => setSearch(event.target.value)}
+          sx={{ width: 320, maxWidth: "100%" }}
+        />
+        <ToggleButtonGroup
+          size="small"
+          exclusive
+          value={statusFilter}
+          onChange={(_event, nextValue) => {
+            if (nextValue) {
+              setStatusFilter(nextValue);
+            }
+          }}
+          sx={{ height: 40 }}
+        >
+          <ToggleButton value="all">
+            All
+          </ToggleButton>
+          <ToggleButton value="active">
+            Active
+          </ToggleButton>
+          <ToggleButton value="inactive">
+            Inactive
+          </ToggleButton>
+        </ToggleButtonGroup>
+        <Autocomplete
+          multiple
+          size="small"
+          options={allTagOptions}
+          value={selectedTags}
+          onChange={(_event, nextValue) => setSelectedTags(nextValue)}
+          filterSelectedOptions
+          sx={{ width: 320, maxWidth: "100%" }}
+          renderInput={(params) => <TextField {...params} label="Filter by tags" />}
+        />
+      </FilterToolbar>
 
       {loadError && (
         <Alert severity="error" sx={{ mb: 2 }}>
@@ -394,7 +392,7 @@ function ExperimentsContainer(props) {
       )}
 
       <Card>
-        <TableContainer sx={{ width: "100%", overflowY: "auto", overflowX: "auto", mt: 2 }}>
+        <TableContainer sx={{ width: "100%", overflowY: "auto", overflowX: "auto" }}>
           <Table size="small" aria-label="experiments table">
             <TableHead>
               <TableRow>

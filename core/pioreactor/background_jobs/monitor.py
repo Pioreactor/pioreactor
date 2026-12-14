@@ -25,6 +25,7 @@ from pioreactor.cluster_management import get_workers_in_inventory
 from pioreactor.config import config
 from pioreactor.config import leader_hostname
 from pioreactor.config import mqtt_address
+from pioreactor.config import uses_local_mqtt_bridge
 from pioreactor.hardware import determine_gpiochip
 from pioreactor.hardware import get_pcb_button_pin
 from pioreactor.hardware import get_pcb_led_pin
@@ -38,6 +39,7 @@ from pioreactor.pubsub import QOS
 from pioreactor.structs import Voltage
 from pioreactor.types import MQTTMessage
 from pioreactor.utils.clock import is_clock_synchronized
+from pioreactor.utils.job_manager import JobManager
 from pioreactor.utils.networking import discover_workers_on_network
 from pioreactor.utils.networking import get_ip
 from pioreactor.utils.timing import current_utc_datetime
@@ -723,7 +725,25 @@ class Monitor(LongRunningBackgroundJob):
 
             self.update_bioreactor_state_from_dosing_event(message)
 
+    def reconcile_retained_job_state(self, message: MQTTMessage) -> None:
+        # The bridge persists retained states across reboots. The job registry lives in /run.
+        if not message.retain or message.payload not in (b"init", b"ready", b"sleeping"):
+            return
+
+        _, unit, experiment, job_name, _ = message.topic.split("/")
+        with JobManager() as jobs:
+            for _, name, exp, _, owner, *_ in jobs.list_job_history(running_only=True):
+                if (owner, exp, name) == (unit, experiment, job_name):
+                    return
+
+        self.publish(message.topic, self.DISCONNECTED, retain=True)
+
     def start_passive_listeners(self) -> None:
+        if uses_local_mqtt_bridge():
+            self.subscribe_and_callback(
+                self.reconcile_retained_job_state, f"pioreactor/{self.unit}/+/+/$state"
+            )
+
         self.subscribe_and_callback(
             self.flicker_led_response_okay_and_publish_state,
             [
