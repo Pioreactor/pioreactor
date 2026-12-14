@@ -3,8 +3,9 @@ CREATE TABLE IF NOT EXISTS od_readings (
     pioreactor_unit TEXT NOT NULL,
     timestamp TEXT NOT NULL,
     od_reading REAL NOT NULL,
-    angle INTEGER NOT NULL,
+    angle INTEGER NOT NULL, -- -1 means unspecified geometry. 0 is backscatter.
     channel INTEGER CHECK (channel IN (1, 2, 3, 4)) NOT NULL,
+    signal TEXT,
     FOREIGN KEY (experiment) REFERENCES experiments (
         experiment
     ) ON DELETE CASCADE
@@ -18,8 +19,9 @@ CREATE TABLE IF NOT EXISTS raw_od_readings (
     pioreactor_unit TEXT NOT NULL,
     timestamp TEXT NOT NULL,
     od_reading REAL NOT NULL,
-    angle INTEGER, -- NULL for historical observations with unknown geometry.
+    angle INTEGER, -- -1 means unspecified geometry. Historical rows may have NULL.
     channel INTEGER CHECK (channel IN (1, 2, 3, 4)) NOT NULL,
+    signal TEXT,
     FOREIGN KEY (experiment) REFERENCES experiments (
         experiment
     ) ON DELETE CASCADE

@@ -53,12 +53,12 @@ import click
 from msgspec import DecodeError
 from msgspec.json import decode
 from msgspec.json import encode as dumps
-from pioreactor import hardware
 from pioreactor import structs
 from pioreactor import types as pt
 from pioreactor import whoami
 from pioreactor.background_jobs.base import BackgroundJob
 from pioreactor.config import config
+from pioreactor.od_devices import has_active_od_estimator
 from pioreactor.utils import local_persistent_storage
 
 if TYPE_CHECKING:
@@ -70,25 +70,11 @@ INITIAL_OD_OBSERVATIONS_TO_SKIP = 5
 POST_DOSE_OBSERVATIONS = 2
 
 
-def _should_use_fused_od(unit: pt.Unit) -> bool:
-    if not hardware.uses_photodiodes():
-        return False
+def _should_use_fused_od() -> bool:
     try:
-        model = whoami.get_pioreactor_model(unit)
+        return has_active_od_estimator()
     except Exception:
         return False
-
-    if not model.model_name.endswith("_XR"):
-        return False
-
-    try:
-        from pioreactor.estimators import load_active_estimator
-
-        estimator = load_active_estimator(pt.OD_FUSED_DEVICE)
-    except Exception:
-        return False
-
-    return isinstance(estimator, structs.ODFusionEstimator)
 
 
 class GrowthRateCalculator(BackgroundJob):
@@ -149,7 +135,7 @@ class GrowthRateCalculator(BackgroundJob):
         self.growth_rate: structs.GrowthRate | None = None
         self.od_filtered: structs.ODFiltered | None = None
 
-        self._use_fused_od = _should_use_fused_od(unit)
+        self._use_fused_od = _should_use_fused_od()
         self._od_topic = (
             f"pioreactor/{unit}/{experiment}/od_reading/od_fused"
             if self._use_fused_od

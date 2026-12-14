@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 import json
-from types import SimpleNamespace
 from types import TracebackType
 
 import pytest
@@ -48,7 +47,7 @@ def test_clears_temporary_ir_led_reference_normalization_cache(monkeypatch: pyte
 
     class FakeODStream:
         calibration_transformer = od_reading_module.ODCalibrationTransformer("photodiodes")
-        device = SimpleNamespace(estimator_transformer=od_reading_module.NullEstimatorTransformer())
+        has_estimator = False
 
         def __init__(self) -> None:
             self._count = 0
@@ -109,7 +108,7 @@ def test_od_blank_refuses_when_an_od_calibration_is_active(monkeypatch: pytest.M
 
     class FakeCalibratedODStream:
         calibration_transformer = od_reading_module.ODCalibrationTransformer("photodiodes")
-        device = SimpleNamespace(estimator_transformer=od_reading_module.NullEstimatorTransformer())
+        has_estimator = False
 
         def __enter__(self) -> "FakeCalibratedODStream":
             return self

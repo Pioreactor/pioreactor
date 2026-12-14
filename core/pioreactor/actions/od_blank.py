@@ -154,10 +154,7 @@ def od_blank(
             ) as od_stream:
                 # Current invariant: a stored OD blank never coexists with an OD calibration or fused
                 # estimator, since od_reading refuses to start with both. Refuse here, where the blank is created.
-                if (
-                    od_stream.calibration_transformer.models
-                    or od_stream.device.estimator_transformer.estimator
-                ):
+                if od_stream.calibration_transformer.models or od_stream.has_estimator:
                     raise ValueError(
                         "OD blank is incompatible with an active OD calibration or fused estimator. Clear the active calibration or estimator first."
                     )

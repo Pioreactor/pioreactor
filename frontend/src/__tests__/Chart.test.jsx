@@ -365,11 +365,11 @@ test("keeps small reflectance values visible instead of rounding to zero", () =>
   expect(formatChartValue(0.125, 3)).toBe("0.125");
 });
 
-test.each([false, true].flatMap((historical) => [0, 45, 90, 135, 180].map((angle) => [historical, angle])))
-("uses recorded geometry despite REF config (history=%s, angle=%s)", async (historical, angle) => {
+test.each([false, true].flatMap((historical) => [0, 45, 90, 135, 180].map((angle) => [historical, angle, undefined]).concat([[historical, null, "ir_b"], [historical, 90, "ir_a"]])))
+("uses recorded geometry despite REF config (history=%s, angle=%s)", async (historical, angle, signal) => {
   const history = historical ? {
     series: ["unit1-1"],
-    data: [[{ x: "2026-09-01T01:00:00Z", y: 7.45279e-7, angle }]],
+    data: [[{ x: "2026-09-01T01:00:00Z", y: 7.45279e-7, angle, signal }]],
   } : { series: [], data: [] };
   const { subscribeToTopic } = renderChart({
     chartKey: "optical_density", dataSource: "od_readings", topic: "od_reading/od1",
@@ -383,14 +383,14 @@ test.each([false, true].flatMap((historical) => [0, 45, 90, 135, 180].map((angle
     const callback = subscribeToTopic.mock.calls.at(-1)[1];
     jest.useFakeTimers();
     act(() => callback("pioreactor/unit1/exp1/od_reading/od1", JSON.stringify({
-      calibrated: 0, od: 7.45279e-7, angle: String(angle), timestamp: "2026-09-01T01:00:00Z",
+      calibrated: 0, od: 7.45279e-7, signal, angle: angle == null ? null : String(angle), timestamp: "2026-09-01T01:00:00Z",
     }), { retain: false }));
     act(() => jest.advanceTimersByTime(5000));
     jest.useRealTimers();
   }
   await waitFor(() => expect(screen.getByTestId("series-data").textContent).toContain("7.45279e-7"));
   expect(screen.getByTestId("y-domain").textContent).toBe("null");
-  expect(screen.getByText(`unit1-${angle}°`)).toBeTruthy();
+  expect(screen.getByText(`unit1-${signal ?? `${angle}°`}`)).toBeTruthy();
 });
 
 

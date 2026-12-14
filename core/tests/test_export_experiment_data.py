@@ -969,3 +969,32 @@ def test_export_experiment_data_normalizes_dst_fall_back_bounds_to_utc(temp_zipf
         manifest = json.loads(zf.read("manifest.json"))
         assert manifest["filters"]["start_time"] == "2025-11-02T06:30:00.000Z"
         assert manifest["filters"]["end_time"] == "2025-11-02T06:30:00.000Z"
+
+
+@pytest.mark.parametrize("table", ["od_readings", "raw_od_readings"])
+def test_od_export_leaves_unspecified_angles_empty(tmp_path: Path, table: str) -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE experiments (experiment TEXT)")
+    conn.execute(f"CREATE TABLE {table} (experiment TEXT, angle INTEGER)")
+    conn.executemany(f"INSERT INTO {table} VALUES ('exp1', ?)", [(-1,), (0,), (90,)])
+    conn.commit()
+    dataset = Dataset(
+        dataset_name=table,
+        display_name=table,
+        table=table,
+        has_unit=False,
+        has_experiment=True,
+        description="",
+        default_order_by=None,
+    )
+    output = tmp_path / "angles.zip"
+    with patch("sqlite3.connect", return_value=conn), patch.object(
+        export_experiment_data_module, "load_exportable_datasets", return_value={table: dataset}
+    ):
+        export_experiment_data(
+            experiment="exp1", output=str(output), partition_by_unit=False, dataset_names=[table]
+        )
+    with zipfile.ZipFile(output) as archive:
+        name = next(name for name in archive.namelist() if name.endswith(".csv"))
+        rows = csv.DictReader(archive.read(name).decode("utf-8").splitlines())
+        assert [row["angle"] for row in rows] == ["", "0", "90"]

@@ -224,7 +224,7 @@ def query_time_series_from_database(
     response_data: list[list[dict[str, t.Any]]] = []
 
     # Geometry comes from the observation, never the unit's current configuration.
-    geometry_column = ", t.angle" if partition_by_channel else ""
+    geometry_column = ", NULLIF(t.angle, -1) AS angle, t.signal" if partition_by_channel else ""
 
     # Table, column, and index names above come only from TIME_SERIES_SOURCE_CONFIG.
     for unit, channel in series:
@@ -359,6 +359,10 @@ def query_time_series_from_database(
                 assert isinstance(sampled_rows, list)
                 rows = sampled_rows
 
+        if partition_by_channel:
+            for row in rows:
+                if row["signal"] is None:
+                    del row["signal"]
         response_series.append(f"{unit}-{channel}" if partition_by_channel else unit)
         response_data.append(rows)
 
@@ -3380,6 +3384,11 @@ def preview_exportable_dataset(target_dataset: str) -> ResponseReturnValue:
             if dataset.dataset_name == target_dataset:
                 query = f"SELECT * FROM ({dataset.table or dataset.query}) LIMIT ?;"
                 result = query_app_db(query, (n_rows,))
+                if dataset.table in ("od_readings", "raw_od_readings"):
+                    assert isinstance(result, list)
+                    for row in result:
+                        if row.get("angle") == -1:
+                            row["angle"] = None
                 return jsonify(result)
         except (ValidationError, DecodeError):
             pass

@@ -220,14 +220,26 @@ def test_experiment_start_migration_rolls_back_a_failed_commit(tmp_path: Path) -
         )
 
 
-def test_raw_od_angle_migration(tmp_path: Path) -> None:
+def test_od_signal_migration_preserves_existing_tables(tmp_path: Path) -> None:
     import os
     import sqlite3
     import subprocess
 
     database = tmp_path / "test.sqlite"
     with sqlite3.connect(database) as connection:
-        connection.execute("CREATE TABLE raw_od_readings (od_reading REAL)")
+        connection.executescript(
+            """
+        CREATE TABLE od_readings(experiment TEXT, pioreactor_unit TEXT, timestamp TEXT,
+                                 od_reading REAL, angle INTEGER NOT NULL, channel INTEGER);
+        CREATE INDEX od_readings_ix ON od_readings(experiment, pioreactor_unit, channel, timestamp);
+        CREATE TABLE activity(value REAL);
+        CREATE TRIGGER track AFTER INSERT ON od_readings BEGIN
+            INSERT INTO activity VALUES (new.od_reading);
+        END;
+        INSERT INTO od_readings(rowid,experiment,pioreactor_unit,timestamp,od_reading,angle,channel) VALUES (42,'e','u','t',0.25,90,1);
+        CREATE TABLE raw_od_readings (od_reading REAL);
+        """
+        )
         connection.execute("INSERT INTO raw_od_readings VALUES (0.25)")
 
     # Exercise the shipped shell script against SQLite without root or a real cluster.
@@ -261,7 +273,16 @@ def test_raw_od_angle_migration(tmp_path: Path) -> None:
                 (0.25, None)
             ]
     with sqlite3.connect(database) as connection:
-        connection.execute("INSERT INTO raw_od_readings VALUES (0.5, 0)")
+        assert connection.execute("SELECT rowid FROM od_readings").fetchall() == [(42,)]
+        assert connection.execute("PRAGMA table_info(od_readings)").fetchall()[4][3] == 1
+        connection.execute("INSERT INTO raw_od_readings VALUES (0.5, 0, 'a')")
+        connection.execute(
+            "INSERT INTO od_readings (experiment,pioreactor_unit,timestamp,od_reading,channel,signal,angle) VALUES ('e','u','t',0.5,2,'b',-1)"
+        )
+        assert connection.execute(
+            "SELECT angle,signal FROM od_readings INDEXED BY od_readings_ix ORDER BY channel"
+        ).fetchall() == [(90, None), (-1, "b")]
+        assert connection.execute("SELECT value FROM activity").fetchall() == [(0.25,), (0.5,)]
     subprocess.run(["bash", str(update_script)], env=env, check=True, capture_output=True)
     with sqlite3.connect(database) as connection:
         assert connection.execute("SELECT angle FROM raw_od_readings WHERE od_reading=0.5").fetchone() == (0,)

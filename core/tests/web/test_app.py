@@ -3664,6 +3664,8 @@ table: experiments
         captured["query"] = query
         captured["args"] = args
         captured["one"] = one
+        if "od_readings" in query:
+            return [{"angle": -1}, {"angle": 0}]
         return [{"experiment": "exp1"}]
 
     monkeypatch.setattr("pioreactor.web.api.query_app_db", fake_query_app_db)
@@ -3678,7 +3680,10 @@ table: experiments
 
     descriptor.write_text(descriptor.read_text().replace("table: experiments", "table: od_readings"))
     assert client.get("/api/datasets/exportable").get_json()[0]["table"] == "od_readings"
-    assert client.get("/api/datasets/exportable/test_dataset/preview").status_code == 200
+    assert client.get("/api/datasets/exportable/test_dataset/preview").get_json() == [
+        {"angle": None},
+        {"angle": 0},
+    ]
     assert captured["query"] == "SELECT * FROM (od_readings) LIMIT ?;"
 
 
@@ -4722,14 +4727,16 @@ def test_history_uses_each_observations_geometry(
             timestamp = f"2025-12-31T{hour}:00:00.000Z"
             value = hour + offset
             angle = (45 if hour < 15 else 135) if unit == "unit-a" else 0
-            angles[value] = angle
+            if unit == "unit-b" and hour == 16:
+                angle = -1
+            angles[value] = None if angle == -1 else angle
             modify_app_db(
-                "INSERT INTO od_readings (experiment,pioreactor_unit,timestamp,od_reading,angle,channel) VALUES (?,?,?,?,?,?)",
-                (experiment, unit, timestamp, value, angle, 1),
+                "INSERT INTO od_readings (experiment,pioreactor_unit,timestamp,od_reading,angle,channel,signal) VALUES (?,?,?,?,?,?,?)",
+                (experiment, unit, timestamp, value, angle, 1, "ir_a"),
             )
             modify_app_db(
-                "INSERT INTO raw_od_readings (experiment,pioreactor_unit,timestamp,od_reading,channel,angle) VALUES (?,?,?,?,?,?)",
-                (experiment, unit, timestamp, value, 1, angle),
+                "INSERT INTO raw_od_readings (experiment,pioreactor_unit,timestamp,od_reading,channel,angle,signal) VALUES (?,?,?,?,?,?,?)",
+                (experiment, unit, timestamp, value, 1, angle, "ir_a"),
             )
     # A raw diagnostic retains its geometry even when calibration produced no OD observation.
     modify_app_db(
@@ -4747,3 +4754,4 @@ def test_history_uses_each_observations_geometry(
         assert 1 <= len(points) <= target_points
         for point in points:
             assert point["angle"] == angles[point["y"]]
+            assert point.get("signal") == (None if point["y"] == 99 else "ir_a")

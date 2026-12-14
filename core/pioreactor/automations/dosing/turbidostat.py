@@ -15,7 +15,7 @@ from pioreactor.background_jobs.od_reading import REF_keyword
 from pioreactor.calibrations import list_devices
 from pioreactor.calibrations import load_active_calibration
 from pioreactor.config import config
-from pioreactor.estimators import load_active_estimator
+from pioreactor.od_devices import has_active_od_estimator
 from pioreactor.od_devices import od_calibration_protocol_device
 from pioreactor.utils.timing import current_utc_datetime
 
@@ -108,7 +108,7 @@ class Turbidostat(DosingAutomationJob):
 
     def _has_active_od_fused_estimator(self) -> bool:
         try:
-            return load_active_estimator(pt.OD_FUSED_DEVICE) is not None
+            return has_active_od_estimator()
         except Exception as e:
             self.logger.warning(
                 "Unable to load active od_fused estimator for auto biomass signal selection: %s",
@@ -193,8 +193,7 @@ class Turbidostat(DosingAutomationJob):
         if biomass_signal != "auto":
             return biomass_signal
 
-        # od_fused is only published from photodiode readings.
-        if hardware.uses_photodiodes() and self._has_active_od_fused_estimator():
+        if self._has_active_od_fused_estimator():
             return "od_fused"
 
         if self._has_active_od_calibration_for_resolved_angle():

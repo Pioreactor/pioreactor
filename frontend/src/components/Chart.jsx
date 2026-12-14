@@ -40,7 +40,7 @@ import { Box } from "@mui/material";
 // Activate the UTC plugin
 dayjs.extend(utc);
 
-const sensorRe = /^(.*)-((?:ch)?\d+)$/;
+const sensorRe = /^(.*?)-((?:ch)?\d+|s[1-4]:.+)$/;
 const MS_PER_HOUR = 60 * 60 * 1000;
 const DOWNSAMPLED_TARGET_POINTS = 1400;
 const EMPTY_SERIES = {};
@@ -140,7 +140,7 @@ export const thinSeriesData = (data, maxPoints) => {
   return thinned;
 };
 
-// Only sensor-partitioned series carry a "-<angle>" suffix; unit names like `pio-1` keep theirs.
+// Only sensor-partitioned series carry a sensor suffix; unit names like `pio-1` keep theirs.
 export const resolveUnitColor = (name, colorMap, isPartitionedBySensor) =>
   colorMap?.[isPartitionedBySensor ? splitPartitionedName(name).base : name];
 
@@ -223,11 +223,12 @@ function Chart(props) {
   // An effect event, so a new color map identity doesn't refetch history or resubscribe.
   const getUnitColor = useEffectEvent((name) => resolveUnitColor(name, unitsColorMap, isPartitionedBySensor));
 
-  const getSensorStyle = useCallback((name) => (
-    isPartitionedBySensor
-      ? sensorStyles[splitPartitionedName(name).suffix] || sensorStyles["90"]
-      : sensorStyles["90"]
-  ), [isPartitionedBySensor]);
+  const getSensorStyle = useCallback((name) => {
+    if (!isPartitionedBySensor) return sensorStyles["90"];
+    const { suffix } = splitPartitionedName(name);
+    const style = suffix?.startsWith("s") ? ["90", "45", "135", "180"][Number(suffix[1]) - 1] : suffix;
+    return sensorStyles[style] || sensorStyles["90"];
+  }, [isPartitionedBySensor]);
 
   // Splits a series' display label into a shortenable head and a tail that is always kept,
   // so names that differ only at the end (pio01, pio02) and sensor angles stay distinguishable.
@@ -238,7 +239,9 @@ function Chart(props) {
         ? splitPartitionedName(name)
         : { base: name, suffix: null };
       const display = suffix ? relabel(base) : relabel(name);
-      const sensorLabel = suffix?.startsWith("ch") ? `channel ${suffix.slice(2)}` : `${suffix}°`;
+      const sensorLabel = suffix?.startsWith("s")
+        ? suffix.slice(3)
+        : suffix?.startsWith("ch") ? `channel ${suffix.slice(2)}` : `${suffix}°`;
       const tail = display.slice(-2) + (suffix ? `-${sensorLabel}` : "");
       return { head: display.slice(0, -2), tail };
     },
@@ -290,13 +293,16 @@ function Chart(props) {
   );
 
   const mapPartitionedSeriesName = useCallback(
-    (seriesName, angle) => {
+    (seriesName, { angle, signal }) => {
       if (!isPartitionedBySensor) {
         return seriesName;
       }
       const { base, suffix } = splitPartitionedName(seriesName);
       if (!suffix) {
         return seriesName;
+      }
+      if (signal && signal !== String(angle)) {
+        return `${base}-s${suffix}:${signal}`;
       }
       return angle == null ? `${base}-ch${suffix}` : `${base}-${angle}`;
     },
@@ -708,11 +714,11 @@ function Chart(props) {
 
     let timestampMs;
     let yValue;
-    let angle;
+    let observation;
     try {
       if (payloadKey) {
         const payload = JSON.parse(payloadString);
-        angle = payload.angle;
+        observation = payload;
         if (!Object.prototype.hasOwnProperty.call(payload, payloadKey)) {
           throw new Error(`Payload key '${payloadKey}' not found in the message.`);
         }
@@ -736,7 +742,7 @@ function Chart(props) {
       .replace("raw_od", "")
       .replace("od", "");
     const parsedUnit = isPartitionedBySensor
-      ? mapPartitionedSeriesName(`${baseUnit}-${channel}`, angle)
+      ? mapPartitionedSeriesName(`${baseUnit}-${channel}`, observation ?? {})
       : baseUnit;
 
     if (!parsedUnit) {
@@ -819,7 +825,7 @@ function Chart(props) {
         const initialSeriesMap = {};
         for (const [index, unitName] of data["series"].entries()) {
           for (const item of data["data"][index]) {
-            const name = mapPartitionedSeriesName(unitName, item.angle);
+            const name = mapPartitionedSeriesName(unitName, item);
             if (!shouldIncludeUnit(name)) {
               continue;
             }

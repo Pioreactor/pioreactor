@@ -496,7 +496,11 @@ def export_experiment_data(
 
                 if dataset.table:
                     source_selects = [
-                        f"{round_if_real(f'T.{quote_identifier(c)}')} AS {quote_identifier(c)}"
+                        (
+                            "NULLIF(T.angle, -1) AS angle"
+                            if c == "angle" and dataset.table in ("od_readings", "raw_od_readings")
+                            else f"{round_if_real(f'T.{quote_identifier(c)}')} AS {quote_identifier(c)}"
+                        )
                         for c in source_columns
                     ]
                 else:

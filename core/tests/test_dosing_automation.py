@@ -851,7 +851,7 @@ def test_turbidostat_multiple_channel_warning_only_for_single_channel_od(
     resolved_signal: str,
 ) -> None:
     monkeypatch.setattr(
-        "pioreactor.automations.dosing.turbidostat.load_active_estimator",
+        "pioreactor.estimators.load_active_estimator",
         lambda device: object() if has_estimator else None,
     )
     monkeypatch.setattr(
@@ -890,7 +890,7 @@ def test_turbidostat_auto_prefers_active_od_fused_estimator(monkeypatch) -> None
     experiment = "test_turbidostat_auto_prefers_active_od_fused_estimator"
 
     monkeypatch.setattr(
-        "pioreactor.automations.dosing.turbidostat.load_active_estimator",
+        "pioreactor.estimators.load_active_estimator",
         lambda device: object(),
     )
     monkeypatch.setattr(
@@ -914,7 +914,7 @@ def test_turbidostat_auto_uses_active_od_calibration_without_estimator(monkeypat
     experiment = "test_turbidostat_auto_uses_active_od_calibration_without_estimator"
 
     monkeypatch.setattr(
-        "pioreactor.automations.dosing.turbidostat.load_active_estimator",
+        "pioreactor.estimators.load_active_estimator",
         lambda device: None,
     )
     monkeypatch.setattr(
@@ -938,7 +938,7 @@ def test_turbidostat_auto_falls_back_to_normalized_od_without_active_models(monk
     experiment = "test_turbidostat_auto_falls_back_to_normalized_od_without_active_models"
 
     monkeypatch.setattr(
-        "pioreactor.automations.dosing.turbidostat.load_active_estimator",
+        "pioreactor.estimators.load_active_estimator",
         lambda device: None,
     )
     monkeypatch.setattr(

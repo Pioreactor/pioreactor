@@ -42,6 +42,7 @@ def external_source(monkeypatch: pytest.MonkeyPatch) -> Iterator[MagicMock]:
     import pioreactor.calibrations as calibrations
 
     device = MagicMock()
+    device.acquisition = "continuous"
     device.outputs = {"1": REFLECTANCE}
     device.read.return_value = _readings(7.4e-7)
     register_od_device("test_probe", lambda options, logger: device)
@@ -108,7 +109,7 @@ def test_develop_od_payload_decodes_with_integer_calibration_flag(calibrated: in
     published = decode(encode(reading))
     assert type(published["calibrated"]) is int
     assert published["calibrated"] == calibrated
-    assert set(published) == {"timestamp", "od", "channel", "angle", "calibrated"}
+    assert set(published) == {"timestamp", "od", "channel", "angle", "calibrated", "signal"}
 
 
 @pytest.mark.parametrize("calibrated", [2, -1, True, False])
@@ -360,7 +361,7 @@ def test_dodging_is_disabled_for_external_source(external_source: MagicMock) -> 
 def test_external_source_ignores_photodiode_fusion(external_source: MagicMock) -> None:
     from pioreactor.background_jobs.growth_rate_calculating import _should_use_fused_od
 
-    assert not _should_use_fused_od(get_unit_name())
+    assert not _should_use_fused_od()
 
 
 def test_hardware_layering_keeps_aux_but_replaces_pd_requirements(
@@ -393,8 +394,8 @@ def test_unknown_source_never_falls_back_to_adc(monkeypatch: pytest.MonkeyPatch)
         create_od_device(hardware.ODHardwareConfig(driver="missing"), MagicMock())
 
 
-@pytest.mark.parametrize("angle", ["0", "90", "180"])
-def test_sensor_geometry_round_trips_through_existing_od_table(angle: pt.ObservationAngle) -> None:
+@pytest.mark.parametrize("angle", [None, "0", "90", "180"])
+def test_sensor_geometry_round_trips_through_existing_od_table(angle: pt.ObservationAngle | None) -> None:
     import sqlite3
     from pioreactor.background_jobs.leader.mqtt_to_db_streaming import parse_od
     from pioreactor.background_jobs.leader.mqtt_to_db_streaming import parse_raw_od
@@ -416,13 +417,14 @@ def test_sensor_geometry_round_trips_through_existing_od_table(angle: pt.Observa
         ("raw_od_readings", parse_raw_od, "raw_od1"),
     ]:
         row = parse(f"pioreactor/unit/experiment/od_reading/{topic}", encode(reading))
-        assert row["angle"] == int(angle)
+        expected = -1 if angle is None else int(angle)
+        assert row["angle"] == expected
         columns = ",".join(row)
         connection.execute(
             f"INSERT INTO {table} ({columns}) VALUES ({','.join('?' for _ in row)})", tuple(row.values())
         )
         stored = connection.execute(f"SELECT angle,od_reading FROM {table}").fetchone()
-        assert stored == (int(angle), 7.45279e-7)
+        assert stored == (expected, 7.45279e-7)
     connection.close()
 
 
@@ -456,6 +458,7 @@ def test_external_geometry_survives_publication_and_averaging(
         assert decoded.ods["1"].angle == signal.angle
         assert decoded.ods["1"].calibrated == int(signal.calibrated)
         averaged = average_over_od_readings(decoded, decoded).ods["1"]
+        assert averaged.signal == signal.name
         assert averaged.angle == signal.angle
         assert averaged.calibrated == int(signal.calibrated)
 
@@ -734,9 +737,7 @@ def test_turbidostat_auto_follows_external_device_calibration(
         lambda pump_devices: None,
     )
     # A fused estimator left over from the photodiodes must not capture the probe's unit.
-    monkeypatch.setattr(
-        "pioreactor.automations.dosing.turbidostat.load_active_estimator", lambda device: object()
-    )
+    monkeypatch.setattr("pioreactor.estimators.load_active_estimator", lambda device: object())
     monkeypatch.setattr(
         "pioreactor.automations.dosing.turbidostat.load_active_calibration", load_active_calibration
     )
@@ -752,3 +753,49 @@ def test_turbidostat_auto_follows_external_device_calibration(
         assert algo._od_channel == "1"
     # Only this driver's signals are considered.
     assert requested == ["od_test_probe_reflectance"]
+
+
+def test_scheduled_pair_uses_named_inputs(external_source: MagicMock) -> None:
+    from pioreactor.background_jobs.growth_rate_calculating import _should_use_fused_od
+    from pioreactor.automations.dosing.turbidostat import Turbidostat
+    from pioreactor.od_devices import od_is_scheduled
+    from pioreactor.pubsub import subscribe
+
+    external_source.acquisition = "scheduled"
+    external_source.outputs = {
+        "1": ODSignal(name="ir_a", angle="90", scale="ratio"),
+        "2": ODSignal(name="ir_b", scale="ratio"),
+    }
+    external_source.read.return_value = _readings(0.2, 0.6)
+    estimator = MagicMock(scales={"ir_b": "ratio", "ir_a": "ratio"}, return_value=0.4)
+    register_od_device(
+        "test_probe", lambda options, logger: external_source, load_estimator=lambda: estimator
+    )
+    with start_od_reading(unit=get_unit_name(), experiment="pair", interval=None) as job:
+        assert od_is_scheduled()
+        assert job.first_od_obs_time is None
+        assert _should_use_fused_od()
+        assert Turbidostat._resolve_biomass_signal(Turbidostat.__new__(Turbidostat), "auto") == "od_fused"
+        batch = job.record()
+        assert batch is not None and job.first_od_obs_time is not None
+        assert batch.ods["1"].signal == "ir_a"
+        assert batch.ods["2"].signal == "ir_b" and batch.ods["2"].angle is None
+        estimator.assert_called_once_with({"ir_a": 0.2, "ir_b": 0.6})
+        assert job.od_fused == structs.ODFused(od_fused=0.4, timestamp=batch.timestamp)
+        root = f"pioreactor/{get_unit_name()}/pair/od_reading"
+        for topic, expected in [("ods", batch), ("od_fused", job.od_fused)]:
+            message = subscribe(f"{root}/{topic}", timeout=2)
+            assert message is not None
+            assert decode(message.payload, type=type(expected)) == expected
+        external_source.outputs["2"] = ODSignal(name="ir_b", scale="changed")
+        assert job.record() is not None and job.od_fused is None
+        assert not _should_use_fused_od()
+        estimator.assert_called_once()
+
+
+def test_incomplete_batch_is_rejected(external_source: MagicMock) -> None:
+    external_source.outputs = {"1": REFLECTANCE, "2": FLUORESCENCE}
+    with start_od_reading(unit=get_unit_name(), experiment="partial", interval=None) as job:
+        with pytest.raises(ValueError, match="omitted channels"):
+            job.record()
+        assert job.ods is None and job.od1 is None

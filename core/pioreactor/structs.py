@@ -187,8 +187,8 @@ class ODSignal(Struct, frozen=True, forbid_unknown_fields=True):
     """
 
     name: str
-    angle: pt.ObservationAngle
     scale: str
+    angle: pt.ObservationAngle | None = None
     calibrated: bool = False
 
 
@@ -220,8 +220,9 @@ class ODReading(JSONPrintedStruct):
     timestamp: t.Annotated[datetime, Meta(tz=True)]
     od: float
     channel: pt.PdChannel
-    angle: pt.ObservationAngle
+    angle: pt.ObservationAngle | None
     calibrated: t.Literal[0, 1]
+    signal: str | None = None
 
 
 class ODReadings(JSONPrintedStruct):

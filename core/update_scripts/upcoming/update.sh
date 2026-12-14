@@ -14,12 +14,20 @@ LEADER_HOSTNAME=$(sudo -u pioreactor -i pio config get cluster.topology leader_h
 if [ "$HOSTNAME" = "$LEADER_HOSTNAME" ]; then
     DATABASE=$(sudo -u pioreactor -i pio config get storage database)
     test -f "$DATABASE"
-    # SQLite has no ADD COLUMN IF NOT EXISTS. Leave historical geometry unknown.
-    HAS_ANGLE=$(sudo -u pioreactor -i sqlite3 "$DATABASE" "SELECT count(*) FROM pragma_table_info('raw_od_readings') WHERE name='angle';")
-    if [ "$HAS_ANGLE" = "0" ]; then
-        sudo -u pioreactor -i sqlite3 -bail -cmd '.timeout 60000' "$DATABASE" \
-            'ALTER TABLE raw_od_readings ADD COLUMN angle INTEGER;'
-    fi
+    sudo -u pioreactor -i python3 - "$DATABASE" <<'PYTHON'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1], timeout=60) as db:
+    db.execute("BEGIN IMMEDIATE")
+    # Keep od_readings.angle NOT NULL. These additions leave historical rows untouched.
+    for table in ("od_readings", "raw_od_readings"):
+        columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+        if table == "raw_od_readings" and "angle" not in columns:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN angle INTEGER")
+        if "signal" not in columns:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN signal TEXT")
+PYTHON
     chown pioreactor:www-data "$DATABASE"
 fi
 

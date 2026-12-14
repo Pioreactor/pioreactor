@@ -202,7 +202,8 @@ def parse_od(topic: str, payload: pt.MQTTMessagePayload) -> ParsedSqliteRow:
         "pioreactor_unit": metadata.pioreactor_unit,
         "timestamp": od_reading.timestamp,
         "od_reading": od_reading.od,
-        "angle": int(od_reading.angle),
+        "angle": int(od_reading.angle) if od_reading.angle is not None else -1,
+        "signal": od_reading.signal,
         "channel": int(od_reading.channel),
     }
 
@@ -219,17 +220,8 @@ def parse_od_fused(topic: str, payload: pt.MQTTMessagePayload) -> ParsedSqliteRo
 
 
 def parse_raw_od(topic: str, payload: pt.MQTTMessagePayload) -> ParsedSqliteRow:
-    metadata = produce_metadata(topic)
-    # Raw readings share the published ODReading shape; older photodiode payloads carry extra fields.
-    od_reading = msgspec_loads(payload, type=structs.ODReading)
-    return {
-        "experiment": metadata.experiment,
-        "pioreactor_unit": metadata.pioreactor_unit,
-        "timestamp": od_reading.timestamp,
-        "od_reading": od_reading.od,
-        "channel": int(od_reading.channel),
-        "angle": int(od_reading.angle),
-    }
+    # Raw and primary observations have the same storage representation.
+    return parse_od(topic, payload)
 
 
 def parse_od_filtered(topic: str, payload: pt.MQTTMessagePayload) -> ParsedSqliteRow:

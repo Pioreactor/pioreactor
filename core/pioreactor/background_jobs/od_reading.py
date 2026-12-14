@@ -2,7 +2,7 @@
 """
 Continuously take an optical density reading (more accurately: a turbidity reading, which is a proxy for OD).
 
-Internally, the ODReader runs a function every `interval` seconds. The function
+ODReader schedules one device read every `interval` seconds. For built-in photodiodes this
  1. turns off all non-IR LEDs
  2. turns on the IR LED
  3. calls ADCReader to read channels from the ADC.
@@ -67,7 +67,7 @@ blank values (or no-op)"]
 ```
 
 
-In the ODReader class, we publish the `first_od_obs_time` to MQTT so other jobs can read it and
+For scheduled devices we publish `first_od_obs_time` to MQTT so other jobs can read it and
 make decisions. For example, if a bubbler/visible light LED is active, it should time itself
 s.t. it is _not_ running when an turbidity measurement is about to occur. See BackgroundJobWithDodging class.
 
@@ -87,6 +87,7 @@ from time import sleep
 from time import time
 from typing import Callable
 from typing import cast
+from typing import Literal
 from typing import Protocol
 from typing import Self
 from typing import TYPE_CHECKING
@@ -104,8 +105,10 @@ from pioreactor.background_jobs.base import LoggerMixin
 from pioreactor.config import config
 from pioreactor.logging import create_logger
 from pioreactor.od_devices import create_od_device
+from pioreactor.od_devices import load_joint_estimator
 from pioreactor.od_devices import od_calibration_device
 from pioreactor.od_devices import ODDevice
+from pioreactor.od_devices import ODJointEstimator
 from pioreactor.od_devices import PHOTODIODE_DRIVER
 from pioreactor.pubsub import Client
 from pioreactor.pubsub import publish
@@ -174,6 +177,7 @@ def average_over_od_readings(*multiple_od_readings: structs.ODReadings) -> struc
             channel=channel,
             od=mean,
             angle=original.angle,
+            signal=original.signal,
             calibrated=original.calibrated,
         )
     return structs.ODReadings(timestamp=timestamp, ods=averaged)
@@ -1114,6 +1118,7 @@ def _od_reading(
         od=value,
         channel=channel,
         angle=signal.angle,
+        signal=signal.name,
         calibrated=1 if calibrated else 0,
     )
 
@@ -1146,14 +1151,6 @@ def load_active_od_calibrations(
         if calibration is not None:
             calibrations.append(calibration)
     return calibrations
-
-
-class EstimatorTransformerProtocol(Protocol):
-    estimator: structs.ODFusionEstimator | None
-
-    def hydrate_estimator(self, estimator: structs.ODFusionEstimator | None) -> None: ...
-
-    def __call__(self, raw_od_readings: structs.PhotodiodeODReadings) -> structs.ODFused | None: ...
 
 
 class BlankTransformerProtocol(Protocol):
@@ -1229,53 +1226,21 @@ class CachedBlankTransformer(LoggerMixin, BlankTransformerProtocol):
         return structs.PhotodiodeODReadings(timestamp=od_readings.timestamp, ods=blank_corrected_ods)
 
 
-class NullEstimatorTransformer(LoggerMixin, EstimatorTransformerProtocol):
+class CachedEstimatorTransformer(LoggerMixin):
+    """Adapt the existing XR artifact to named OD signals."""
+
     _logger_name = "estimator_transformer"
 
-    def __init__(self) -> None:
+    def __init__(self, estimator: structs.ODFusionEstimator) -> None:
         super().__init__()
-        self.estimator: structs.ODFusionEstimator | None = None
-
-    def hydrate_estimator(self, estimator: structs.ODFusionEstimator | None) -> None:
-        return
-
-    def __call__(self, raw_od_readings: structs.PhotodiodeODReadings) -> structs.ODFused | None:
-        return None
-
-
-class CachedEstimatorTransformer(LoggerMixin, EstimatorTransformerProtocol):
-    _logger_name = "estimator_transformer"
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.estimator: structs.ODFusionEstimator | None = None
+        self.estimator = estimator
+        self.scales = {
+            str(angle): photodiode_signal_scale(estimator.ir_led_intensity) for angle in estimator.angles
+        }
         self._last_bound_warning_at: float | None = None
 
-    def hydrate_estimator(self, estimator: structs.ODFusionEstimator | None) -> None:
-        if estimator is None:
-            self.logger.debug("No estimator available for OD fusion, skipping.")
-            return
-        self.estimator = estimator
-
-    def _verify(self, raw_od_readings: structs.PhotodiodeODReadings) -> None:
-        if self.estimator is None:
-            return
-
-        for od_reading in raw_od_readings.ods.values():
-            if od_reading.ir_led_intensity != self.estimator.ir_led_intensity:
-                raise exc.EstimatorError(
-                    f"IR LED intensity {od_reading.ir_led_intensity} does not match estimator {self.estimator.ir_led_intensity} for channel {od_reading.channel}."
-                )
-
-    def __call__(self, raw_od_readings: structs.PhotodiodeODReadings) -> structs.ODFused | None:
-        if self.estimator is None:
-            return None
-
-        self._verify(raw_od_readings)
-
-        fused_inputs: dict[pt.PdAngle, float] = {
-            cast(pt.PdAngle, reading.angle): reading.od for reading in raw_od_readings.ods.values()
-        }
+    def __call__(self, values: Mapping[str, float]) -> float | None:
+        fused_inputs = {angle: values[angle] for angle in self.estimator.angles}
         try:
             od_fused_value = compute_fused_od(self.estimator, fused_inputs)
             if self._should_warn_about_bounds(od_fused_value):
@@ -1290,12 +1255,9 @@ class CachedEstimatorTransformer(LoggerMixin, EstimatorTransformerProtocol):
             self.logger.debug(f"Failed to compute fused OD: {e}", exc_info=True)
             return None
 
-        return structs.ODFused(od_fused=od_fused_value, timestamp=raw_od_readings.timestamp)
+        return od_fused_value
 
     def _should_warn_about_bounds(self, od_fused_value: float) -> bool:
-        if self.estimator is None:
-            return False
-
         lower_bound = 10**self.estimator.min_logc
         upper_bound = 10**self.estimator.max_logc
         if (od_fused_value <= lower_bound * 1.001) or (od_fused_value >= upper_bound * 0.999):
@@ -1323,16 +1285,13 @@ def resolve_ir_led_intensity(ir_led_intensity: float | None = None) -> float:
 
 
 class PhotodiodeODDevice(LoggerMixin):
-    """Host-controlled photodiode acquisition, illumination, blanking and fusion.
+    """Host-controlled photodiode illumination, sampling and blank correction."""
 
-    Implements `ODDevice`: one output per signal PD channel, named by its angle. The OD job
-    applies calibrations; fusion stays here because it combines this device's angles.
-    """
+    acquisition: Literal["scheduled"] = "scheduled"
 
     # Borrowed from ODReader before start(); the job owns its lifecycle.
     pub_client: Client
     raw_readings: structs.PhotodiodeODReadings | None = None
-    od_fused: structs.ODFused | None = None
 
     job_name = "od_reading"
 
@@ -1345,7 +1304,6 @@ class PhotodiodeODDevice(LoggerMixin):
         experiment: pt.Experiment,
         ir_led_reference_tracker: IrLedReferenceTracker | None = None,
         blank_transformer: BlankTransformerProtocol | None = None,
-        estimator_transformer: EstimatorTransformerProtocol | None = None,
         ir_led_intensity: float | None = None,
     ) -> None:
         self.unit = unit
@@ -1376,26 +1334,12 @@ class PhotodiodeODDevice(LoggerMixin):
         else:
             self.blank_transformer = blank_transformer  # type: ignore
 
-        if estimator_transformer is None:
-            self.logger.debug("Not using any estimator.")
-            self.estimator_transformer = NullEstimatorTransformer()
-        else:
-            self.estimator_transformer = estimator_transformer  # type: ignore
-
         self.adc_reader.add_external_logger(self.logger)
         self.blank_transformer.add_external_logger(self.logger)
         self.ir_led_reference_transformer.add_external_logger(self.logger)
-        self.estimator_transformer.add_external_logger(self.logger)
 
         self.channel_angle_map = channel_angle_map
         self.blank_transformer.hydrate(experiment)
-
-        estimator_status = "none"
-        if isinstance(self.estimator_transformer, CachedEstimatorTransformer):
-            if self.estimator_transformer.estimator is not None:
-                estimator_status = self.estimator_transformer.estimator.estimator_name
-
-        self.logger.debug(f"OD setup: estimator={estimator_status}.")
 
         self.ir_channel: pt.LedChannel = self._get_ir_led_channel_from_configuration()
 
@@ -1570,11 +1514,6 @@ class PhotodiodeODDevice(LoggerMixin):
                 self.stop_ir_led(lock_owner)
 
         self.raw_readings = raw_od_readings
-        try:
-            self.od_fused = self.estimator_transformer(raw_od_readings)
-        except (exc.CalibrationError, exc.EstimatorError) as error:
-            self.logger.error(f"Error in estimator transformer: {error}")
-            self.od_fused = None
         return structs.ODDeviceReadings(
             timestamp=raw_od_readings.timestamp,
             values={channel: reading.od for channel, reading in raw_od_readings.ods.items()},
@@ -1613,7 +1552,11 @@ class ODReader[DeviceT: ODDevice](BackgroundJob):
         "raw_od4": {"datatype": "ODReading", "settable": False, "retain": False},
         "source": {"datatype": "string", "settable": False},
         "acquisition": {"datatype": "string", "settable": False},
+        "has_estimator": {"datatype": "boolean", "settable": False},
+        "od_fused": {"datatype": "ODFused", "settable": False},
     }
+    first_od_obs_time: float | None = None
+    od_fused: structs.ODFused | None = None
     ods: structs.ODReadings | None = None
     record_timer: timing.RepeatedTimer
 
@@ -1628,6 +1571,7 @@ class ODReader[DeviceT: ODDevice](BackgroundJob):
         interval: float | None,
         driver: str,
         calibration: CalibrationChoice = True,
+        estimator: ODJointEstimator | None = None,
     ) -> None:
         super().__init__(unit=unit, experiment=experiment)
         self._lock = threading.RLock()
@@ -1643,6 +1587,26 @@ class ODReader[DeviceT: ODDevice](BackgroundJob):
         self.post_read_callbacks = self._prepare_post_callbacks()
         # Outputs are declared at construction, so a calibration mismatch fails before acquisition starts.
         self.hydrate_calibrations(calibration)
+        self.acquisition = self.device.acquisition
+        if self.acquisition not in ("scheduled", "continuous"):
+            raise ValueError(f"Unknown OD acquisition mode {self.acquisition!r}.")
+        if self.acquisition == "scheduled":
+            self.add_to_published_settings("first_od_obs_time", {"datatype": "float", "settable": False})
+        self.estimator = estimator
+        if driver != PHOTODIODE_DRIVER:
+            try:
+                self.estimator = load_joint_estimator(driver)
+            except Exception as error:
+                self.logger.warning(
+                    f"Unable to load OD estimator for `{driver}`: {error}. Skipping od_fused."
+                )
+        if isinstance(self.estimator, CachedEstimatorTransformer):
+            self.estimator.add_external_logger(self.logger)
+        self.has_estimator = self._matches_estimator(self.device.outputs)
+        if self.estimator is not None and not self.has_estimator:
+            self.logger.warning(
+                "OD estimator inputs or scales do not match device outputs. Skipping od_fused."
+            )
         self.initialize_device()
         self.set_interval(interval)
 
@@ -1697,6 +1661,8 @@ class ODReader[DeviceT: ODDevice](BackgroundJob):
         with self._lock:
             if self.device is None or self.state in (self.SLEEPING, self.DISCONNECTED, self.LOST):
                 return None
+            if self.acquisition == "scheduled" and self.first_od_obs_time is None:
+                self.first_od_obs_time = time()
             self.before_read()
             readings = None
             try:
@@ -1712,16 +1678,49 @@ class ODReader[DeviceT: ODDevice](BackgroundJob):
                 if readings is not None:
                     self._unblock_internal_event()
 
+    def _matches_estimator(self, outputs: Mapping[pt.PdChannel, structs.ODSignal]) -> bool:
+        if self.estimator is None:
+            return False
+        expected = self.estimator.scales
+        inputs = [signal for signal in outputs.values() if signal.name in expected]
+        return (
+            bool(expected)
+            and len(inputs) == len(expected)
+            and {signal.name: signal.scale for signal in inputs} == expected
+        )
+
+    def _estimate(
+        self, readings: structs.ODDeviceReadings, outputs: Mapping[pt.PdChannel, structs.ODSignal]
+    ) -> structs.ODFused | None:
+        if self.estimator is None or not self.has_estimator:
+            return None
+        values = {
+            signal.name: readings.values[channel]
+            for channel, signal in outputs.items()
+            if signal.name in self.estimator.scales
+        }
+        try:
+            value = self.estimator(values)
+            if value is not None and math.isfinite(value):
+                return structs.ODFused(od_fused=value, timestamp=readings.timestamp)
+        except (exc.CalibrationError, exc.EstimatorError) as error:
+            self.logger.error(f"Error in OD estimator: {error}")
+        return None
+
     def _acquire_readings(self) -> structs.ODReadings | None:
         device_readings = self.device.read()
         if device_readings is None:
             return None
         outputs = self.device.outputs
+        if missing := outputs.keys() - device_readings.values.keys():
+            raise ValueError(f"OD device omitted channels {sorted(missing)}.")
         try:
             published, raw = self.calibration_transformer(device_readings, outputs)
         except exc.CalibrationError as error:
             # Consumers must not keep observing the previous batch's calibrated values.
             self.ods = None
+            if self.od_fused is not None:
+                self.od_fused = None
             for channel, value in device_readings.values.items():
                 setattr(self, f"od{channel}", None)
                 if channel in self.calibration_transformer.models:
@@ -1729,6 +1728,15 @@ class ODReader[DeviceT: ODDevice](BackgroundJob):
                     setattr(self, f"raw_od{channel}", raw_reading)
             self.logger.error(f"Error in calibration transformer: {error}")
             raise
+        if self.estimator is not None:
+            matches = self._matches_estimator(outputs)
+            if self.has_estimator != matches:
+                self.has_estimator = matches
+                if not matches:
+                    self.logger.warning("OD estimator inputs or scales changed. Skipping od_fused.")
+            fused = self._estimate(device_readings, outputs)
+            if fused is not None or self.od_fused is not None:
+                self.od_fused = fused
         for channel, raw_reading in raw.items():
             setattr(self, f"raw_od{channel}", raw_reading)
         return structs.ODReadings(timestamp=device_readings.timestamp, ods=published)
@@ -1820,30 +1828,22 @@ class ODReader[DeviceT: ODDevice](BackgroundJob):
 
 
 class ExternalODReader(ODReader[ODDevice]):
-    """A plugin device that acquires on its own; the job polls for its latest reading."""
+    """A plugin device with either scheduled or continuous acquisition."""
 
     def initialize_device(self) -> None:
-        self.acquisition = "continuous"
         self.device.start()
 
 
 class PhotodiodeODReader(ODReader[PhotodiodeODDevice]):
     """Photodiode settings and diagnostics around the shared OD job lifecycle."""
 
-    first_od_obs_time: float | None = None
-    od_fused: structs.ODFused | None = None
-
     photodiode_settings: dict[str, pt.PublishableSetting] = {
         "ir_led_intensity": {"datatype": "float", "settable": True, "unit": "%"},
         "relative_intensity_of_ir_led": {"datatype": "json", "settable": False, "retain": False},
-        # below are used if a sensor fusion is used
-        "od_fused": {"datatype": "ODFused", "settable": False},
     }
 
     def initialize_device(self) -> None:
         self.device.pub_client = self.pub_client
-        self.acquisition = "scheduled"
-        self.add_to_published_settings("first_od_obs_time", {"datatype": "float", "settable": False})
         for name, settings in self.photodiode_settings.items():
             self.add_to_published_settings(name, settings)
         self.device.start()
@@ -1856,8 +1856,11 @@ class PhotodiodeODReader(ODReader[PhotodiodeODDevice]):
         experiment: str,
         interval: float | None,
         calibration: CalibrationChoice = True,
+        estimator: ODJointEstimator | None = None,
     ) -> None:
-        super().__init__(device_factory, unit, experiment, interval, PHOTODIODE_DRIVER, calibration)
+        super().__init__(
+            device_factory, unit, experiment, interval, PHOTODIODE_DRIVER, calibration, estimator
+        )
 
     def set_interval(self, interval: float | None) -> None:
         if interval is not None and (not math.isfinite(interval) or interval <= 0):
@@ -1865,20 +1868,9 @@ class PhotodiodeODReader(ODReader[PhotodiodeODDevice]):
         self.device.set_interval(interval)
         super().set_interval(interval)
 
-    def before_read(self) -> None:
-        if self.first_od_obs_time is None:
-            self.first_od_obs_time = time()
-        super().before_read()
-
     def after_read(self, readings: structs.ODReadings | None) -> None:
         super().after_read(readings)
         self._log_relative_intensity_of_ir_led()
-
-    def _acquire_readings(self) -> structs.ODReadings | None:
-        readings = super()._acquire_readings()
-        if self.device.od_fused is not None or self.od_fused is not None:
-            self.od_fused = self.device.od_fused
-        return readings
 
     def set_ir_led_intensity(self, value: float) -> None:
         self.device.ir_led_intensity = value
@@ -2098,16 +2090,13 @@ def start_photodiode_od_reading(
         )
         estimator_to_use = None
 
-    estimator_transformer: EstimatorTransformerProtocol
-    if estimator_to_use is not None:
-        estimator_transformer = CachedEstimatorTransformer()
-        estimator_transformer.hydrate_estimator(estimator_to_use)
-    else:
-        estimator_transformer = NullEstimatorTransformer()
+    estimator_transformer = (
+        CachedEstimatorTransformer(estimator_to_use) if estimator_to_use is not None else None
+    )
 
     # Invariant: per-experiment OD blank correction is a raw-signal mode and is never
     # combined with calibrations or fused estimators.
-    if blank_transformer.od_blank is not None and (preflight.models or estimator_transformer.estimator):
+    if blank_transformer.od_blank is not None and (preflight.models or estimator_transformer):
         message = f"Per-experiment OD blank correction exists for experiment {experiment!r} and is incompatible with OD calibrations and fused estimators."
         create_logger("od_reading", unit=unit, experiment=experiment).error(message)
         raise ValueError(message)
@@ -2131,13 +2120,13 @@ def start_photodiode_od_reading(
             ),
             ir_led_reference_tracker=ir_led_reference_tracker,
             blank_transformer=blank_transformer,
-            estimator_transformer=estimator_transformer,
             ir_led_intensity=intensity,
         ),
         unit=unit,
         experiment=experiment,
         interval=interval,
         calibration=calibrations,
+        estimator=estimator_transformer,
     )
 
 

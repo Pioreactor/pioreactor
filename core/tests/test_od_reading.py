@@ -24,7 +24,6 @@ from pioreactor.background_jobs.od_reading import average_over_raw_pd_readings
 from pioreactor.background_jobs.od_reading import CachedBlankTransformer
 from pioreactor.background_jobs.od_reading import CachedEstimatorTransformer
 from pioreactor.background_jobs.od_reading import click_od_reading
-from pioreactor.background_jobs.od_reading import NullEstimatorTransformer
 from pioreactor.background_jobs.od_reading import ODCalibrationTransformer
 from pioreactor.background_jobs.od_reading import ODReader
 from pioreactor.background_jobs.od_reading import photodiode_signal_scale
@@ -268,82 +267,36 @@ def test_sin_regression_estimator_is_consistent() -> None:
     assert phi_ == pytest.approx(phi, rel=2.5e-2, abs=0.1)
 
 
-def test_fused_od_updates_with_estimator() -> None:
+@pytest.mark.parametrize("missing", [False, True])
+def test_fused_od_updates_with_estimator(monkeypatch: pytest.MonkeyPatch, missing: bool) -> None:
     estimator = _build_fusion_estimator()
-    readings_by_angle = _build_readings_for_concentration(0.2)
-    raw_readings = _build_od_readings(readings_by_angle)
-    expected = compute_fused_od(estimator, readings_by_angle)
-    assert isinstance(expected, float)
-    estimator_transformer = CachedEstimatorTransformer()
-    estimator_transformer.hydrate_estimator(estimator)
-    channel_angle_map: dict[pt.PdChannel, pt.PdAngle] = {"1": "45", "2": "90", "3": "135"}
-
-    with PhotodiodeODReader(
-        lambda: PhotodiodeODDevice(
-            channel_angle_map,
-            interval=None,
-            unit=get_unit_name(),
-            experiment="test_fused_od_updates_with_estimator",
-            adc_reader=ADCReader(channels=list(channel_angle_map.keys()), fake_data=True, dynamic_gain=False),
-            estimator_transformer=estimator_transformer,
-        ),
-        unit=get_unit_name(),
+    readings = _build_readings_for_concentration(0.2)
+    if missing:
+        readings.pop("90")
+    raw = _build_od_readings(readings)
+    channels = {channel: reading.angle for channel, reading in raw.ods.items()}
+    with start_photodiode_od_reading(
+        channels,
+        interval=None,
+        fake_data=True,
         experiment="test_fused_od_updates_with_estimator",
-        interval=None,
+        ir_led_intensity=80.0,
+        estimator=estimator,
+        calibration=False,
     ) as reader:
-        fused_od = reader.device.estimator_transformer(raw_readings)
-        if fused_od is not None:
-            reader.od_fused = fused_od
-        assert reader.od_fused is not None
-        assert reader.od_fused.od_fused == pytest.approx(expected)
-
-
-def test_fused_od_skips_when_angle_missing() -> None:
-    estimator = _build_fusion_estimator()
-    readings_by_angle = _build_readings_for_concentration(0.2)
-    readings_by_angle.pop("90")
-    raw_readings = _build_od_readings(readings_by_angle)
-    estimator_transformer = CachedEstimatorTransformer()
-    estimator_transformer.hydrate_estimator(estimator)
-    channel_angle_map: dict[pt.PdChannel, pt.PdAngle] = {"1": "45", "2": "90", "3": "135"}
-
-    with PhotodiodeODReader(
-        lambda: PhotodiodeODDevice(
-            channel_angle_map,
-            interval=None,
-            unit=get_unit_name(),
-            experiment="test_fused_od_skips_when_angle_missing",
-            adc_reader=ADCReader(channels=list(channel_angle_map.keys()), fake_data=True, dynamic_gain=False),
-            estimator_transformer=estimator_transformer,
-        ),
-        unit=get_unit_name(),
-        experiment="test_fused_od_skips_when_angle_missing",
-        interval=None,
-    ) as reader:
-        fused_od = reader.device.estimator_transformer(raw_readings)
-        if fused_od is not None:
-            reader.od_fused = fused_od
-        assert reader.od_fused is None
-
-
-def test_fused_od_errors_when_ir_led_intensity_differs_from_estimator() -> None:
-    estimator = _build_fusion_estimator()
-    readings_by_angle = _build_readings_for_concentration(0.2)
-    raw_readings = _build_od_readings(readings_by_angle)
-    estimator_transformer = CachedEstimatorTransformer()
-    estimator_transformer.hydrate_estimator(estimator)
-
-    for reading in raw_readings.ods.values():
-        reading.ir_led_intensity = 70.0
-
-    with pytest.raises((exc.CalibrationError, exc.EstimatorError), match="IR LED intensity"):
-        estimator_transformer(raw_readings)
+        monkeypatch.setattr(reader.device, "_read_from_adc", lambda: raw)
+        assert reader.record() is not None
+        if missing:
+            assert reader.od_fused is None
+        else:
+            assert reader.od_fused is not None
+            assert reader.od_fused.timestamp == raw.timestamp
+            assert reader.od_fused.od_fused == pytest.approx(compute_fused_od(estimator, readings))
 
 
 def test_record_handles_estimator_ir_led_intensity_mismatch() -> None:
     estimator = _build_fusion_estimator()
-    estimator_transformer = CachedEstimatorTransformer()
-    estimator_transformer.hydrate_estimator(estimator)
+    estimator_transformer = CachedEstimatorTransformer(estimator)
     channel_angle_map: dict[pt.PdChannel, pt.PdAngle] = {"1": "45", "2": "90", "3": "135"}
 
     with PhotodiodeODReader(
@@ -353,8 +306,9 @@ def test_record_handles_estimator_ir_led_intensity_mismatch() -> None:
             unit=get_unit_name(),
             experiment="test_record_handles_estimator_ir_led_intensity_mismatch",
             adc_reader=ADCReader(channels=list(channel_angle_map.keys()), fake_data=True, dynamic_gain=False),
-            estimator_transformer=estimator_transformer,
+            ir_led_intensity=80.0,
         ),
+        estimator=estimator_transformer,
         unit=get_unit_name(),
         experiment="test_record_handles_estimator_ir_led_intensity_mismatch",
         interval=None,
@@ -1688,7 +1642,7 @@ def test_estimator_intensity_mismatch_skips_od_fused_but_starts(
             estimator=True if active else estimator,
             ir_led_intensity=intensity_override,
         ) as od:
-            assert od.device.estimator_transformer.estimator is None
+            assert od.estimator is None
             assert od.record() is not None
 
 
@@ -1715,7 +1669,7 @@ def test_unreadable_active_estimator_skips_od_fused_but_starts(
             calibration=False,
             estimator=True,
         ) as od:
-            assert od.device.estimator_transformer.estimator is None
+            assert od.estimator is None
             assert od.record() is not None
     finally:
         with local_persistent_storage("active_estimators") as c:
@@ -2584,9 +2538,24 @@ def test_raw_and_calibrated_data_is_published_if_calibration_is_used() -> None:
         assert od_job.od2.calibrated == 1
         assert od_job.raw_od2.calibrated == 0
         assert od_job.raw_od2.angle == "90"
+        assert od_job.raw_od2.signal == od_job.od2.signal == "90"
         assert od_job.raw_od2.od != od_job.od2.od
-        assert set(decode(encode(od_job.od2))) == {"timestamp", "od", "channel", "angle", "calibrated"}
-        assert set(decode(encode(od_job.raw_od2))) == {"timestamp", "od", "channel", "angle", "calibrated"}
+        assert set(decode(encode(od_job.od2))) == {
+            "timestamp",
+            "od",
+            "channel",
+            "angle",
+            "calibrated",
+            "signal",
+        }
+        assert set(decode(encode(od_job.raw_od2))) == {
+            "timestamp",
+            "od",
+            "channel",
+            "angle",
+            "calibrated",
+            "signal",
+        }
 
     # if no calibration is used:
     with start_photodiode_od_reading(
@@ -2870,16 +2839,13 @@ def test_fused_od_is_cleared_when_estimator_returns_none(monkeypatch) -> None:
     raw_reading = _build_od_readings({"45": 0.5})
     monkeypatch.setattr("pioreactor.background_jobs.od_reading.random.random", lambda: 1.0)
 
-    class FlakyEstimatorTransformer(NullEstimatorTransformer):
-        def __init__(self) -> None:
-            super().__init__()
-            self.calls = 0
+    class FlakyEstimatorTransformer:
+        calls = 0
+        scales = {"45": photodiode_signal_scale(80.0)}
 
-        def __call__(self, raw_od_readings: structs.PhotodiodeODReadings) -> structs.ODFused | None:
+        def __call__(self, values: dict[str, float]) -> float | None:
             self.calls += 1
-            if self.calls == 1:
-                return structs.ODFused(od_fused=0.5, timestamp=raw_od_readings.timestamp)
-            return None
+            return 0.5 if self.calls == 1 else None
 
     with start_photodiode_od_reading(
         make_channels("45", "REF"),
@@ -2890,7 +2856,9 @@ def test_fused_od_is_cleared_when_estimator_returns_none(monkeypatch) -> None:
         estimator=False,
     ) as od_job:
         monkeypatch.setattr(od_job.device, "_read_from_adc", lambda: raw_reading)
-        od_job.device.estimator_transformer = FlakyEstimatorTransformer()
+        od_job.set_ir_led_intensity(80.0)
+        od_job.estimator = FlakyEstimatorTransformer()
+        od_job.has_estimator = True
         published_od_fused_values: list[structs.ODFused | None] = []
         original_publish_setting = od_job._publish_setting
 

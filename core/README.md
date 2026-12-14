@@ -38,7 +38,7 @@ ODSignal(name="reflectance", angle="0", scale="unfiltered reflectance / optical 
 ```
 
 - `name` identifies the quantity. Photodiode outputs are named by angle (`"90"`).
-- `angle` is the observation geometry: 0°, 45°, 90°, 135° or 180°.
+- `angle` is optional. Use 0°, 45°, 90°, 135° or 180° when the geometry is known.
 - `scale` says what the numbers mean. It must change whenever the same `name`'s
   numbers change meaning: gain, LED intensity, firmware API, units. Photodiode
   scales record the IR LED intensity.
@@ -61,7 +61,7 @@ from pioreactor.structs import ODDeviceReadings
 ODDeviceReadings(timestamp=acquisition_time, values={"1": value})
 ```
 
-The timestamp is timezone-aware and values are finite. Optical-output correction
+Every batch must contain exactly the declared channels. Its timestamp is timezone-aware and values are finite. Optical-output correction
 belongs to the device; normalization by the experiment's initial reading belongs
 to Pioreactor's growth model. The device does not publish MQTT.
 
@@ -69,22 +69,44 @@ to Pioreactor's growth model. The device does not publish MQTT.
 
 `ODReader` schedules the device, applies calibrations, and publishes. All primary
 readings (`ods`, `od1`–`od4`) use one `ODReading` shape: `timestamp`, `od`,
-`channel`, `angle` and `calibrated` (`0` or `1`). A calibrated channel also
+`channel`, `signal`, `angle` and `calibrated` (`0` or `1`). A calibrated channel also
 publishes its uncalibrated value on `raw_od<channel>` in the same shape, and the
-leader stores it with its angle in `raw_od_readings`. `source` is the driver name.
+leader stores it with its signal and angle in `raw_od_readings`. `source` is the driver name.
 
 `record()` reads once; `snapshot()` waits for fresh data. Python callers normally
 use `start_od_reading(interval=5)`, which selects the hardware. `interval=None`
 leaves sampling manual. `start_photodiode_od_reading(channels, ...)` and
 `start_external_od_reading(...)` take explicit options; both accept
 `calibration=True` (active calibrations), `False` (device values), or explicit
-calibrations. `ExternalODReader` polls a plugin that acquires on its own;
-`PhotodiodeODReader` adds Eye-spy settings, scheduled acquisition and fusion.
+calibrations.
 
-`PhotodiodeODDevice` keeps Eye-spy's illumination, ADC, reference correction,
-blanking and fusion together, because fusion combines its angles and blanking
-corrects its raw voltages. Blanking, fusion calibration, OD dodging and the
-photodiode self-tests reject or skip external devices.
+The device declares its `acquisition` mode. A `"scheduled"` device measures
+during `read()`. The reader publishes `first_od_obs_time` for jobs that need to
+avoid these windows. A `"continuous"` device measures independently. Polling it
+does not define an acquisition window. TurbidVision uses continuous acquisition.
+
+`PhotodiodeODDevice` owns illumination, ADC sampling, reference correction and
+blanking. The existing blank, XR fitting and photodiode self-test workflows
+remain specific to this hardware.
+
+## Joint estimation
+
+A plugin can pass `load_estimator=` to `register_od_device`. This zero-argument
+loader returns the active `ODJointEstimator` for its driver or `None`. It can be
+called before the OD job starts and must not access hardware. The model exposes
+`scales`, a mapping of required signal names to their expected scales, and takes
+a mapping of those names to values from one acquisition. Each required name must
+identify exactly one output. The reader checks scales at startup and on each
+batch. The estimator sees device values before per-signal calibration.
+
+A finite result is published on `od_fused` with the batch timestamp. Returning
+`None` skips the estimate. Individual readings remain available either way.
+XR uses its existing estimator artifact and fitting routine.
+
+Growth and the turbidostat's `auto` mode select `od_fused` when an estimator is
+available. They prefer the running reader's `has_estimator` setting and otherwise
+check the configured driver. Selection happens at startup. Restart consumers
+after changing models or hardware.
 
 ## Calibrations
 
@@ -112,19 +134,19 @@ pio calibrations run --device od_turbidvision
 Starting a session needs no hardware; the first measurement discovers the
 device's uncalibrated outputs and their scales, and later measurements must match
 them. It saves one `ExternalODCalibration` per output, recording `driver`,
-`signal` and `signal_scale`. The turbidostat's `auto` biomass signal resolves to
+`signal` and `signal_scale`. Without a joint estimator, the turbidostat's `auto` mode selects
 `od` when one of the driver's signals is calibrated, and follows channel 1.
 
 ## Storage and charts
 
-The upcoming update adds `angle` to `raw_od_readings`. Older photodiode workers'
-`raw_od*` payloads still parse. Growth processing uses `ods`, rather than
-photodiode fusion, for external devices. When switching hardware, start a new
-experiment or clear its normalization cache; the growth model does not detect
-hardware changes.
+Upgrade the leader before workers. The upcoming migration adds `signal` to
+both OD tables and `angle` to `raw_od_readings` without rewriting historical rows.
+SQLite stores unspecified geometry as `-1` in both tables so the original
+`od_readings.angle NOT NULL` constraint stays in place. Historical raw angles
+can also be NULL. MQTT and the API use null, and CSV exports use an empty field.
+An angle of zero denotes backscatter.
+Older MQTT payloads remain readable. Live and historical charts use signal
+names, falling back to angle and then channel for older observations.
 
-OD charts use observation geometry, not the current photodiode configuration.
-The time-series API includes `angle` on each OD point; live charts use the MQTT
-reading's `angle`. Historical raw points predating the migration have
-`angle: null` and are labeled by channel. Upgrade the leader before using a
-plugin.
+When switching hardware, start a new experiment or clear the normalization
+cache. The growth model does not detect hardware changes.

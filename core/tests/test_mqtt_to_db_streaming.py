@@ -422,3 +422,13 @@ def test_parse_raw_od_preserves_geometry() -> None:
     row = m2db.parse_raw_od("pioreactor/unit/experiment/od_reading/raw/1", encode(reading))
     assert row["angle"] == 135
     assert row["od_reading"] == 0.25
+
+
+def test_named_od_without_geometry() -> None:
+    reading = structs.ODReading(
+        timestamp=current_utc_datetime(), od=0.25, angle=None, channel="2", calibrated=0, signal="ir_b"
+    )
+    for parse in (m2db.parse_od, m2db.parse_raw_od):
+        row = parse("pioreactor/unit/experiment/od_reading/od2", encode(reading))
+        assert row["angle"] == -1
+        assert row["signal"] == "ir_b"
