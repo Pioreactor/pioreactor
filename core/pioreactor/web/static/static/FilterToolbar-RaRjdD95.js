@@ -1,0 +1,1 @@
+import{kn as e}from"./mui-Bae1__bA.js";import{r as t}from"./colors-B09_cOzK.js";import{a as n}from"./ExperimentContext-H_b0tSFA.js";var r=n();function i({children:n}){return(0,r.jsx)(e,{sx:{display:`flex`,alignItems:`center`,flexWrap:`wrap`,gap:2,mb:2,"& .MuiOutlinedInput-root, & .MuiToggleButtonGroup-root":{backgroundColor:t.surface}},children:n})}export{i as t};
