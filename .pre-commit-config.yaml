@@ -49,10 +49,10 @@ repos:
         files: ^core/pioreactor/
     -   id: frontend-eslint-fix
         name: frontend eslint fix
-        entry: make frontend-lint-fix
+        entry: bash scripts/lint_frontend_files.sh
         language: system
-        pass_filenames: false
-        files: ^frontend/.*\.(js|jsx|ts|tsx)$
+        require_serial: true
+        files: ^frontend/src/.*\.(js|jsx|ts|tsx)$
 
 
 -   repo: https://github.com/asottile/reorder_python_imports
