@@ -1,1 +1,0 @@
-import{An as e,On as t}from"./mui-nPorB5iC.js";import{a as n}from"./ExperimentContext-H_b0tSFA.js";var r=n();function i({children:n}){return(0,r.jsx)(e,{sx:{display:`flex`,justifyContent:`center`,alignItems:`center`,minHeight:`10vh`,py:2,textAlign:`center`},children:(0,r.jsx)(t,{variant:`body2`,component:`p`,color:`text.secondary`,children:n})})}export{i as t};

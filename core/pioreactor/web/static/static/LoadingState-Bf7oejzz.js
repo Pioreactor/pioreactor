@@ -1,0 +1,1 @@
+import{An as e,kn as t}from"./mui-Bae1__bA.js";import{a as n}from"./ExperimentContext-H_b0tSFA.js";var r=n();function i({label:n=`Loading`}){return(0,r.jsx)(t,{sx:{display:`flex`,justifyContent:`center`,alignItems:`center`,minHeight:`10vh`,py:2},children:(0,r.jsx)(e,{size:33,"aria-label":n})})}export{i as t};
