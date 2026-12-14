@@ -11,12 +11,35 @@ from urllib.parse import urlparse
 import pytest
 from msgspec.json import encode
 from pioreactor import pubsub
+from pioreactor import types as pt
 from pioreactor.mureq import Response
-from pioreactor.pubsub import prune_retained_messages
 from pioreactor.pubsub import publish
 from pioreactor.structs import ODReadings
 from pioreactor.structs import RawODReading
 from pioreactor.utils.timing import to_datetime
+
+
+def clear_retained_test_messages() -> None:
+    topics: list[str] = []
+
+    def collect(message: pt.MQTTMessage) -> None:
+        if message.retain:
+            topics.append(message.topic)
+
+    def wait_for_broker(client: pubsub.Client) -> None:
+        receipt = client.publish("pytest/sync", qos=1)
+        receipt.wait_for_publish(timeout=5)
+        if not receipt.is_published():
+            raise TimeoutError("Timed out waiting for Mosquitto during test cleanup")
+
+    # Mosquitto queues QoS 0 retained messages before acknowledging the next
+    # publish on this connection. Wait again so deletions finish before the next test.
+    with pubsub.subscribe_and_callback(collect, "pioreactor/#", qos=0) as client:
+        wait_for_broker(client)
+        if topics:
+            for topic in topics:
+                client.publish(topic, None, retain=True)
+            wait_for_broker(client)
 
 
 def _clear_test_artifacts(test_name: str) -> None:
@@ -63,7 +86,7 @@ def _clear_test_artifacts(test_name: str) -> None:
     with local_persistent_storage("camera_settings") as cache:
         cache.empty()
 
-    prune_retained_messages("pioreactor/#")
+    clear_retained_test_messages()
 
     with JobManager() as job_manager:
         job_manager.clear()
