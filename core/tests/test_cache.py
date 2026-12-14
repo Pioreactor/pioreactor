@@ -208,3 +208,27 @@ def test_cache_transaction_rolls_back_on_error(tmp_path: Path) -> None:
     with sqlite_cache("example", db_path=db_path) as c:
         assert c["A"] == "1"
         assert "B" not in c
+
+
+def test_cleanup_only_clears_owned_tables_and_current_experiment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pioreactor.config import config
+    from tests.conftest import clear_test_caches
+
+    monkeypatch.setitem(config["storage"], "persistent_cache", str(tmp_path / "persistent.sqlite"))
+    for table in ("camera_settings", "unrelated", "current_volume_ml", "alt_media_fraction"):
+        with local_persistent_storage(table) as c:
+            c["test's name"] = 10
+            c["other"] = 20
+
+    clear_test_caches("persistent_cache", ("camera_settings", "missing"), "test's name")
+
+    with local_persistent_storage("camera_settings") as c:
+        assert list(c) == []
+    with local_persistent_storage("unrelated") as c:
+        assert c["test's name"] == 10
+    for table in ("current_volume_ml", "alt_media_fraction"):
+        with local_persistent_storage(table) as c:
+            assert "test's name" not in c
+            assert c["other"] == 20

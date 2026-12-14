@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import contextlib
 import re
+import sqlite3
 from collections.abc import Generator
 from http.client import HTTPMessage
 from unittest.mock import MagicMock
@@ -12,6 +13,7 @@ import pytest
 from msgspec.json import encode
 from pioreactor import pubsub
 from pioreactor import types as pt
+from pioreactor.config import config
 from pioreactor.mureq import Response
 from pioreactor.pubsub import publish
 from pioreactor.structs import ODReadings
@@ -42,49 +44,36 @@ def clear_retained_test_messages() -> None:
             wait_for_broker(client)
 
 
+def clear_test_caches(storage_key: str, names: tuple[str, ...], test_name: str | None = None) -> None:
+    # Caches are created lazily. Only delete from existing, explicitly named tables.
+    with contextlib.closing(sqlite3.connect(config.get("storage", storage_key), timeout=15)) as db, db:
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        for name in names:
+            if f"cache_{name}" in tables:
+                db.execute(f"DELETE FROM cache_{name}")
+        if test_name is not None:
+            for name in ("alt_media_fraction", "current_volume_ml"):
+                if f"cache_{name}" in tables:
+                    db.execute(f"DELETE FROM cache_{name} WHERE key = ?", (test_name,))
+
+
 def _clear_test_artifacts(test_name: str) -> None:
-    from pioreactor.utils import local_intermittent_storage
-    from pioreactor.utils import local_persistent_storage
     from pioreactor.utils.job_manager import JobManager
 
-    with local_intermittent_storage("pwm_dc") as cache:
-        cache.empty()
-
-    with local_intermittent_storage("led_locks") as cache:
-        cache.empty()
-
-    with local_intermittent_storage("pwm_locks") as cache:
-        cache.empty()
-
-    with local_intermittent_storage("leds") as cache:
-        cache.empty()
-
-    with local_persistent_storage("pioreactor_model") as cache:
-        cache.empty()
-
-    with local_persistent_storage("unit_active") as cache:
-        cache.empty()
-
-    with local_persistent_storage("active_calibrations") as cache:
-        cache.empty()
-
-    with local_persistent_storage("active_estimators") as cache:
-        cache.empty()
-
-    with local_persistent_storage("alt_media_fraction") as c:
-        c.pop(test_name)
-
-    with local_persistent_storage("current_volume_ml") as c:
-        c.pop(test_name)
-
-    with local_persistent_storage("bioreactor") as cache:
-        cache.empty()
-
-    with local_persistent_storage("camera_stills") as cache:
-        cache.empty()
-
-    with local_persistent_storage("camera_settings") as cache:
-        cache.empty()
+    clear_test_caches("temporary_cache", ("pwm_dc", "led_locks", "pwm_locks", "leds"))
+    clear_test_caches(
+        "persistent_cache",
+        (
+            "pioreactor_model",
+            "unit_active",
+            "active_calibrations",
+            "active_estimators",
+            "bioreactor",
+            "camera_stills",
+            "camera_settings",
+        ),
+        test_name,
+    )
 
     clear_retained_test_messages()
 
