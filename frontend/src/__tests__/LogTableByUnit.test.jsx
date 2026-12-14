@@ -382,6 +382,39 @@ describe("LogTableByUnit", () => {
     expect(await screen.findByText("visible error event")).toBeInTheDocument();
   });
 
+  test("searches on the server and keeps non-matching live logs out", async () => {
+    const subscribeToTopic = jest.fn();
+    useMQTT.mockReturnValue({ client: {}, subscribeToTopic, unsubscribeFromTopic: jest.fn() });
+
+    render(
+      <MemoryRouter>
+        <PaginatedLogsTable pioreactorUnit="unit1" experiment="exp1" relabelMap={{}} logLevel="INFO" search="dosing automation" />
+      </MemoryRouter>
+    );
+
+    await waitFor(() =>
+      expect(global.fetch).toHaveBeenCalledWith(
+        "/api/workers/unit1/experiments/exp1/logs?min_level=INFO&q=dosing%20automation",
+        expect.objectContaining({ signal: expect.any(AbortSignal) })
+      )
+    );
+    expect(await screen.findByText('No logs match "dosing automation".')).toBeInTheDocument();
+
+    const onMessage = subscribeToTopic.mock.calls.at(-1)[1];
+    const send = (message, task) =>
+      onMessage(
+        `pioreactor/unit1/exp1/logs/${task}/info`,
+        Buffer.from(JSON.stringify({ timestamp: "2026-03-23T10:00:01.000Z", message, task, level: "info" }))
+      );
+    await act(async () => {
+      send("Started stirring", "stirring");
+      send("Pump 2 stalled", "dosing_automation");
+    });
+
+    expect(await screen.findByText("Pump 2 stalled")).toBeInTheDocument();
+    expect(screen.queryByText("Started stirring")).not.toBeInTheDocument();
+  });
+
   test("shows an error until a retry successfully returns no logs", async () => {
     useMQTT.mockReturnValue({ client: null });
     let failed = true;

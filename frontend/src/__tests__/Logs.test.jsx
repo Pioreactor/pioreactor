@@ -21,7 +21,11 @@ jest.mock("../providers/ExperimentContext", () => ({
 }));
 
 jest.mock("../components/ManageExperimentMenu", () => () => null);
-jest.mock("../components/PaginatedLogsTable", () => () => null);
+const mockTableProps = jest.fn();
+jest.mock("../components/PaginatedLogsTable", () => (props) => {
+  mockTableProps(props);
+  return null;
+});
 jest.mock("../utils/config", () => ({
   getRelabelMap: jest.fn(),
 }));
@@ -63,13 +67,24 @@ describe("Logs", () => {
     jest.resetAllMocks();
   });
 
+  test("passes the search to the table once typing pauses", async () => {
+    const user = userEvent.setup();
+    renderLogs();
+
+    await user.type(screen.getByRole("textbox", { name: "Search logs" }), "pump");
+
+    await waitFor(() =>
+      expect(mockTableProps).toHaveBeenLastCalledWith(expect.objectContaining({ search: "pump" })),
+    );
+  });
+
   test("records a new event against the current unit and experiment", async () => {
     const user = userEvent.setup();
     const { rerender } = renderLogs();
 
     await waitFor(() => expect(global.fetch).toHaveBeenCalled());
-    expect(screen.getByRole("combobox", { name: "Log level" })).toBeInTheDocument();
-    expect(screen.getByRole("combobox", { name: "Pioreactor" })).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: /^Log level/ })).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: /^Pioreactor/ })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Record event" }));
     await user.click(within(screen.getByRole("dialog")).getAllByRole("combobox")[0]);
     await user.click(await screen.findByRole("option", { name: "unit-1" }));

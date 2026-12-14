@@ -247,16 +247,16 @@ Rules:
 Filters, target selectors, search, and sorting controls belong in one of these
 locations:
 
-- A sentence-style header when the controls complete a readable operational
-  heading.
-- A filter toolbar immediately below the page header.
+- A filter toolbar immediately below the page header. This is the default.
 - A section toolbar immediately above the content they affect.
+- A sentence-style header, only for a single scope selector that completes a
+  readable heading.
 
 #### Filter toolbars
 
 Use `src/components/FilterToolbar.jsx` for page-level filters and selectors
-below the page header. Experiments and Export data are reference
-implementations.
+below the page header. Experiments, Export data, Experiment logs, and System
+logs are reference implementations.
 
 - The toolbar sits on the page canvas, not inside a `Card`, so the content
   below remains the only Card.
@@ -266,15 +266,20 @@ implementations.
 - Text fields and selects use a fixed width, normally `320px` for a primary
   field such as a search or an experiment selector, with `maxWidth: "100%"`.
   Do not stretch a field to fill the row.
+- Log level options keep their level glyphs: `− Only important`,
+  `= Standard`, and `≡ Detailed`.
+- A filter that changes which rows the content shows, such as `Include other
+  experiments`, belongs in the toolbar as a labelled checkbox, not in a footer
+  beneath the content.
 - Controls sit 16px apart, wrap on narrow screens, and leave 16px before the
   content.
 
 #### Sentence-style headers
 
-Use a sentence-style header when one or more inline controls complete a
-readable operational heading. Logs, System logs, and Plugins are reference
-implementations: their `Select` controls complete the log level or Pioreactor
-scope described by the surrounding text.
+Use a sentence-style header only when a single inline control completes a
+readable operational heading. Plugins is the reference implementation: its
+`Select` completes the Pioreactor scope described by the surrounding text.
+Use a filter toolbar when a page has more than one filter.
 
 Sentence-style headers must:
 
@@ -285,9 +290,7 @@ Sentence-style headers must:
 - wrap without overflowing on narrow screens
 - omit the header divider
 
-Use a separate toolbar when a filter does not form part of a readable heading,
-or when putting several controls inline would make the heading difficult to
-scan.
+Use a filter toolbar when a filter does not form part of a readable heading.
 
 ## Entity labels and Chips
 
@@ -751,7 +754,8 @@ unrelated drift:
 | Pioreactor entity Chip | `frontend/src/components/PaginatedLogsTable.jsx` |
 | Detail metadata Chips | `frontend/src/SingleCalibrationPage.jsx`, `frontend/src/SingleEstimatorPage.jsx` |
 | Title and actions header | `frontend/src/Inventory.jsx`, `frontend/src/Pioreactors.jsx` |
-| Sentence-style header | `frontend/src/Logs.jsx`, `frontend/src/SystemLogs.jsx`, `frontend/src/Plugins.jsx` |
+| Filter toolbar | `frontend/src/Experiments.jsx`, `frontend/src/ExportData.jsx`, `frontend/src/Logs.jsx`, `frontend/src/SystemLogs.jsx` |
+| Sentence-style header | `frontend/src/Plugins.jsx` |
 | Status colors | `frontend/src/utils/color.js` |
 | App palette and canvas | `frontend/src/theme/index.js` |
 

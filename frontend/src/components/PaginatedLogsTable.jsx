@@ -15,8 +15,6 @@ import Box from '@mui/material/Box';
 import Typography from '@mui/material/Typography';
 import Table from '@mui/material/Table';
 import TableBody from '@mui/material/TableBody';
-import FormControlLabel from '@mui/material/FormControlLabel';
-import Switch from '@mui/material/Switch';
 import TableCell from '@mui/material/TableCell';
 import TableContainer from '@mui/material/TableContainer';
 import TableHead from '@mui/material/TableHead';
@@ -100,13 +98,21 @@ const LogRow = memo(function LogRow({ log, unitLabel, experiment, clusterUnits }
   );
 });
 
-function PaginatedLogTable({pioreactorUnit, experiment, relabelMap, logLevel }) {
+// Mirrors the server's `q` filter so live rows that don't match stay out of a search.
+function matchesSearch(log, search) {
+  if (!search) return true;
+  const needle = search.toLowerCase();
+  return log.message.toLowerCase().includes(needle)
+    || (log.task || "").replace(/_/g, " ").toLowerCase().includes(needle.replace(/_/g, " "));
+}
+
+function PaginatedLogTable({pioreactorUnit, experiment, relabelMap, logLevel, includeOtherExperiments = false, search = "" }) {
   const [listOfLogs, setListOfLogs] = useState([]);
   const [skip, setSkip] = useState(0); // Tracks the number of logs already loaded
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const request = useRef(null);
-  const [onlyAssignedLogs, setOnlyAssignedLogs] = useState(true);
+  const onlyAssignedLogs = !includeOtherExperiments;
   const emptyStateIllustration = useMemo(() => {
     const randomIndex = Math.floor(Math.random() * EMPTY_STATE_ILLUSTRATIONS.length);
     return EMPTY_STATE_ILLUSTRATIONS[randomIndex];
@@ -138,7 +144,8 @@ function PaginatedLogTable({pioreactorUnit, experiment, relabelMap, logLevel }) 
     setError("");
     try {
       const pagination = offset ? `skip=${offset}&` : "";
-      const response = await fetch(`${endpoint}?${pagination}min_level=${logLevel}`, { signal: controller.signal });
+      const searchParam = search ? `&q=${encodeURIComponent(search)}` : "";
+      const response = await fetch(`${endpoint}?${pagination}min_level=${logLevel}${searchParam}`, { signal: controller.signal });
       if (!response.ok) throw new Error(response.statusText);
       const logs = await response.json();
       if (controller.signal.aborted) return;
@@ -155,7 +162,7 @@ function PaginatedLogTable({pioreactorUnit, experiment, relabelMap, logLevel }) 
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
-  }, [endpoint, logLevel]);
+  }, [endpoint, logLevel, search]);
 
   useEffect(() => {
     setListOfLogs([]);
@@ -169,18 +176,20 @@ function PaginatedLogTable({pioreactorUnit, experiment, relabelMap, logLevel }) 
 
     const unit = topic.toString().split('/')[1];
     const payload = JSON.parse(message.toString());
+    const log = {
+      timestamp: dayjs.utc(payload.timestamp),
+      pioreactor_unit: unit,
+      experiment: topic.toString().split('/')[2],
+      message: String(payload.message),
+      task: payload.task,
+      level: payload.level.toUpperCase(),
+      key: `${payload.timestamp}-${unit}-${payload.level.toUpperCase()}-${String(payload.message)}-00`,
+    };
+    if (!matchesSearch(log, search)) return;
 
     setListOfLogs((currentLogs) =>
       [
-        {
-          timestamp: dayjs.utc(payload.timestamp),
-          pioreactor_unit: unit,
-          experiment: topic.toString().split('/')[2],
-          message: String(payload.message),
-          task: payload.task,
-          level: payload.level.toUpperCase(),
-          key: `${payload.timestamp}-${unit}-${payload.level.toUpperCase()}-${String(payload.message)}-00`,
-        },
+        log,
         // Never drop rows the user explicitly paged in with "Load older logs".
         ...currentLogs.slice(0, Math.max(MAX_LIVE_LOG_ROWS, skip) - 1),
       ]);
@@ -198,10 +207,6 @@ function PaginatedLogTable({pioreactorUnit, experiment, relabelMap, logLevel }) 
     };
   }, [client, experiment, logLevel, pioreactorUnit, subscribeToTopic, unsubscribeFromTopic]);
 
-
-  const handleSwitchChange = (event) => {
-    setOnlyAssignedLogs(!event.target.checked)
-  }
 
   const hasLogs = listOfLogs.length > 0;
   if (!experiment) {
@@ -243,6 +248,10 @@ function PaginatedLogTable({pioreactorUnit, experiment, relabelMap, logLevel }) 
                 </TableBody>
               </Table>
             </TableContainer>
+          ) : showEmptyState && search ? (
+            <Box sx={{ minHeight: 350, display: "grid", placeItems: "center" }}>
+              <EmptyState>No logs match "{search}".</EmptyState>
+            </Box>
           ) : showEmptyState ? (
             <Box sx={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", minHeight: "350px", gap: 2, textAlign: "center" }}>
               <Box component="img" src={emptyStateIllustration} alt="No logs illustration" sx={{ maxWidth: "350px", width: "100%", opacity: 0.8 }} />
@@ -267,12 +276,6 @@ function PaginatedLogTable({pioreactorUnit, experiment, relabelMap, logLevel }) 
             <Button onClick={() => loadLogs(skip)} disabled={!!error || loading || (skip % 50 !== 0) || (skip === 0) }>
               {loading && skip > 0 ? "Loading..." : "Load older logs"}
             </Button>
-            <FormControlLabel
-              checked={!onlyAssignedLogs}
-              control={<Switch color="primary"  onChange={handleSwitchChange}  size="small" />}
-              label="Include logs from other experiments"
-              labelPlacement="start"
-            />
           </Box>
         </CardContent>
       </Card>

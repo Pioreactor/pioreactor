@@ -1,16 +1,18 @@
 import useDocumentTitle from "./hooks/useDocumentTitle";
 import { useState, useEffect, Fragment } from 'react';
 
-import Select from '@mui/material/Select';
-import Grid from "@mui/material/Grid";
+import TextField from "@mui/material/TextField";
+import Checkbox from "@mui/material/Checkbox";
+import FormControlLabel from "@mui/material/FormControlLabel";
 import MenuItem from "@mui/material/MenuItem";
 import Button from "@mui/material/Button";
 import Divider from "@mui/material/Divider";
 import { Link, useNavigate, useParams, useLocation } from 'react-router';
 import DownloadIcon from '@mui/icons-material/Download';
-import Typography from '@mui/material/Typography';
-import Box from '@mui/material/Box';
 import PaginatedLogsTable from "./components/PaginatedLogsTable";
+import PageHeader from "./components/PageHeader";
+import FilterToolbar from "./components/FilterToolbar";
+import useLogSearch from "./hooks/useLogSearch";
 import {getRelabelMap} from "./utils/config"
 import { useExperiment } from './providers/ExperimentContext';
 import ManageExperimentMenu from "./components/ManageExperimentMenu";
@@ -23,6 +25,7 @@ import { textIcon } from "./theme";
 function Logs(props) {
 
   const location = useLocation();
+  const search = useLogSearch();
   const {pioreactorUnit} = useParams();
   const {experimentMetadata} = useExperiment()
   const [relabelMap, setRelabelMap] = useState({})
@@ -31,6 +34,7 @@ function Logs(props) {
     return localStorage.getItem("logLevel") || "INFO";
   });
   const [assignedUnits, setAssignedUnits] = useState([])
+  const [includeOtherExperiments, setIncludeOtherExperiments] = useState(false)
   const navigate = useNavigate();
 
   useEffect(() => {
@@ -61,14 +65,15 @@ function Logs(props) {
     }
   }, [experimentMetadata, location])
 
+  const searchSuffix = search.query ? `?q=${encodeURIComponent(search.query)}` : "";
   const onSelectionChange = (event) => {
     // go to the selected units /log/<unit> page
 
     if (event.target.value === "$broadcast"){
-      navigate(`/logs/`);
+      navigate(`/logs/${searchSuffix}`);
     }
     else{
-      navigate(`/logs/${event.target.value}`);
+      navigate(`/logs/${event.target.value}${searchSuffix}`);
     }
   }
 
@@ -96,75 +101,64 @@ function Logs(props) {
 
   return (
     <Fragment>
-      <Grid container spacing={2} >
-        <Grid size={{md: 12, lg: 7}}>
-            <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 2, flexWrap: "wrap", mb: 1 }}>
-              <Typography variant="h5" component="h1" sx={{ fontWeight: "bold" }}>
-
-                <Select
-                  inputProps={{ "aria-label": "Log level" }}
-                  variant="standard"
-                  value={logLevel}
-                  onChange={(e) => setLogLevel(e.target.value)}
-
-                  sx={{
-                    "& .MuiSelect-select": {
-                      paddingY: 0,
-                    },
-                    mr: 1,
-                    fontWeight: "bold", // Matches the title font weight
-                    fontSize: "inherit", // Inherits the Typography's font size
-                    fontFamily: "inherit", // Inherits the Typography's font family
-                  }}
-                >
-                  <MenuItem value="NOTICE">− Only important </MenuItem>
-                  <MenuItem value="INFO" >= Standard </MenuItem>
-                  <MenuItem value="DEBUG">≡ Detailed </MenuItem>
-                </Select>
-                <Box component="span" sx={{mr: "4px"}}> experiment logs for</Box>
-                <Select
-                  inputProps={{ "aria-label": "Pioreactor" }}
-                  variant="standard"
-                  value={pioreactorUnit ? pioreactorUnit : "$broadcast"}
-                  onChange={onSelectionChange}
-                  sx={{
-                    "& .MuiSelect-select": {
-                      paddingY: 0,
-                    },
-                    fontWeight: "bold", // Matches the title font weight
-                    fontSize: "inherit", // Inherits the Typography's font size
-                    fontFamily: "inherit", // Inherits the Typography's font family
-                  }}
-                >
-                  {assignedUnits.map((unit) => (
-                    <MenuItem key={unit} value={unit}>{unit}</MenuItem>
-                  ))}
-                  <MenuItem value="$broadcast"><PioreactorsIcon fontSize="small" sx={{verticalAlign: "middle", m: "0px 4px"}} />All assigned</MenuItem>
-                </Select>
-              </Typography>
-            </Box>
-          </Grid>
-          <Grid size={{ md: 12, lg: 5}}>
-            <Box sx={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 1, flexWrap: "wrap" }}>
-              <RecordEventLogDialog
-                key={eventLogTargetKey}
-                defaultPioreactor={pioreactorUnit || ''}
-                defaultExperiment={experimentMetadata.experiment}
-                availableUnits={assignedUnits}
-                onSubmit={handleSubmitDialog}
-              />
-              <Button to={exportLogsHref} component={Link} sx={{ mr: "0px"}} color="primary">
-                <DownloadIcon fontSize="small" sx={textIcon}/> Export logs
-              </Button>
-              <Divider orientation="vertical" flexItem variant="middle"/>
-              <ManageExperimentMenu experiment={experimentMetadata.experiment}/>
-            </Box>
-          </Grid>
-          <Grid size={{xs: 12}}>
-            <PaginatedLogsTable pioreactorUnit={pioreactorUnit} experiment={experimentMetadata.experiment} relabelMap={relabelMap} logLevel={logLevel} />
-          </Grid>
-
-      </Grid>
+      <PageHeader
+        title="Experiment logs"
+        actions={(
+          <>
+            <RecordEventLogDialog
+              key={eventLogTargetKey}
+              defaultPioreactor={pioreactorUnit || ''}
+              defaultExperiment={experimentMetadata.experiment}
+              availableUnits={assignedUnits}
+              onSubmit={handleSubmitDialog}
+            />
+            <Button to={exportLogsHref} component={Link} color="primary">
+              <DownloadIcon fontSize="small" sx={textIcon}/> Export logs
+            </Button>
+            <Divider orientation="vertical" flexItem variant="middle"/>
+            <ManageExperimentMenu experiment={experimentMetadata.experiment}/>
+          </>
+        )}
+      />
+      <FilterToolbar>
+        <TextField
+          size="small"
+          label="Search logs"
+          value={search.input}
+          onChange={(event) => search.setInput(event.target.value)}
+          sx={{ width: 320, maxWidth: "100%" }}
+        />
+        <TextField
+          select
+          size="small"
+          label="Pioreactor"
+          value={pioreactorUnit ? pioreactorUnit : "$broadcast"}
+          onChange={onSelectionChange}
+          sx={{ width: 320, maxWidth: "100%" }}
+        >
+          <MenuItem value="$broadcast"><PioreactorsIcon fontSize="small" sx={{verticalAlign: "middle", mr: 1}} />All assigned Pioreactors</MenuItem>
+          {assignedUnits.map((unit) => (
+            <MenuItem key={unit} value={unit}>{unit}</MenuItem>
+          ))}
+        </TextField>
+        <TextField
+          select
+          size="small"
+          label="Log level"
+          value={logLevel}
+          onChange={(e) => setLogLevel(e.target.value)}
+          sx={{ width: 180 }}
+        >
+          <MenuItem value="NOTICE">− Only important</MenuItem>
+          <MenuItem value="INFO">= Standard</MenuItem>
+          <MenuItem value="DEBUG">≡ Detailed</MenuItem>
+        </TextField>
+        <FormControlLabel
+          control={<Checkbox checked={includeOtherExperiments} onChange={(e) => setIncludeOtherExperiments(e.target.checked)} />}
+          label="Include other experiments"
+        />
+      </FilterToolbar>
+      <PaginatedLogsTable pioreactorUnit={pioreactorUnit} experiment={experimentMetadata.experiment} relabelMap={relabelMap} logLevel={logLevel} includeOtherExperiments={includeOtherExperiments} search={search.query} />
     </Fragment>
   );
 }

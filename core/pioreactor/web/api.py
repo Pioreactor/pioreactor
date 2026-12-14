@@ -1588,15 +1588,31 @@ def get_level_filter(min_level: str) -> tuple[str, tuple[str, ...]]:
     return f"level IN ({placeholders})", selected_levels
 
 
+def get_search_filter(search: str, alias: str = "") -> tuple[str, tuple[str, ...]]:
+    """Case-insensitive substring match on the message, or on the task as the UI shows it."""
+    search = search.strip()
+    if not search:
+        return "", ()
+
+    def like_pattern(text: str) -> str:
+        return "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+    return (
+        f" AND ({alias}message LIKE ? ESCAPE '\\' OR REPLACE({alias}task, '_', ' ') LIKE ? ESCAPE '\\')",
+        (like_pattern(search), like_pattern(search.replace("_", " "))),
+    )
+
+
 def build_logs_query(
-    levels: tuple[str, ...], skip: int, experiment: str | None = None
+    levels: tuple[str, ...], skip: int, experiment: str | None = None, search: str = ""
 ) -> tuple[str, tuple[str | int, ...]]:
+    search_filter, search_params = get_search_filter(search)
     if experiment is None:
-        predicate = "level = ?"
-        params = levels
+        predicate = f"level = ?{search_filter}"
+        params = tuple(arg for level in levels for arg in (level, *search_params))
     else:
-        predicate = "experiment = ? AND level = ?"
-        params = tuple(arg for level in levels for arg in (experiment, level))
+        predicate = f"experiment = ? AND level = ?{search_filter}"
+        params = tuple(arg for level in levels for arg in (experiment, level, *search_params))
 
     # Each level has a timestamp-ordered index range. SQLite merges them and stops at the page limit.
     select = f"""SELECT timestamp, level, pioreactor_unit, message, task, experiment
@@ -1635,7 +1651,7 @@ def get_logs(experiment: str | None = None) -> ResponseReturnValue:
     """Return a page of logs from all units, optionally scoped to one experiment."""
     skip = parse_integer_query_parameter("skip", 0, minimum=0)
     levels = get_levels_for_min_level(request.args.get("min_level", "INFO"))
-    query, params = build_logs_query(levels, skip, experiment)
+    query, params = build_logs_query(levels, skip, experiment, request.args.get("q", ""))
     return jsonify(query_app_db(query, params))
 
 
@@ -1679,6 +1695,7 @@ def get_logs_for_unit_and_experiment(pioreactor_unit: str, experiment: str) -> R
     skip = parse_integer_query_parameter("skip", 0, minimum=0)
     min_level = request.args.get("min_level", "INFO")
     level_filter, level_params = get_level_filter(min_level)
+    search_filter, search_params = get_search_filter(request.args.get("q", ""), "l.")
 
     recent_logs = query_app_db(
         f"""SELECT l.timestamp, level, l.pioreactor_unit, message, task, l.experiment
@@ -1692,9 +1709,9 @@ def get_logs_for_unit_and_experiment(pioreactor_unit: str, experiment: str) -> R
                and DATETIME(l.timestamp) <= DATETIME(coalesce(h.unassigned_at, STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'NOW')), '+5 seconds')
             WHERE (l.experiment=?)
                 AND (l.pioreactor_unit=? or l.pioreactor_unit=?)
-                AND {level_filter}
+                AND {level_filter}{search_filter}
             ORDER BY l.timestamp DESC LIMIT 100 OFFSET ?;""",
-        (experiment, pioreactor_unit, UNIVERSAL_IDENTIFIER, *level_params, skip),
+        (experiment, pioreactor_unit, UNIVERSAL_IDENTIFIER, *level_params, *search_params, skip),
     )
 
     return jsonify(recent_logs)
@@ -1707,6 +1724,7 @@ def get_system_logs_for_unit(pioreactor_unit: str) -> ResponseReturnValue:
     skip = parse_integer_query_parameter("skip", 0, minimum=0)
     min_level = request.args.get("min_level", "INFO")
     level_filter, level_params = get_level_filter(min_level)
+    search_filter, search_params = get_search_filter(request.args.get("q", ""), "l.")
 
     # Match the partial index predicate even on SQLite builds without STAT4.
     recent_logs = query_app_db(
@@ -1714,9 +1732,9 @@ def get_system_logs_for_unit(pioreactor_unit: str) -> ResponseReturnValue:
             FROM logs AS l
             WHERE l.experiment = '{UNIVERSAL_EXPERIMENT}'
                 AND (l.pioreactor_unit=? or l.pioreactor_unit=?)
-                AND {level_filter}
+                AND {level_filter}{search_filter}
             ORDER BY l.timestamp DESC LIMIT 100 OFFSET ?;""",
-        (pioreactor_unit, UNIVERSAL_IDENTIFIER, *level_params, skip),
+        (pioreactor_unit, UNIVERSAL_IDENTIFIER, *level_params, *search_params, skip),
     )
 
     return jsonify(recent_logs)
@@ -1729,14 +1747,15 @@ def get_logs_for_unit(pioreactor_unit: str) -> ResponseReturnValue:
     skip = parse_integer_query_parameter("skip", 0, minimum=0)
     min_level = request.args.get("min_level", "INFO")
     level_filter, level_params = get_level_filter(min_level)
+    search_filter, search_params = get_search_filter(request.args.get("q", ""), "l.")
 
     recent_logs = query_app_db(
         f"""SELECT l.timestamp, level, l.pioreactor_unit, message, task, l.experiment
             FROM logs AS l
             WHERE (l.pioreactor_unit=? or l.pioreactor_unit=?)
-            AND {level_filter}
+            AND {level_filter}{search_filter}
             ORDER BY l.timestamp DESC LIMIT 100 OFFSET ?;""",
-        (pioreactor_unit, UNIVERSAL_IDENTIFIER, *level_params, skip),
+        (pioreactor_unit, UNIVERSAL_IDENTIFIER, *level_params, *search_params, skip),
     )
 
     return jsonify(recent_logs)

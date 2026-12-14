@@ -1,15 +1,15 @@
 import useDocumentTitle from "./hooks/useDocumentTitle";
 import { useState, useEffect, Fragment } from 'react';
 
-import Select from '@mui/material/Select';
-import Grid from "@mui/material/Grid";
+import TextField from "@mui/material/TextField";
 import MenuItem from "@mui/material/MenuItem";
 import Button from "@mui/material/Button";
 import { Link, useNavigate, useParams, useLocation } from 'react-router';
 import DownloadIcon from '@mui/icons-material/Download';
-import Typography from '@mui/material/Typography';
-import Box from '@mui/material/Box';
 import PaginatedLogsTable from "./components/PaginatedLogsTable";
+import PageHeader from "./components/PageHeader";
+import FilterToolbar from "./components/FilterToolbar";
+import useLogSearch from "./hooks/useLogSearch";
 import PioreactorsIcon from './components/PioreactorsIcon';
 import { textIcon } from "./theme";
 import { byUnit, sortNatural } from "./utils/naturalSort";
@@ -17,6 +17,7 @@ import { byUnit, sortNatural } from "./utils/naturalSort";
 function SystemLogs(props) {
 
   const location = useLocation();
+  const search = useLogSearch();
   const {pioreactorUnit} = useParams();
   const [logLevel, setLogLevel] = useState(() => {
     return localStorage.getItem("systemLogLevel") || "DEBUG";
@@ -53,14 +54,15 @@ function SystemLogs(props) {
       fetchUnits()
   }, [location])
 
+  const searchSuffix = search.query ? `?q=${encodeURIComponent(search.query)}` : "";
   const onSelectionChange = (event) => {
     // go to the selected units /log/<unit> page
 
     if (event.target.value === "$broadcast"){
-      navigate(`/system-logs/`);
+      navigate(`/system-logs/${searchSuffix}`);
     }
     else{
-      navigate(`/system-logs/${event.target.value}`);
+      navigate(`/system-logs/${event.target.value}${searchSuffix}`);
     }
   }
 
@@ -73,69 +75,51 @@ function SystemLogs(props) {
 
   return (
     <Fragment>
-      <Grid container spacing={2} >
-        <Grid size={{md: 12, lg: 7}}>
-            <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 2, flexWrap: "wrap", mb: 1 }}>
-              <Typography variant="h5" component="h1" sx={{ fontWeight: "bold" }}>
-
-                <Select
-                  inputProps={{ "aria-label": "Log level" }}
-                  variant="standard"
-                  value={logLevel}
-                  onChange={(e) => setLogLevel(e.target.value)}
-
-                  sx={{
-                    "& .MuiSelect-select": {
-                      paddingY: 0,
-                    },
-                    mr: 1,
-                    fontWeight: "bold", // Matches the title font weight
-                    fontSize: "inherit", // Inherits the Typography's font size
-                    fontFamily: "inherit", // Inherits the Typography's font family
-                  }}
-                >
-                  <MenuItem value="NOTICE">− Only important </MenuItem>
-                  <MenuItem value="INFO" >= Standard </MenuItem>
-                  <MenuItem value="DEBUG">≡ Detailed </MenuItem>
-                </Select>
-                <Box component="span" sx={{mr: "8px"}}> system logs for</Box>
-                <Select
-                  inputProps={{ "aria-label": "Pioreactor" }}
-                  variant="standard"
-                  value={selectedUnitValue}
-                  onChange={onSelectionChange}
-
-                  sx={{
-                    "& .MuiSelect-select": {
-                      paddingY: 0,
-                    },
-                    fontWeight: "bold", // Matches the title font weight
-                    fontSize: "inherit", // Inherits the Typography's font size
-                    fontFamily: "inherit", // Inherits the Typography's font family
-                  }}
-                >
-                  {units.map((unit) => (
-                    <MenuItem key={unit} value={unit}>{unit}</MenuItem>
-                  ))}
-                  {hasMultipleUnits && (
-                    <MenuItem value="$broadcast"><PioreactorsIcon fontSize="small" sx={{verticalAlign: "middle", m: "0px 4px"}} />All Pioreactors</MenuItem>
-                  )}
-                </Select>
-              </Typography>
-            </Box>
-          </Grid>
-          <Grid size={{ md: 12, lg: 5}}>
-            <Box sx={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 1, flexWrap: "wrap" }}>
-              <Button to={exportLogsHref} component={Link} sx={{ mr: "0px"}} color="primary">
-                <DownloadIcon fontSize="small" sx={textIcon}/> Export system logs
-              </Button>
-            </Box>
-          </Grid>
-          <Grid>
-            <PaginatedLogsTable pioreactorUnit={pioreactorUnit} experiment={"$experiment"} logLevel={logLevel} />
-          </Grid>
-
-      </Grid>
+      <PageHeader
+        title="System logs"
+        actions={(
+          <Button to={exportLogsHref} component={Link} color="primary">
+            <DownloadIcon fontSize="small" sx={textIcon}/> Export system logs
+          </Button>
+        )}
+      />
+      <FilterToolbar>
+        <TextField
+          size="small"
+          label="Search logs"
+          value={search.input}
+          onChange={(event) => search.setInput(event.target.value)}
+          sx={{ width: 320, maxWidth: "100%" }}
+        />
+        <TextField
+          select
+          size="small"
+          label="Pioreactor"
+          value={selectedUnitValue}
+          onChange={onSelectionChange}
+          sx={{ width: 320, maxWidth: "100%" }}
+        >
+          {hasMultipleUnits && (
+            <MenuItem value="$broadcast"><PioreactorsIcon fontSize="small" sx={{verticalAlign: "middle", mr: 1}} />All Pioreactors</MenuItem>
+          )}
+          {units.map((unit) => (
+            <MenuItem key={unit} value={unit}>{unit}</MenuItem>
+          ))}
+        </TextField>
+        <TextField
+          select
+          size="small"
+          label="Log level"
+          value={logLevel}
+          onChange={(e) => setLogLevel(e.target.value)}
+          sx={{ width: 180 }}
+        >
+          <MenuItem value="NOTICE">− Only important</MenuItem>
+          <MenuItem value="INFO">= Standard</MenuItem>
+          <MenuItem value="DEBUG">≡ Detailed</MenuItem>
+        </TextField>
+      </FilterToolbar>
+      <PaginatedLogsTable pioreactorUnit={pioreactorUnit} experiment={"$experiment"} logLevel={logLevel} search={search.query} />
     </Fragment>
   );
 }

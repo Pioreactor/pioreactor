@@ -1047,15 +1047,70 @@ def test_paginated_logs_filter_and_order(client: FlaskClient, path: str, expecte
 
 
 @pytest.mark.parametrize(
+    ("q", "expected"),
+    [
+        ("PUMP", ["Pump 2 stalled", "Added 1.0 mL with the media pump"]),
+        ("dosing automation", ["Pump 2 stalled"]),
+        ("dosing_automation", ["Pump 2 stalled"]),
+        ("50%", ["Duty cycle 50%"]),
+        ("a_b", []),
+        ("  ", ["Pump 2 stalled", "Duty cycle 50%", "Added 1.0 mL with the media pump"]),
+    ],
+)
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/experiments/search-exp/logs",
+        "/api/logs",
+        "/api/workers/unit9/experiments/search-exp/logs",
+        "/api/units/unit9/logs",
+        "/api/units/unit9/system_logs",
+    ],
+)
+def test_paginated_logs_search(client: FlaskClient, path: str, q: str, expected: list[str]) -> None:
+    from pioreactor.web.app import modify_app_db
+    from pioreactor.whoami import UNIVERSAL_EXPERIMENT
+
+    experiment = UNIVERSAL_EXPERIMENT if path.endswith("system_logs") else "search-exp"
+    modify_app_db(
+        "INSERT INTO experiments (experiment, created_at) VALUES (?, ?)",
+        ("search-exp", "2023-10-05T00:00:00Z"),
+    )
+    modify_app_db(
+        "INSERT INTO experiment_worker_assignments_history "
+        "(experiment, pioreactor_unit, assigned_at, unassigned_at) VALUES (?, ?, ?, ?)",
+        ("search-exp", "unit9", "2023-10-05T00:00:00Z", None),
+    )
+    logs = [
+        ("2023-10-05T12:00:00Z", "Added 1.0 mL with the media pump", "add_media"),
+        ("2023-10-05T12:01:00Z", "Duty cycle 50%", "stirring"),
+        ("2023-10-05T12:02:00Z", "Pump 2 stalled", "dosing_automation"),
+    ]
+    for timestamp, message, task in logs:
+        modify_app_db(
+            "INSERT INTO logs (experiment, pioreactor_unit, timestamp, message, source, level, task) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (experiment, "unit9", timestamp, message, "app", "INFO", task),
+        )
+
+    response = client.get(path, query_string={"q": q})
+
+    assert response.status_code == 200
+    assert [row["message"] for row in response.get_json() if row["pioreactor_unit"] == "unit9"] == expected
+
+
+@pytest.mark.parametrize("search", ["", "pump"])
+@pytest.mark.parametrize(
     ("experiment", "index"),
     [(None, "idx_logs_level_timestamp_desc"), ("exp1", "logs_exp_level_timestamp_ix")],
 )
-def test_paginated_logs_use_ordered_index_ranges(app: Flask, experiment: str | None, index: str) -> None:
+def test_paginated_logs_use_ordered_index_ranges(
+    app: Flask, experiment: str | None, index: str, search: str
+) -> None:
     from pioreactor.web.api import build_logs_query
     from pioreactor.web.api import get_levels_for_min_level
 
     levels = get_levels_for_min_level("DEBUG")
-    query, params = build_logs_query(levels, 0, experiment)
+    query, params = build_logs_query(levels, 0, experiment, search)
     plan = g._app_database.execute("EXPLAIN QUERY PLAN " + query, params)
     details = "\n".join(row["detail"] for row in plan)
     assert details.count(index) == len(levels)
