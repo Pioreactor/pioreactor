@@ -13,6 +13,7 @@ import Box from '@mui/material/Box';
 import MenuItem from '@mui/material/MenuItem';
 import Snackbar from './components/Snackbar';
 import ConfigChangeSummary from './components/ConfigChangeSummary';
+import ViewportPage from "./components/ViewportPage";
 import Select from '@mui/material/Select';
 import SaveIcon from '@mui/icons-material/SaveOutlined';
 import DownloadIcon from '@mui/icons-material/Download';
@@ -366,15 +367,15 @@ function EditableCodeDiv() {
         </FormControl>
       </Box>
 
-      <Grid container spacing={2} sx={{ p: "10px" }}>
-        <Grid size={{ xs: 12, lg: hasUnsavedChanges ? 8 : 12 }}>
+      <Box sx={{ p: "10px", flex: 1, minHeight: 0, display: "flex", flexDirection: { xs: "column", lg: "row" }, gap: 2 }}>
           <Box sx={{
             tabSize: "4ch",
             border: `1px solid ${uiColors.border}`,
             position: "relative",
             borderRadius: "4px",
-            height: "360px",
-            maxHeight: "360px",
+            flex: { xs: 1, lg: 2 },
+            minWidth: 0,
+            minHeight: 200,
             overflow: "auto",
           }}>
             {(state.code !== null) &&
@@ -393,13 +394,12 @@ function EditableCodeDiv() {
               />
             }
           </Box>
-        </Grid>
         {hasUnsavedChanges &&
-          <Grid size={{ xs: 12, lg: 4 }} sx={{ maxHeight: { lg: "360px" }, overflow: "auto" }}>
+          <Box sx={{ flex: { xs: "0 1 auto", lg: 1 }, maxHeight: { xs: "40%", lg: "none" }, minWidth: 0, overflow: "auto" }}>
             <ConfigChangeSummary savedCode={state.currentCode} code={state.code} />
-          </Grid>
+          </Box>
         }
-      </Grid>
+      </Box>
       <Box sx={{ display: "flex", justifyContent: "space-between" }}>
         <div>
           <Button
@@ -467,8 +467,7 @@ function EditConfigContainer(){
   };
 
   return(
-    <React.Fragment>
-
+    <ViewportPage>
       <PageHeader
         title="Configuration"
         actions={(
@@ -486,14 +485,13 @@ function EditConfigContainer(){
 
       {downloadError && <Alert severity="error" sx={{ mb: 2 }}>{downloadError}</Alert>}
 
-      <Card >
-        <CardContent sx={{p: 1}}>
+      <Card sx={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
+        <CardContent sx={{ p: 1, flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
           <EditableCodeDiv/>
-
         </CardContent>
       </Card>
-      <Box component="p" sx={{textAlign: "center", mt: "30px"}}>Learn more about Pioreactor  <a href="https://docs.pioreactor.com/user-guide/configuration" target="_blank" rel="noopener noreferrer">configuration</a>.</Box>
-    </React.Fragment>
+      <Box component="p" sx={{ textAlign: "center", mt: 2, mb: 0 }}>Learn more about Pioreactor  <a href="https://docs.pioreactor.com/user-guide/configuration" target="_blank" rel="noopener noreferrer">configuration</a>.</Box>
+    </ViewportPage>
 )}
 
 

@@ -1,5 +1,5 @@
 import useDocumentTitle from "./hooks/useDocumentTitle";
-import { useState, useEffect, Fragment } from 'react';
+import { useState, useEffect } from 'react';
 
 import TextField from "@mui/material/TextField";
 import Checkbox from "@mui/material/Checkbox";
@@ -12,6 +12,7 @@ import DownloadIcon from '@mui/icons-material/Download';
 import PaginatedLogsTable from "./components/PaginatedLogsTable";
 import PageHeader from "./components/PageHeader";
 import FilterToolbar from "./components/FilterToolbar";
+import ViewportPage from "./components/ViewportPage";
 import useLogSearch from "./hooks/useLogSearch";
 import {getRelabelMap} from "./utils/config"
 import { useExperiment } from './providers/ExperimentContext';
@@ -100,7 +101,7 @@ function Logs(props) {
   const eventLogTargetKey = JSON.stringify([pioreactorUnit || "", experimentMetadata.experiment || ""]);
 
   return (
-    <Fragment>
+    <ViewportPage>
       <PageHeader
         title="Experiment logs"
         actions={(
@@ -159,7 +160,7 @@ function Logs(props) {
         />
       </FilterToolbar>
       <PaginatedLogsTable pioreactorUnit={pioreactorUnit} experiment={experimentMetadata.experiment} relabelMap={relabelMap} logLevel={logLevel} includeOtherExperiments={includeOtherExperiments} search={search.query} />
-    </Fragment>
+    </ViewportPage>
   );
 }
 export default Logs;

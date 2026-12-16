@@ -493,6 +493,10 @@ Rules:
   descriptions may use about `10px`.
 - Empty, loading, and error states occupy the table region; they must not cause
   the surrounding controls to jump unpredictably.
+- A page whose primary content is one long scrolling table, such as the logs
+  pages, wraps its content in `src/components/ViewportPage.jsx`. The table
+  Card takes the remaining height and scrolls inside itself, so the page has
+  no scrollbar of its own.
 
 ### Log severity
 
@@ -734,7 +738,7 @@ configuration editor, may show what will change before it is saved.
 - A shared component should encode a settled rule, not hide unresolved design
   differences.
 - `PageHeader` owns standard page headers. `FilterToolbar` owns page-level
-  filter rows. `DialogCloseButton` owns dialog
+  filter rows. `ViewportPage` owns window-height pages. `DialogCloseButton` owns dialog
   close controls. `EmptyState` owns empty-region messages. `TableRows.jsx` owns zebra and
   navigable rows; `LogTableCells.jsx` owns log-cell spacing and severity fills.
   Log Source cells stay on one line; only Message cells break long tokens.

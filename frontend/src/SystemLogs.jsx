@@ -1,5 +1,5 @@
 import useDocumentTitle from "./hooks/useDocumentTitle";
-import { useState, useEffect, Fragment } from 'react';
+import { useState, useEffect } from 'react';
 
 import TextField from "@mui/material/TextField";
 import MenuItem from "@mui/material/MenuItem";
@@ -9,6 +9,7 @@ import DownloadIcon from '@mui/icons-material/Download';
 import PaginatedLogsTable from "./components/PaginatedLogsTable";
 import PageHeader from "./components/PageHeader";
 import FilterToolbar from "./components/FilterToolbar";
+import ViewportPage from "./components/ViewportPage";
 import useLogSearch from "./hooks/useLogSearch";
 import PioreactorsIcon from './components/PioreactorsIcon';
 import { textIcon } from "./theme";
@@ -74,7 +75,7 @@ function SystemLogs(props) {
 
 
   return (
-    <Fragment>
+    <ViewportPage>
       <PageHeader
         title="System logs"
         actions={(
@@ -120,7 +121,7 @@ function SystemLogs(props) {
         </TextField>
       </FilterToolbar>
       <PaginatedLogsTable pioreactorUnit={pioreactorUnit} experiment={"$experiment"} logLevel={logLevel} search={search.query} />
-    </Fragment>
+    </ViewportPage>
   );
 }
 export default SystemLogs;

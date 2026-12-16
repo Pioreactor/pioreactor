@@ -216,10 +216,10 @@ function PaginatedLogTable({pioreactorUnit, experiment, relabelMap, logLevel, in
 
   return (
     <>
-      <Card sx={{ width: "100%" }}>
-        <CardContent sx={{ width: "100%" }}>
+      <Card sx={{ width: "100%", flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
+        <CardContent sx={{ width: "100%", flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
           {hasLogs ? (
-            <TableContainer sx={{ maxHeight: "500px", minHeight: "200px", width: "100%", overflowY: "auto", overflowX: 'auto', }}>
+            <TableContainer sx={{ flex: 1, minHeight: 200, width: "100%", overflowY: "auto", overflowX: 'auto', }}>
               <Table sx={{ minWidth: 600 }} stickyHeader size="small" aria-label="log table">
                 <colgroup>
                   <Box component="col" sx={{width:'15%'}}/>
@@ -249,18 +249,18 @@ function PaginatedLogTable({pioreactorUnit, experiment, relabelMap, logLevel, in
               </Table>
             </TableContainer>
           ) : showEmptyState && search ? (
-            <Box sx={{ minHeight: 350, display: "grid", placeItems: "center" }}>
+            <Box sx={{ flex: 1, minHeight: 200, display: "grid", placeItems: "center" }}>
               <EmptyState>No logs match "{search}".</EmptyState>
             </Box>
           ) : showEmptyState ? (
-            <Box sx={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", minHeight: "350px", gap: 2, textAlign: "center" }}>
+            <Box sx={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", flex: 1, minHeight: 200, gap: 2, textAlign: "center" }}>
               <Box component="img" src={emptyStateIllustration} alt="No logs illustration" sx={{ maxWidth: "350px", width: "100%", opacity: 0.8 }} />
               <Typography variant="body2" component="p" color="text.secondary">
                 No logs yet. They will appear here once your Pioreactor starts reporting activity.
               </Typography>
             </Box>
           ) : loading ? (
-            <Box sx={{ minHeight: 350, display: "grid", placeItems: "center" }}>
+            <Box sx={{ flex: 1, minHeight: 200, display: "grid", placeItems: "center" }}>
               <LoadingState label="Loading logs" />
             </Box>
           ) : null}
