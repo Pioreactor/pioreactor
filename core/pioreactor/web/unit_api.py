@@ -89,6 +89,8 @@ from pioreactor.web.app import publish_to_error_log
 from pioreactor.web.app import publish_to_log
 from pioreactor.web.app import query_temp_local_metadata_db
 from pioreactor.web.config import huey
+from pioreactor.web.config_secrets import redact_config
+from pioreactor.web.config_secrets import restore_config
 from pioreactor.web.plugin_registry import registered_unit_api_routes
 from pioreactor.web.unit_calibration_sessions_api import register_calibration_session_routes
 from pioreactor.web.utils import abort_with
@@ -761,7 +763,7 @@ def _render_merged_config_from_disk(specific_config_text: str | None = None) -> 
         if specific_config_text is not None
         else _read_config_text(_get_unit_specific_config_path())
     )
-    merged = build_config(shared_config_text, effective_specific_text)
+    merged = build_config(redact_config(shared_config_text), redact_config(effective_specific_text))
     return merged.as_dict()
 
 
@@ -786,7 +788,8 @@ def get_merged_config() -> ResponseReturnValue:
 def get_specific_config() -> ResponseReturnValue:
     return attach_cache_control(
         Response(
-            response=_read_config_text(_get_unit_specific_config_path()),
+            response=redact_config(_read_config_text(_get_unit_specific_config_path())),
+            headers={"X-Pioreactor-Masked-Config": "1"},
             status=200,
             mimetype="text/plain",
         ),
@@ -808,6 +811,7 @@ def update_specific_config() -> ResponseReturnValue:
         body = decode_request_body(structs.CodePatch)
         code = _validate_ini_text(body.code)
         _render_merged_config_from_disk(specific_config_text=code)
+        code = restore_config(code, _get_unit_specific_config_path())
     except configparser.DuplicateSectionError as e:
         abort_with(400, f"Duplicate section [{e.section}] was found. Please fix and try again.")
     except configparser.DuplicateOptionError as e:

@@ -1,0 +1,1 @@
+../../../packaging/runtime-files/bash/install-browser-mqtt.sh

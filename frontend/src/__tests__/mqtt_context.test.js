@@ -98,6 +98,12 @@ describe("MQTTContext", () => {
   beforeEach(() => { mqtt.connect.mockReset(); jest.useFakeTimers(); });
   afterEach(() => { jest.useRealTimers(); });
 
+  test("uses only public WebSocket credentials even with an older config response", () => {
+    mqtt.connect.mockReturnValue(createMockClient());
+    render(<MQTTProvider name="test" config={{mqtt: {username: "worker", password: "private"}}} />);
+    expect(mqtt.connect.mock.calls[0][0]).toMatchObject({username: "pioreactor_ui", password: "read-only", path: "/mqtt"});
+  });
+
   test("only shows the disconnect notice for a sustained outage", () => {
     const client = createMockClient();
     mqtt.connect.mockReturnValue(client);

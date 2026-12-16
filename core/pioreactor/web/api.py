@@ -86,6 +86,10 @@ from pioreactor.web.app import publish_to_experiment_log
 from pioreactor.web.app import publish_to_log
 from pioreactor.web.app import query_app_db
 from pioreactor.web.app import query_temp_local_metadata_db
+from pioreactor.web.config_secrets import MASK
+from pioreactor.web.config_secrets import redact_config
+from pioreactor.web.config_secrets import redact_merged
+from pioreactor.web.config_secrets import restore_config
 from pioreactor.web.plugin_registry import registered_api_routes
 from pioreactor.web.utils import abort_with
 from pioreactor.web.utils import abort_with_payload
@@ -588,8 +592,8 @@ def _insert_config_history_snapshot(filename: str, data: str) -> None:
 
 def _render_leader_merged_config() -> dict[str, dict[str, str]]:
     config = build_config(
-        _read_text(_get_shared_config_path()),
-        _read_text(_get_leader_unit_specific_config_path(), allow_missing=True),
+        redact_config(_read_text(_get_shared_config_path())),
+        redact_config(_read_text(_get_leader_unit_specific_config_path(), allow_missing=True)),
     )
     return config.as_dict()
 
@@ -3900,7 +3904,7 @@ def get_zipped_configs() -> ResponseReturnValue:
     omitted_units: list[str] = []
 
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zip_file:
-        zip_file.writestr("config.ini", shared_config)
+        zip_file.writestr("config.ini", redact_config(shared_config))
 
         for unit, raw_result in results.items():
             if not isinstance(raw_result, dict) or raw_result.get("ok") is not True:
@@ -3915,7 +3919,7 @@ def get_zipped_configs() -> ResponseReturnValue:
                 continue
 
             archive_path = f"{unit}/unit_config.ini"
-            zip_file.writestr(archive_path, unit_config)
+            zip_file.writestr(archive_path, redact_config(unit_config.decode("utf-8")))
             included_config_files.append(archive_path)
 
         zip_file.writestr(
@@ -3944,7 +3948,7 @@ def get_shared_config() -> ResponseReturnValue:
     try:
         return attach_cache_control(
             Response(
-                response=_read_text(_get_shared_config_path()),
+                response=redact_config(_read_text(_get_shared_config_path())),
                 status=200,
                 mimetype="text/plain",
             ),
@@ -3961,7 +3965,7 @@ def update_shared_config() -> ResponseReturnValue:
     code = body.code
 
     try:
-        code = _validate_shared_config(code)
+        code = restore_config(_validate_shared_config(code), _get_shared_config_path())
     except configparser.DuplicateSectionError as e:
         msg = f"Duplicate section [{e.section}] was found. Please fix and try again."
         publish_to_error_log(msg, "update_shared_config")
@@ -4009,6 +4013,9 @@ def get_shared_config_history() -> ResponseReturnValue:
         ("config.ini",),
     )
 
+    assert isinstance(configs_for_filename, list)
+    for row in configs_for_filename:
+        row["data"] = redact_config(row["data"])
     return attach_cache_control(jsonify(configs_for_filename), max_age=0)
 
 
@@ -4053,7 +4060,7 @@ def get_config_for_pioreactor_unit(pioreactor_unit: str) -> ResponseReturnValue:
         for unit in worker_units:
             worker_result = worker_results.get(unit)
             if worker_result is not None and tasks.fanout_result_succeeded(worker_result):
-                result["configs"][unit] = worker_result["value"]
+                result["configs"][unit] = redact_merged(worker_result["value"])
             elif tasks.fanout_result_failed(worker_result):
                 result["errors"][unit] = worker_result
             else:
@@ -4091,7 +4098,9 @@ def get_specific_config_for_pioreactor_unit(pioreactor_unit: str) -> ResponseRet
     if pioreactor_unit == HOSTNAME:
         return attach_cache_control(
             Response(
-                response=_read_text(_get_leader_unit_specific_config_path(), allow_missing=True),
+                response=redact_config(
+                    _read_text(_get_leader_unit_specific_config_path(), allow_missing=True)
+                ),
                 status=200,
                 mimetype="text/plain",
             ),
@@ -4108,7 +4117,7 @@ def get_specific_config_for_pioreactor_unit(pioreactor_unit: str) -> ResponseRet
         abort_with_worker_error(response, f"Fetching unit-specific config failed on {pioreactor_unit}.")
 
     return Response(
-        response.content,
+        redact_config(response.content.decode("utf-8")),
         status=response.status_code,
         content_type=response.headers.get("Content-Type", "text/plain"),
     )
@@ -4132,8 +4141,17 @@ def update_specific_config_for_pioreactor_unit(pioreactor_unit: str) -> Response
             parser = ConfigParserMod()
             parser.read_string(code)
             build_config(_read_text(_get_shared_config_path()), code)
-            _get_leader_unit_specific_config_path().write_text(code, encoding="utf-8")
+            path = _get_leader_unit_specific_config_path()
+            path.write_text(restore_config(code, path), encoding="utf-8")
         else:
+            if MASK in code:
+                # Older workers would write the literal placeholder to disk.
+                response = get_from_unit(
+                    registered_unit_or_abort(pioreactor_unit), "/unit_api/config/specific", timeout=10
+                )
+                response.raise_for_status()
+                if response.headers.get("X-Pioreactor-Masked-Config") != "1":
+                    raise ValueError("Upgrade this worker before saving masked credentials.")
             response = put_into_unit(
                 registered_unit_or_abort(pioreactor_unit),
                 "/unit_api/config/specific",
@@ -4187,6 +4205,9 @@ def get_specific_config_history_for_pioreactor_unit(pioreactor_unit: str) -> Res
         ),
     )
 
+    assert isinstance(configs_for_filename, list)
+    for row in configs_for_filename:
+        row["data"] = redact_config(row["data"])
     return attach_cache_control(jsonify(configs_for_filename), max_age=0)
 
 

@@ -123,6 +123,7 @@ install_apt_dependencies() {
     jq \
     lighttpd \
     lighttpd-mod-openssl \
+    lighttpd-modules-lua \
     logrotate \
     mosquitto \
     mosquitto-clients \
@@ -380,6 +381,7 @@ main() {
   install_static_asset_link
   install_system_files
   configure_mosquitto
+  bash "$RUNTIME_FILES_DIR/bash/install-browser-mqtt.sh"
   create_dot_pioreactor_tree
   initialize_databases_and_config
   enable_and_start_services

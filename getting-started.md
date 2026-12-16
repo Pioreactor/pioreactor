@@ -187,17 +187,28 @@ Many pages still load without MQTT, but live job state, charts, and browser MQTT
 
 ```bash
 mkdir -p scratch
+mosquitto_passwd -c -b scratch/mosquitto-ui.pw pioreactor_ui read-only
+printf 'user pioreactor_ui\ntopic read pioreactor/#\n' > scratch/mosquitto-ui.acl
+chmod 600 scratch/mosquitto-ui.{pw,acl}
 cat > scratch/mosquitto-dev.conf <<'EOF'
+per_listener_settings true
 listener 1883 127.0.0.1
 allow_anonymous true
 
 listener 9001 127.0.0.1
 protocol websockets
-allow_anonymous true
+allow_anonymous false
+password_file scratch/mosquitto-ui.pw
+acl_file scratch/mosquitto-ui.acl
 EOF
 ```
 
-Start Mosquitto in its own terminal:
+Vite proxies `/mqtt` to port 9001. If you already run Mosquitto as a service,
+apply the listener settings above to that broker using absolute file paths,
+preserve its existing TCP authentication settings, and restart it. Reload
+the UI after an authentication failure.
+
+Otherwise, start Mosquitto from the repo root in its own terminal:
 
 ```bash
 mosquitto -c scratch/mosquitto-dev.conf

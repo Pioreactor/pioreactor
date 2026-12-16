@@ -142,8 +142,6 @@ export const MQTTProvider = ({ name, config, children }) => {
 
   const mqttConfig = config?.mqtt ?? {};
   const {
-    username,
-    password,
     ui_use_proxy = 'true',
     ws_protocol = 'ws',
     broker_address = 'localhost',   // may be "addr1;addr2;addr3"
@@ -177,8 +175,9 @@ export const MQTTProvider = ({ name, config, children }) => {
       servers,
       protocol,
       path: '/mqtt',
-      username,
-      password,
+      // Public credentials accepted only by the read-only WebSocket listener.
+      username: "pioreactor_ui",
+      password: "read-only",
       // Send client traffic before lighttpd's default 60-second idle-read timeout.
       keepalive: 30,
       clean: true,
@@ -207,7 +206,7 @@ export const MQTTProvider = ({ name, config, children }) => {
       if ([4, 5, 134, 135].includes(err.code)) {
         authenticationFailed = true;
         clearTimeout(disconnectNoticeTimer);
-        setError('MQTT authentication failed. Check mqtt.username and mqtt.password.');
+        setError('MQTT authentication failed. Check the read-only MQTT account on the leader.');
         mqttClient.end(true);
       } else {
         scheduleDisconnectNotice();
@@ -226,8 +225,6 @@ export const MQTTProvider = ({ name, config, children }) => {
     broker_ws_port,
     hasConfig,
     name,
-    password,
-    username,
     ws_protocol,
     ui_use_proxy,
   ]);

@@ -53,7 +53,21 @@ The main browser UI connects to `/mqtt` on the page's own host and port, using
 WS for HTTP and WSS for HTTPS. The shared `50-pioreactorui.conf` excludes this
 path from SPA rewriting and proxies it to the local Mosquitto WebSocket listener
 at `127.0.0.1:9001`. Both image builds and the Linux installer consume this file;
-the upcoming release also patches existing installations.
+the upcoming release also patches existing installations. Lighttpd uses
+mod_magnet to require an exact match between the browser Origin and the request
+scheme and authority. Clients connecting through a reverse proxy must preserve
+both. Requests without an Origin are rejected.
+
+The WebSocket listener accepts only the public account `pioreactor_ui` with
+password `read-only`. It can read `pioreactor/#` and cannot publish. TCP port
+1883 keeps its separate password file and existing permissions. Rotate default
+TCP credentials independently. Origin checks protect browsers and do not
+authenticate non-browser clients.
+
+Configuration responses, history and configuration ZIPs mask MQTT and access
+point credentials with `<redacted>`. Saving that value preserves the current
+credential on the target. Enter a replacement when restoring to a new unit.
+Keep a separate secure backup of credentials.
 
 For an external broker or a customized WebSocket listener, set
 `[mqtt] ui_use_proxy=false`. The browser then uses the existing `broker_address`
@@ -64,7 +78,9 @@ Local Vite development proxies `/mqtt` to `127.0.0.1:9001`.
 Deploy the proxy configuration with the frontend. A wheel-only or frontend-only
 installation does not run the release migration and must provision the route
 separately. Existing external-broker installations should set `ui_use_proxy=false`
-before adopting the new frontend.
+and provision the same read-only account and an origin check on the external
+listener before adopting the new frontend. Direct network access to the
+packaged listener on port 9001 is no longer available.
 
 ## Worker MQTT bridge
 
