@@ -4066,12 +4066,12 @@ def test_update_app_from_release_archive_rejects_unverified_archive(
 
 
 def test_job_settings_unit_api_does_not_advertise_patch(client: FlaskClient) -> None:
-    get_response = client.get("/unit_api/jobs/settings/job_name/not-a-running-job")
+    get_response = client.get("/unit_api/experiments/exp1/jobs/unknown")
     assert get_response.status_code == 404
-    assert get_response.get_json()["error"] == "No settings found for job."
+    assert get_response.get_json()["error"] == "No record of job `unknown` in experiment `exp1`."
 
     patch_response = client.patch(
-        "/unit_api/jobs/settings/job_name/not-a-running-job",
+        "/unit_api/experiments/exp1/jobs/unknown",
         json={"settings": {"target_rpm": 500}},
     )
     assert patch_response.status_code == 405
@@ -4079,24 +4079,36 @@ def test_job_settings_unit_api_does_not_advertise_patch(client: FlaskClient) -> 
     assert patch_response.get_json()["error"] == "The method is not allowed for the requested URL."
 
 
-def test_get_settings_unit_api(client) -> None:
+def test_job_snapshot_across_stop_and_restart(client: FlaskClient, local_profile_worker: None) -> None:
     from pioreactor.background_jobs.stirring import start_stirring
+    from pioreactor.experiment_profiles.parser import parse_profile_expression
+    from pioreactor.exc import ProfileSettingUnavailable
 
-    with start_stirring():
-        r = client.get(
-            "/unit_api/jobs/settings/job_name/stirring",
-        )
-        assert r.json["settings"]["$state"] == "ready"
-        assert r.json["settings"]["target_rpm"] == 500.0
+    endpoint = "/unit_api/experiments/_testing_experiment/jobs/stirring"
+    env = {"unit": "unit1"}
+    with start_stirring() as stirring:
+        snapshot = client.get(endpoint).get_json()
+        assert snapshot["state"] == "ready"
+        assert "$state" not in snapshot["settings"]
+        assert snapshot["settings"]["target_rpm"] == 500.0
+        assert client.get("/unit_api/experiments/unrelated/jobs/stirring").status_code == 404
 
-        r = client.get(
-            "/unit_api/jobs/settings/job_name/stirring/setting/target_rpm",
-        )
-        assert r.status_code == 200
-        assert float(r.json["target_rpm"]) == 500.0
+    assert client.get(endpoint).get_json() == {
+        "job_name": "stirring",
+        "job_id": stirring.job_id,
+        "state": "disconnected",
+        "settings": {},
+    }
+    assert parse_profile_expression("::stirring:$state == disconnected", env) is True
+    with pytest.raises(ProfileSettingUnavailable):
+        parse_profile_expression("::stirring:target_rpm", env)
+    with start_stirring() as restarted:
+        assert restarted.job_id != stirring.job_id
+        assert client.get(endpoint).get_json()["job_id"] == restarted.job_id
+        assert parse_profile_expression("::stirring:$state == ready", env) is True
 
 
-def test_worker_returns_decoded_settings_for_single_and_bulk_reads(client: FlaskClient) -> None:
+def test_worker_returns_decoded_settings(client: FlaskClient) -> None:
     from pioreactor.utils.job_manager import JobManager
 
     with JobManager() as jm:
@@ -4114,25 +4126,28 @@ def test_worker_returns_decoded_settings_for_single_and_bulk_reads(client: Flask
             "count": 101,
             "enabled": False,
         }
-        endpoint = "/unit_api/jobs/settings/job_name/test_job"
+        endpoint = "/unit_api/experiments/exp1/jobs/test_job"
         settings = client.get(endpoint).get_json()["settings"]
         assert settings == expected
         assert settings["enabled"] is False
         assert jm.get_setting_from_running_job("test_job", "enabled") is False
-        for setting, value in expected.items():
-            assert client.get(f"{endpoint}/setting/{setting}").get_json() == {setting: value}
+        jm.upsert_setting(job_id, "$state", "ready")
+        jm.set_not_running(job_id)
+        stopped = client.get(endpoint).get_json()
+        assert stopped["state"] is None
+        assert stopped["settings"] == {}
 
 
 def test_withdrawn_stirring_setting_is_unavailable_over_http(client: FlaskClient) -> None:
     from pioreactor.background_jobs.stirring import start_stirring
 
     setting = "target_rpm_during_od_reading"
-    endpoint = f"/unit_api/jobs/settings/job_name/stirring/setting/{setting}"
+    endpoint = "/unit_api/experiments/_testing_experiment/jobs/stirring"
     with start_stirring() as stirring:
         stirring.add_to_published_settings(setting, {"datatype": "float", "settable": True})
-        assert client.get(endpoint).get_json() == {setting: stirring.target_rpm_during_od_reading}
+        assert client.get(endpoint).get_json()["settings"][setting] == stirring.target_rpm_during_od_reading
         stirring.remove_from_published_settings(setting)
-        assert client.get(endpoint).status_code == 404
+        assert setting not in client.get(endpoint).get_json()["settings"]
 
 
 def test_profile_reads_live_od_settings_from_the_running_worker_job(local_profile_worker: None) -> None:
@@ -4145,7 +4160,7 @@ def test_profile_reads_live_od_settings_from_the_running_worker_job(local_profil
         job_id = jm.register_and_set_running(
             "unit2", "_testing_experiment", "od_reading", "test", 1, "leader", False
         )
-        with pytest.raises(ProfileSettingUnavailable, match="404"):
+        with pytest.raises(ProfileSettingUnavailable, match="od1"):
             parse_profile_expression("::od_reading:od1.od", env)
 
         for prefix in ("od", "raw_od", "calibrated_od"):
@@ -4165,7 +4180,7 @@ def test_profile_reads_live_od_settings_from_the_running_worker_job(local_profil
             "unit2", "other_experiment", "od_reading", "test", 2, "leader", False
         )
         jm.upsert_setting(other_job, "od1", {"od": 9.0})
-        with pytest.raises(ProfileSettingUnavailable, match="404"):
+        with pytest.raises(ProfileSettingUnavailable, match="od1"):
             parse_profile_expression("::od_reading:od1.od", env)
 
 
@@ -4188,21 +4203,18 @@ def test_profile_reads_bioreactor_value_without_a_job(
     from pioreactor.experiment_profiles.parser import parse_profile_expression
 
     env = {"unit": "unit1"}
-    endpoint = "/unit_api/jobs/settings/job_name/bioreactor/setting/"
     setting = "current_volume_ml"
     set_bioreactor_value("another_experiment", setting, 8.5)
-    assert client.get(endpoint + setting, query_string={"experiment": "another_experiment"}).json == {
-        setting: {"value": 8.5}
-    }
+    assert client.get("/unit_api/bioreactor/experiments/another_experiment").json["values"][setting] == 8.5
     expression = "::bioreactor:current_volume_ml.value"
     assert parse_profile_expression(expression, env) == get_default_bioreactor_value(setting)
     set_bioreactor_value("_testing_experiment", setting, 12.5)
     assert parse_profile_expression(expression + " > 12", env) is True
     assert parse_profile_expression(expression, env) == 12.5
-    assert (
-        client.get(endpoint + "unknown", query_string={"experiment": "_testing_experiment"}).status_code
-        == 404
-    )
+    from pioreactor.exc import ProfileSettingUnavailable
+
+    with pytest.raises(ProfileSettingUnavailable):
+        parse_profile_expression("::bioreactor:unknown.value", env)
 
 
 def test_profile_reads_active_pwm_channels(local_profile_worker: None) -> None:
@@ -4228,31 +4240,32 @@ def test_get_settings_api(client, monkeypatch: MonkeyPatch) -> None:
     headers["Content-Type"] = "application/json"
 
     def fake_get_from(address: str, endpoint: str, **_kwargs: object) -> MureqResponse:
+        assert endpoint == "/unit_api/experiments/exp1/jobs/stirring"
         if address == "unit1":
             return MureqResponse(
                 f"http://{address}{endpoint}",
                 200,
                 headers,
-                b'{"settings":{"$state":"ready","target_rpm":500.0}}',
+                b'{"job_id":1,"job_name":"stirring","state":"ready","settings":{"target_rpm":500.0}}',
             )
         return MureqResponse(
             f"http://{address}{endpoint}",
             404,
             headers,
-            b'{"error":"No settings found for job."}',
+            b'{"error":"No record of job `stirring` in experiment `exp1`."}',
         )
 
     monkeypatch.setattr("pioreactor.web.tasks.resolve_to_address", lambda unit: unit)
     monkeypatch.setattr("pioreactor.pubsub.get_from", fake_get_from)
 
-    r = client.get("/api/workers/$broadcast/jobs/settings/job_name/stirring/experiments/exp1")
+    r = client.get("/api/workers/$broadcast/experiments/exp1/jobs/stirring")
     r = client.get(r.json["result_url_path"])
     settings_per_unit = r.json["result"]
     assert settings_per_unit["unit2"]["ok"] is False
     assert settings_per_unit["unit1"]["ok"] is True
     assert settings_per_unit["unit1"]["value"]["settings"]["target_rpm"] == 500.0
 
-    r = client.get("/api/workers/unit1/jobs/settings/job_name/stirring/experiments/exp1")
+    r = client.get("/api/workers/unit1/experiments/exp1/jobs/stirring")
     r = client.get(r.json["result_url_path"])
     settings_per_unit = r.json["result"]
     assert settings_per_unit["unit1"]["ok"] is True

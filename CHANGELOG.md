@@ -2,12 +2,18 @@
 
 #### Breaking changes
 
+ - Replaced both `jobs/settings/job_name` GET routes with one request for the latest run of a job in an experiment. Use `GET /unit_api/experiments/<experiment>/jobs/<job_name>` on a worker or `GET /api/workers/<unit>/experiments/<experiment>/jobs/<job_name>` through the leader.
+   - Read `state` at the top level and individual settings under `settings`, for example `settings.target_rpm`.
+   - After a clean stop, the worker returns HTTP 200 with `"state": "disconnected"` and empty settings. An unknown state is `null`. HTTP 404 means the worker has no record of the job in that experiment.
+ - Renamed the MCP tool `get_current_job_settings_for_pioreactor_unit` to `get_experiment_job_for_pioreactor_unit`.
+ - Moved LED and PWM reads to `/unit_api/leds/intensity` and `/unit_api/pwms/channel_dc`. For bioreactor variables, use `/unit_api/bioreactor/experiments/<experiment>` and read the variable from `values`.
  - Renamed the MQTT topic suffixes `dosing_events` to `events/dosing` and `led_change_events` to `events/led_change`. Update plugins and scripts that publish or subscribe to either event.
  - Moved automation settings changes from `<family>_automation/<family>_automation_settings` to `events/<family>_automation_settings_changed`. Use `dosing`, `led`, or `temperature` for `<family>`.
  - Renamed the MQTT topic suffix `monitor/flicker_led_response_okay` to `monitor/commands/identify` and `monitor/flicker_led_with_error_code` to `monitor/commands/blink_error`. Update any plugins or scripts that publish blink requests. On a bridged worker, publish error codes to the worker’s local broker.
 
 #### Enhancements
 
+ - Updated experiment profiles to read job state and settings directly from the worker over HTTP. Existing expressions keep their syntax. For example, `::stirring:$state == disconnected` matches a clean stop and stays unavailable until the worker has a recorded run.
  - Added `workers_at_first_assignment` to `manifest.json` in experiment exports. It lists each Pioreactor’s model, model version, and software version as known to the leader when first assigned. Missing values and versions for assignments made before this update appear as `null`.
  - Performance improvements.
  - Added `events/<family>_automation` for subscribers that need each new automation event. To read the current result when connecting, subscribe to the retained `<family>_automation/latest_event` setting.

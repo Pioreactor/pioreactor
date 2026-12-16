@@ -106,8 +106,8 @@ def local_profile_worker(monkeypatch: pytest.MonkeyPatch) -> None:
 
     client = create_app().test_client()
 
-    def get_from_unit(unit: str, endpoint: str, *, params: dict[str, str], timeout: float) -> Response:
-        result = client.get(endpoint, query_string=params)
+    def get_from_unit(unit: str, endpoint: str, *, timeout: float) -> Response:
+        result = client.get(endpoint)
         return Response(endpoint, result.status_code, HTTPMessage(), result.data)
 
     monkeypatch.setattr("pioreactor.experiment_profiles.parser.get_from_unit", get_from_unit)
@@ -117,15 +117,18 @@ def local_profile_worker(monkeypatch: pytest.MonkeyPatch) -> None:
 def profile_settings(monkeypatch: pytest.MonkeyPatch) -> dict[tuple[str, str, str], object]:
     settings: dict[tuple[str, str, str], object] = {}
 
-    def get_setting(unit: str, endpoint: str, *, params: dict[str, str], timeout: float) -> Response:
-        assert params == {"experiment": "_testing_experiment"}
-        match = re.fullmatch(r"/unit_api/jobs/settings/job_name/([^/]+)/setting/([^/]+)", endpoint)
+    def get_setting(unit: str, endpoint: str, *, timeout: float) -> Response:
+        match = re.fullmatch(r"/unit_api/experiments/_testing_experiment/jobs/([^/]+)", endpoint)
         assert match is not None
-        job, setting = map(unquote, match.groups())
-        key = unit, job, setting
-        if key not in settings:
+        job = unquote(match[1])
+        values = {
+            key: value for (worker, name, key), value in settings.items() if (worker, name) == (unit, job)
+        }
+        if not values:
             return Response(endpoint, 404, HTTPMessage(), b"{}")
-        return Response(endpoint, 200, HTTPMessage(), encode({setting: settings[key]}))
+        return Response(
+            endpoint, 200, HTTPMessage(), encode({"state": values.pop("$state", None), "settings": values})
+        )
 
     monkeypatch.setattr("pioreactor.experiment_profiles.parser.get_from_unit", get_setting)
     return settings

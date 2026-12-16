@@ -14,6 +14,7 @@ from pioreactor.web.mcp import create_experiment
 from pioreactor.web.mcp import db_query_db
 from pioreactor.web.mcp import edit_pioreactor_config_file
 from pioreactor.web.mcp import export_experiment_data
+from pioreactor.web.mcp import get_experiment_job_for_pioreactor_unit
 from pioreactor.web.mcp import get_experiments
 from pioreactor.web.mcp import get_pioreactor_config_file
 from pioreactor.web.mcp import get_pioreactor_unit_capabilities
@@ -420,9 +421,7 @@ def test_endpoints_exist_in_api_and_unit_api(app) -> None:
     assert "/api/workers/<pioreactor_unit>/blink" in routes
     assert "/api/units/<pioreactor_unit>/system/reboot" in routes
     assert "/api/units/<pioreactor_unit>/system/shutdown" in routes
-    assert (
-        "/api/workers/<pioreactor_unit>/jobs/settings/job_name/<job_name>/experiments/<experiment>" in routes
-    )
+    assert "/api/workers/<pioreactor_unit>/experiments/<experiment>/jobs/<job_name>" in routes
     assert "/api/experiments/<experiment>/recent_logs" in routes
     assert "/api/experiment_profiles" in routes
     assert "/api/config/units/<pioreactor_unit>" in routes
@@ -611,3 +610,11 @@ def test_query_and_log_limits_are_enforced_before_io(monkeypatch, value: int) ->
         get_recent_experiment_logs("exp", lines=value)
     query.assert_not_called()
     get.assert_not_called()
+
+
+def test_mcp_reads_experiment_job(monkeypatch: pytest.MonkeyPatch) -> None:
+    get = Mock(return_value={"unit1": {"state": "disconnected", "settings": {}}})
+    monkeypatch.setattr("pioreactor.web.mcp.get_from_leader", get)
+    result = get_experiment_job_for_pioreactor_unit("unit1", "stirring", "run 1")
+    get.assert_called_once_with("/api/workers/unit1/experiments/run%201/jobs/stirring")
+    assert result["unit1"]["state"] == "disconnected"

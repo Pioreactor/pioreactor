@@ -467,16 +467,16 @@ def shutdown_pioreactor_unit(pioreactor_unit: str) -> dict[str, Any]:
     return post_into_leader(f"/api/units/{quote(pioreactor_unit, safe="")}/system/shutdown")
 
 
-def get_current_job_settings_for_pioreactor_unit(
+def get_experiment_job_for_pioreactor_unit(
     pioreactor_unit: str, job_name: str, experiment: str
 ) -> dict[str, Any]:
     """
-    List settings for a job on a unit/worker.
+    Read the latest job ID, state and live settings for this experiment. Stopped jobs have empty settings.
 
     Target all units with "$broadcast".
     """
     return get_from_leader(
-        f"/api/workers/{quote(pioreactor_unit, safe="")}/jobs/settings/job_name/{quote(job_name, safe="")}/experiments/{quote(experiment, safe="")}"
+        f"/api/workers/{quote(pioreactor_unit, safe="")}/experiments/{quote(experiment, safe="")}/jobs/{quote(job_name, safe="")}"
     )
 
 
@@ -597,7 +597,7 @@ for read_tool in (
     get_pioreactor_unit_capabilities,
     get_jobs_running_on_pioreactor_unit,
     get_recent_experiment_logs,
-    get_current_job_settings_for_pioreactor_unit,
+    get_experiment_job_for_pioreactor_unit,
     get_experiment_profiles,
     db_get_tables,
     db_get_table_schema,

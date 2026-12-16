@@ -751,7 +751,7 @@ def test_log_action_reads_setting_once_for_request_and_debug_log() -> None:
     with (
         patch(
             "pioreactor.experiment_profiles.parser.get_from_unit",
-            return_value=Response("", 200, {}, b'{"target_rpm":10.5}'),
+            return_value=Response("", 200, {}, b'{"settings":{"target_rpm":10.5}}'),
         ) as get_setting,
         patch("pioreactor.actions.leader.experiment_profile.post_into_leader") as mock_post,
     ):

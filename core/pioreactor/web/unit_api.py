@@ -35,7 +35,6 @@ from pioreactor.actions.led_intensity import read_led_intensities
 from pioreactor.background_jobs.base import format_with_optional_units
 from pioreactor.bioreactor import get_all_bioreactor_values
 from pioreactor.bioreactor import get_bioreactor_value
-from pioreactor.bioreactor import get_bioreactor_variable_definitions
 from pioreactor.bioreactor import set_and_publish_bioreactor_value
 from pioreactor.calibrations import CALIBRATION_PATH
 from pioreactor.calibrations.registry import get_calibration_protocols as get_calibration_protocols_registry
@@ -1479,63 +1478,46 @@ def decode_job_setting(value: Any) -> Any:
     return value
 
 
-@unit_api_bp.route("/jobs/settings/job_name/<job_name>", methods=["GET"])
-def get_job_settings(job_name: str) -> ResponseReturnValue:
-    """Return published settings for a running job."""
-    settings = query_temp_local_metadata_db(
+@unit_api_bp.get("/experiments/<experiment>/jobs/<job_name>")
+def get_experiment_job(experiment: str, job_name: str) -> ResponseReturnValue:
+    """Return the latest invocation, even before its first setting or after shutdown."""
+    rows = query_temp_local_metadata_db(
         """
-    SELECT s.setting, s.value FROM
-        pio_job_published_settings s
-        JOIN pio_job_metadata m
-            on m.job_id = s.job_id
-        WHERE m.is_running=1 AND m.job_name=(?);
-    """,
-        (job_name,),
+        SELECT m.job_id, m.is_running, s.setting, s.value
+        FROM pio_job_metadata m
+        LEFT JOIN pio_job_published_settings s ON s.job_id = m.job_id
+            AND (m.is_running = 1 OR s.setting = '$state')
+        WHERE m.job_id = (
+            SELECT job_id FROM pio_job_metadata
+            WHERE experiment = ? AND job_name = ?
+            ORDER BY job_id DESC LIMIT 1
+        )
+        """,
+        (experiment, job_name),
     )
-    assert isinstance(settings, list)
-    if not settings:
-        abort_with(404, "No settings found for job.")
+    assert isinstance(rows, list)
+    if not rows:
+        abort_with(404, f"No record of job `{job_name}` in experiment `{experiment}`.")
 
-    return jsonify({"settings": {s["setting"]: decode_job_setting(s["value"]) for s in settings}})
-
-
-@unit_api_bp.route("/jobs/settings/job_name/<job_name>/setting/<setting>", methods=["GET"])
-def get_job_setting(job_name: str, setting: str) -> ResponseReturnValue:
-    """Read a running job's setting, optionally scoped to the requested experiment."""
-    setting_metadata = query_temp_local_metadata_db(
-        """
-    SELECT s.setting, s.value FROM
-        pio_job_published_settings s
-        JOIN pio_job_metadata m
-            on m.job_id = s.job_id
-        WHERE m.is_running=1 AND m.job_name=? AND s.setting=? AND m.experiment=COALESCE(?, m.experiment)
-    """,
-        (job_name, setting, request.args.get("experiment")),
-        one=True,
-    )
-    assert isinstance(setting_metadata, (dict, type(None)))
-    if not setting_metadata:
-        abort_with(404, "Setting not found.")
-
-    return jsonify({setting: decode_job_setting(setting_metadata["value"])})
+    job = rows[0]
+    settings = {
+        row["setting"]: decode_job_setting(row["value"]) for row in rows if row["setting"] is not None
+    }
+    state = settings.pop("$state", None)
+    # A process can disappear before it publishes a terminal state.
+    if not job["is_running"] and state not in ("disconnected", "lost"):
+        state = None
+    return jsonify(job_name=job_name, job_id=job["job_id"], state=state, settings=settings)
 
 
-@unit_api_bp.get("/jobs/settings/job_name/leds/setting/intensity")
+@unit_api_bp.get("/leds/intensity")
 def get_led_intensity_setting() -> ResponseReturnValue:
     """LED intensity belongs to the unit and is available between jobs."""
     with local_intermittent_storage("leds") as led_cache:
         return jsonify({"intensity": read_led_intensities(led_cache)})
 
 
-@unit_api_bp.get("/jobs/settings/job_name/bioreactor/setting/<setting>")
-def get_bioreactor_setting(setting: str) -> ResponseReturnValue:
-    if setting not in get_bioreactor_variable_definitions():
-        abort_with(404, "Unknown bioreactor variable.")
-    value = get_bioreactor_value(request.args["experiment"], setting)
-    return jsonify({setting: {"value": value}})
-
-
-@unit_api_bp.get("/jobs/settings/job_name/pwms/setting/channel_dc")
+@unit_api_bp.get("/pwms/channel_dc")
 def get_pwm_duty_cycle_setting() -> ResponseReturnValue:
     channels = {}
     with local_intermittent_storage("pwm_dc") as cache:

@@ -85,3 +85,26 @@ original mutation. A polling failure does not cancel the worker task.
 
 Transient failures of initial GET requests remain retryable. No idempotency-key
 or command-deduplication guarantee is provided by this contract.
+
+## Job reads
+
+Use `GET /unit_api/experiments/<experiment>/jobs/<job_name>` to read the latest
+run in a single snapshot. The leader route
+`GET /api/workers/<unit>/experiments/<experiment>/jobs/<job_name>` returns a
+task for one assigned worker or `$broadcast` across the experiment.
+
+```json
+{"job_name":"stirring","job_id":42,"state":"disconnected","settings":{}}
+```
+
+The worker returns 404 when it has no matching run in its temporary history,
+including after a reboot. The `error` field names the job and experiment.
+
+```json
+{"error":"No record of job `stirring` in experiment `exp1`."}
+```
+
+A recorded run returns 200.
+Only running jobs expose settings. A stopped job retains its recorded
+`disconnected` or `lost` state. Unknown state is `null`, including when a
+new run has registered but has yet to publish its first state.

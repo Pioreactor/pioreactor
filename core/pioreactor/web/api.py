@@ -2964,39 +2964,11 @@ def get_capabilities(pioreactor_unit: str) -> ResponseReturnValue:
 ### SETTINGS
 
 
-@api_bp.route(
-    "/workers/<pioreactor_unit>/jobs/settings/job_name/<job_name>/experiments/<experiment>", methods=["GET"]
-)
-def get_job_settings_for_worker(
-    pioreactor_unit: str,
-    job_name: str,
-    experiment: str,
+@api_bp.get("/workers/<pioreactor_unit>/experiments/<experiment>/jobs/<job_name>")
+def get_experiment_job_for_worker(
+    pioreactor_unit: str, experiment: str, job_name: str
 ) -> DelayedResponseReturnValue:
-    endpoint = f"/unit_api/jobs/settings/job_name/{quote(job_name, safe="")}"
-    if pioreactor_unit == UNIVERSAL_IDENTIFIER:
-        task = fanout.broadcast_across_workers_in_experiment("GET", endpoint, experiment)
-    else:
-        workers = get_all_workers_in_experiment(experiment)
-        if pioreactor_unit not in workers:
-            abort_with(404, f"{pioreactor_unit} not in experiment {experiment}")
-        task = multicast_to_worker("GET", pioreactor_unit, endpoint)
-
-    return create_task_response(task)
-
-
-@api_bp.route(
-    "/workers/<pioreactor_unit>/jobs/settings/job_name/<job_name>/setting/<setting>/experiments/<experiment>",
-    methods=["GET"],
-)
-def get_job_setting_for_worker(
-    pioreactor_unit: str,
-    job_name: str,
-    setting: str,
-    experiment: str,
-) -> DelayedResponseReturnValue:
-    endpoint = (
-        f"/unit_api/jobs/settings/job_name/{quote(job_name, safe="")}/setting/{quote(setting, safe="")}"
-    )
+    endpoint = f"/unit_api/experiments/{quote(experiment, safe="")}/jobs/{quote(job_name, safe="")}"
     if pioreactor_unit == UNIVERSAL_IDENTIFIER:
         task = fanout.broadcast_across_workers_in_experiment("GET", endpoint, experiment)
     else:

@@ -182,19 +182,36 @@ def lookup_setting(data_string: str, env: dict[str, Any]) -> Any:
     if not is_active(unit):
         raise NotActiveWorkerError(f"Worker {unit} is not active.")
 
+    experiment_path = quote(experiment, safe="")
+    if job == "leds":
+        endpoint = "/unit_api/leds/intensity"
+    elif job == "pwms":
+        endpoint = "/unit_api/pwms/channel_dc"
+    elif job == "bioreactor":
+        endpoint = f"/unit_api/bioreactor/experiments/{experiment_path}"
+    else:
+        endpoint = f"/unit_api/experiments/{experiment_path}/jobs/{quote(job, safe='')}"
+
     try:
-        response = get_from_unit(
-            unit,
-            f"/unit_api/jobs/settings/job_name/{quote(job, safe='')}/setting/{quote(setting, safe='')}",
-            params={"experiment": experiment},
-            timeout=2.0,
-        )
+        response = get_from_unit(unit, endpoint, timeout=2.0)
         response.raise_for_status()
-    except HTTPException as e:
+        snapshot = response.json()
+        if job in ("leds", "pwms"):
+            value = snapshot[setting]
+        elif job == "bioreactor":
+            value = {"value": snapshot["values"][setting]}
+        elif setting == "$state":
+            value = snapshot["state"]
+            if value is None:
+                raise ProfileSettingUnavailable(
+                    f"Unknown state for `{data_string}` in experiment `{experiment}`."
+                )
+        else:
+            value = snapshot["settings"][setting]
+    except (HTTPException, KeyError) as e:
         raise ProfileSettingUnavailable(
             f"Unable to read `{unit}:{job}:{setting}` for experiment `{experiment}`: {e}"
         ) from e
-    value = response.json()[setting]
 
     for key in keys:
         if not isinstance(value, dict):
