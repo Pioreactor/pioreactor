@@ -4006,17 +4006,25 @@ def update_shared_config() -> ResponseReturnValue:
     return {"status": "success"}, 200
 
 
+def _config_history(filename: str, legacy_filename: str | None = None) -> ResponseReturnValue:
+    rows = query_app_db(
+        """
+        SELECT filename, timestamp, data
+        FROM config_files_histories
+        WHERE filename IN (?, ?)
+        ORDER BY timestamp DESC
+        """,
+        (filename, legacy_filename),
+    )
+    assert isinstance(rows, list)
+    for row in rows:
+        row["data"] = redact_config(row["data"])
+    return attach_cache_control(jsonify(rows), max_age=0)
+
+
 @api_bp.route("/config/shared/history", methods=["GET"])
 def get_shared_config_history() -> ResponseReturnValue:
-    configs_for_filename = query_app_db(
-        "SELECT filename, timestamp, data FROM config_files_histories WHERE filename=? ORDER BY timestamp DESC",
-        ("config.ini",),
-    )
-
-    assert isinstance(configs_for_filename, list)
-    for row in configs_for_filename:
-        row["data"] = redact_config(row["data"])
-    return attach_cache_control(jsonify(configs_for_filename), max_age=0)
+    return _config_history("config.ini")
 
 
 @api_bp.route("/config/units/<pioreactor_unit>", methods=["GET"])
@@ -4192,23 +4200,10 @@ def get_specific_config_history_for_pioreactor_unit(pioreactor_unit: str) -> Res
             remediation="Specify a concrete pioreactor_unit in the URL.",
         )
 
-    configs_for_filename = query_app_db(
-        """
-        SELECT filename, timestamp, data
-        FROM config_files_histories
-        WHERE filename IN (?, ?)
-        ORDER BY timestamp DESC
-        """,
-        (
-            _unit_specific_history_key(pioreactor_unit),
-            _legacy_unit_specific_history_key(pioreactor_unit),
-        ),
+    return _config_history(
+        _unit_specific_history_key(pioreactor_unit),
+        _legacy_unit_specific_history_key(pioreactor_unit),
     )
-
-    assert isinstance(configs_for_filename, list)
-    for row in configs_for_filename:
-        row["data"] = redact_config(row["data"])
-    return attach_cache_control(jsonify(configs_for_filename), max_age=0)
 
 
 @api_bp.route("/local_access_point", methods=["GET"])

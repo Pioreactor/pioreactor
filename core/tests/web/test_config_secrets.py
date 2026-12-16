@@ -64,3 +64,20 @@ def test_redact_history_and_archive(client: FlaskClient, monkeypatch: MonkeyPatc
 def test_section_like_continuations_do_not_hide_password_keys() -> None:
     text = "[mqtt]\nother=value\n  [other]\npassword=secret\n  more-secret\n# comment\nnext=ok\n"
     assert redact_config(text) == "[mqtt]\nother=value\n  [other]\npassword=<redacted>\n# comment\nnext=ok\n"
+
+
+def test_masked_save_requires_worker_support(client: FlaskClient, monkeypatch: MonkeyPatch) -> None:
+    from pioreactor.web import api
+
+    worker = Mock(headers={}, status_code=200)
+    write = Mock(return_value=worker)
+    monkeypatch.setattr(api, "get_from_unit", Mock(return_value=worker))
+    monkeypatch.setattr(api, "put_into_unit", write)
+    url = "/api/config/units/unit1/specific"
+    body = {"code": redact_config(SECRETS)}
+    assert client.put(url, json=body).status_code == 400
+    write.assert_not_called()
+
+    worker.headers = client.get("/unit_api/config/specific").headers
+    assert client.put(url, json=body).status_code == 200
+    assert write.call_args.kwargs["json"] == body
