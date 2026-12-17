@@ -38,3 +38,27 @@ BEGIN
     FROM workers WHERE pioreactor_unit = NEW.pioreactor_unit;
 END;
 COMMIT;
+
+CREATE TABLE IF NOT EXISTS self_test_results (
+    run_id TEXT NOT NULL,
+    pioreactor_unit TEXT NOT NULL,
+    test_name TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT NOT NULL,
+    model_name TEXT,
+    model_version TEXT,
+    hardware_version TEXT,
+    firmware_version TEXT,
+    software_version TEXT NOT NULL,
+    rpi_version TEXT,
+    passed INTEGER NOT NULL CHECK (passed IN (0, 1)),
+    error TEXT,
+    measurements TEXT NOT NULL CHECK (json_type(measurements) = 'object'),
+    PRIMARY KEY (run_id, test_name) ON CONFLICT IGNORE
+);
+
+CREATE INDEX IF NOT EXISTS self_test_results_unit_started_at_ix
+ON self_test_results (pioreactor_unit, started_at DESC);
+
+CREATE INDEX IF NOT EXISTS self_test_results_test_name_ix
+ON self_test_results (test_name);

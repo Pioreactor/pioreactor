@@ -879,3 +879,19 @@ class LeaveClusterRequest(Struct, forbid_unknown_fields=True):
 
 class AddWorkerToExperimentRequest(Struct, forbid_unknown_fields=True):
     pioreactor_unit: str
+
+
+class SelfTestResult(Struct):
+    run_id: str
+    model_name: str | None
+    model_version: str | None
+    hardware_version: str | None
+    firmware_version: str | None
+    software_version: str
+    rpi_version: str
+    test_name: str
+    started_at: datetime
+    finished_at: datetime
+    passed: bool
+    error: str | None
+    measurements: dict[str, t.Any]

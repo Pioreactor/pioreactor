@@ -466,3 +466,45 @@ def test_worker_software_version(
             assert wait_for(lambda: version() == "26.2")
     finally:
         publish(topic, None, retain=True)
+
+
+def test_self_test_events_land_in_db(
+    streaming_database: tuple[sqlite3.Cursor, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cursor, _ = streaming_database
+    monkeypatch.setattr(m2db, "source_to_sinks", [])
+    topic = "pioreactor/history-test/$experiment/events/self_test"
+    now = current_utc_datetime()
+    result = structs.SelfTestResult(
+        run_id="example",
+        model_name="example",
+        model_version="1.0",
+        hardware_version="1.1",
+        firmware_version=None,
+        software_version="26.1",
+        rpi_version="Pi",
+        test_name="stirring",
+        started_at=now,
+        finished_at=now,
+        passed=True,
+        error=None,
+        measurements={"measured_rpms": [120, 210]},
+    )
+
+    def received() -> bool:
+        publish(topic, encode(result), retain=False)
+        return cursor.execute("SELECT COUNT(*) FROM self_test_results").fetchone() == (1,)
+
+    with m2db.start_mqtt_to_db_streaming():
+        assert wait_for(received)
+        publish(topic, encode(result), retain=False)
+        result.run_id = "second"
+        publish(topic, encode(result), retain=False)
+        assert wait_for(lambda: cursor.execute("SELECT COUNT(*) FROM self_test_results").fetchone() == (2,))
+    assert (
+        cursor.execute(
+            """SELECT run_id, pioreactor_unit, json_extract(measurements, '$.measured_rpms[1]')
+        FROM self_test_results ORDER BY run_id"""
+        ).fetchall()
+        == [("example", "history-test", 210), ("second", "history-test", 210)]
+    )

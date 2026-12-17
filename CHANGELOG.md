@@ -13,6 +13,7 @@
 
 #### Enhancements
 
+ - Added self-test history to the leader’s `self_test_results` table. Each completed test records its outcome, diagnostic measurements, and the Pioreactor’s model, hardware, firmware, and software versions. Use `run_id` to group tests from the same run.
  - Updated experiment profiles to read job state and settings directly from the worker over HTTP. Existing expressions keep their syntax. For example, `::stirring:$state == disconnected` matches a clean stop and stays unavailable until the worker has a recorded run.
  - Added `workers_at_first_assignment` to `manifest.json` in experiment exports. It lists each Pioreactor’s model, model version, and software version as known to the leader when first assigned. Missing values and versions for assignments made before this update appear as `null`.
  - Performance improvements.

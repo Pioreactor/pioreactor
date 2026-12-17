@@ -8,6 +8,7 @@ from typing import cast
 import click
 from msgspec import Struct
 from msgspec.json import decode as msgspec_loads
+from msgspec.structs import asdict
 from pioreactor import structs
 from pioreactor import types as pt
 from pioreactor.automations import events as automation_events  # noqa: F401
@@ -370,6 +371,15 @@ def parse_liquid_volume(topic: str, payload: pt.MQTTMessagePayload) -> ParsedSql
     }
 
 
+def parse_self_test_result(topic: str, payload: pt.MQTTMessagePayload) -> ParsedSqliteRow:
+    result = msgspec_loads(payload, type=structs.SelfTestResult)
+    return {
+        **asdict(result),
+        "pioreactor_unit": produce_metadata(topic).pioreactor_unit,
+        "measurements": dumps(result.measurements),
+    }
+
+
 def parse_logs(topic: str, payload: pt.MQTTMessagePayload) -> ParsedSqliteRow:
     metadata = produce_metadata(topic)
     log = msgspec_loads(payload, type=structs.Log)
@@ -535,6 +545,14 @@ def add_default_source_to_sinks() -> list[TopicToParserToTable]:
             ),
         ]
     )
+    if am_I_leader():
+        register_source_to_sink(
+            TopicToParserToTable(
+                f"pioreactor/+/{UNIVERSAL_EXPERIMENT}/events/self_test",
+                parse_self_test_result,
+                "self_test_results",
+            )
+        )
     return source_to_sinks
 
 

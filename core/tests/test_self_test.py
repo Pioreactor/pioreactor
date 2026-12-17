@@ -10,11 +10,21 @@ from unittest.mock import MagicMock
 
 import pytest
 from click.testing import CliRunner
+from msgspec.json import decode
 from pioreactor.actions import self_test as self_test_mod
 from pioreactor.actions.self_test import click_self_test
 from pioreactor.actions.self_test import get_all_tests
 from pioreactor.actions.self_test import register_self_tests
 from pioreactor.actions.self_test import run_tests
+
+
+class FakeLifecycle(self_test_mod.SelfTestLifecycle):
+    def __init__(self) -> None:
+        self.unit = "unit"
+        self.experiment = "$experiment"
+        self.exit_event = Event()
+        self.publish_setting = MagicMock()
+        self.mqtt_client = MagicMock()
 
 
 @pytest.fixture(autouse=True)
@@ -58,7 +68,7 @@ def test_camera_self_test_reports_capture_result_and_cleans_up(
             image_path.unlink()
 
     monkeypatch.setattr(self_test_mod, "camera_captured_image", capture)
-    managed_state = SimpleNamespace(exit_event=Event(), publish_setting=MagicMock())
+    managed_state = FakeLifecycle()
     results = run_tests(
         [self_test_mod.test_camera_capture],
         managed_state,
@@ -75,7 +85,7 @@ def test_camera_self_test_reports_capture_result_and_cleans_up(
 
 
 def test_run_tests_success_and_failure_counts() -> None:
-    managed_state = SimpleNamespace(exit_event=Event(), publish_setting=MagicMock())
+    managed_state = FakeLifecycle()
     logger = MagicMock()
     called_tests: list[str] = []
 
@@ -97,7 +107,7 @@ def test_run_tests_success_and_failure_counts() -> None:
 
 
 def test_run_tests_stops_when_exit_event_is_set() -> None:
-    managed_state = SimpleNamespace(exit_event=Event(), publish_setting=MagicMock())
+    managed_state = FakeLifecycle()
     logger = MagicMock()
     called_tests: list[str] = []
 
@@ -120,7 +130,7 @@ def test_run_tests_stops_when_exit_event_is_set() -> None:
 
 
 def test_run_tests_times_out_and_continues_to_next_test(monkeypatch: pytest.MonkeyPatch) -> None:
-    managed_state = SimpleNamespace(exit_event=Event(), publish_setting=MagicMock())
+    managed_state = FakeLifecycle()
     logger = MagicMock()
     called_tests: list[str] = []
     monkeypatch.setattr("pioreactor.actions.self_test.SELF_TEST_TIMEOUT_SECONDS", 0.01)
@@ -145,7 +155,7 @@ def test_run_tests_times_out_and_continues_to_next_test(monkeypatch: pytest.Monk
 
 
 def test_run_tests_timeout_still_executes_test_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
-    managed_state = SimpleNamespace(exit_event=Event(), publish_setting=MagicMock())
+    managed_state = FakeLifecycle()
     logger = MagicMock()
     cleaned_up = False
     monkeypatch.setattr("pioreactor.actions.self_test.SELF_TEST_TIMEOUT_SECONDS", 0.01)
@@ -171,7 +181,7 @@ def test_run_tests_timeout_still_executes_test_cleanup(monkeypatch: pytest.Monke
 
 
 def test_run_tests_does_not_swallow_keyboard_interrupt() -> None:
-    managed_state = SimpleNamespace(exit_event=Event(), publish_setting=MagicMock())
+    managed_state = FakeLifecycle()
     logger = MagicMock()
 
     def interrupted(managed_state, logger, unit: str, experiment: str) -> None:
@@ -179,6 +189,7 @@ def test_run_tests_does_not_swallow_keyboard_interrupt() -> None:
 
     with pytest.raises(KeyboardInterrupt):
         run_tests([interrupted], managed_state, logger, unit="unit", testing_experiment="experiment")
+    managed_state.mqtt_client.publish.assert_not_called()
 
     managed_state.publish_setting.assert_not_called()
 
@@ -225,7 +236,8 @@ def test_self_test_cli_reports_results_for_selected_checks(
 ) -> None:
     checks: list[str] = []
     retained: dict[str, int | None] = {"all_tests_passed": 1}
-    managed_state = SimpleNamespace(exit_event=Event(), publish_setting=retained.__setitem__)
+    managed_state = FakeLifecycle()
+    managed_state.publish_setting.side_effect = retained.__setitem__
 
     def display(*_args: object) -> None:
         checks.append("display")
@@ -236,7 +248,7 @@ def test_self_test_cli_reports_results_for_selected_checks(
 
     monkeypatch.setattr(self_test_mod, "get_all_tests", lambda: [display, connection])
     monkeypatch.setattr(self_test_mod, "local_persistent_storage", lambda _name: nullcontext(prior_results))
-    monkeypatch.setattr(self_test_mod, "managed_lifecycle", lambda *_args: nullcontext(managed_state))
+    monkeypatch.setattr(self_test_mod, "SelfTestLifecycle", lambda *_args: nullcontext(managed_state))
     monkeypatch.setattr(self_test_mod, "create_logger", lambda *args, **kwargs: MagicMock())
     monkeypatch.setattr(self_test_mod, "is_pio_job_running", lambda _jobs: [False])
 
@@ -247,3 +259,31 @@ def test_self_test_cli_reports_results_for_selected_checks(
     assert retained["all_tests_passed"] == summary
     if exit_code == 2:
         assert "No selected self-tests match 'unknown'" in result.output
+
+
+def test_measurement_history(monkeypatch: pytest.MonkeyPatch) -> None:
+    state = FakeLifecycle()
+    monkeypatch.setattr(self_test_mod, "is_HAT_present", lambda: True)
+    monkeypatch.setattr(self_test_mod, "voltage_in_aux", lambda: 19.5)
+    monkeypatch.setattr(self_test_mod.version, "get_firmware_version", lambda: (1, 2))
+    monkeypatch.setattr(self_test_mod, "local_persistent_storage", lambda _: nullcontext({}))
+    monkeypatch.setattr(
+        self_test_mod,
+        "get_pioreactor_model",
+        lambda: SimpleNamespace(model_name="example", model_version="2.0"),
+    )
+    tests = [self_test_mod.test_aux_power_is_not_too_high, self_test_mod.test_pioreactor_HAT_present]
+    run_tests(tests, state, MagicMock(), state.unit, state.experiment)
+
+    calls = state.mqtt_client.publish.call_args_list
+    assert len(calls) == 2
+    assert all(
+        c.args[0] == "pioreactor/unit/$experiment/events/self_test" and not c.kwargs["retain"] for c in calls
+    )
+    failed, passed = [decode(c.args[1]) for c in calls]
+    assert failed["run_id"] == passed["run_id"]
+    assert failed["measurements"] == {"aux_voltage": 19.5}
+    assert failed["passed"] is False and failed["error"]
+    assert passed["passed"] is True and passed["measurements"] == {}
+    for row in (failed, passed):
+        assert (row["model_name"], row["model_version"], row["firmware_version"]) == ("example", "2.0", "1.2")

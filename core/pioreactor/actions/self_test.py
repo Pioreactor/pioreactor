@@ -13,12 +13,18 @@ from functools import cache
 from json import dumps
 from time import sleep
 from types import FrameType
+from typing import Any
 from typing import Callable
 from typing import cast
 from typing import Iterator
+from uuid import uuid4
 
 import click
+from msgspec.json import encode
+from pioreactor import exc
 from pioreactor import plugin_management
+from pioreactor import structs
+from pioreactor import version
 from pioreactor.actions.led_intensity import ALL_LED_CHANNELS
 from pioreactor.actions.led_intensity import change_leds_intensities_temporarily
 from pioreactor.actions.led_intensity import led_intensity
@@ -38,6 +44,7 @@ from pioreactor.hardware import is_heating_pcb_present
 from pioreactor.hardware import voltage_in_aux
 from pioreactor.logging import create_logger
 from pioreactor.logging import CustomLogger
+from pioreactor.pubsub import QOS
 from pioreactor.states import JobState
 from pioreactor.types import LedChannel
 from pioreactor.types import PdChannel
@@ -48,6 +55,8 @@ from pioreactor.utils import SummableDict
 from pioreactor.utils.math_helpers import correlation
 from pioreactor.utils.math_helpers import mean
 from pioreactor.utils.math_helpers import variance
+from pioreactor.utils.timing import current_utc_datetime
+from pioreactor.whoami import get_pioreactor_model
 from pioreactor.whoami import get_unit_name
 from pioreactor.whoami import is_testing_env
 from pioreactor.whoami import UNIVERSAL_EXPERIMENT
@@ -57,7 +66,32 @@ if is_testing_env():
 
 
 SELF_TEST_TIMEOUT_SECONDS = 180.0
-type SelfTest = Callable[[managed_lifecycle, CustomLogger, str, str], None]
+
+
+class SelfTestLifecycle(managed_lifecycle):
+    measurements: dict[str, Any]
+
+    def record(self, **measurements: Any) -> None:
+        self.measurements.update(measurements)
+
+    def publish_history(self, result: structs.SelfTestResult, logger: CustomLogger) -> None:
+        # History delivery must not change the outcome of a hardware check.
+        try:
+            assert self.mqtt_client is not None
+            info = self.mqtt_client.publish(
+                f"pioreactor/{self.unit}/{self.experiment}/events/self_test",
+                encode(result),
+                qos=QOS.EXACTLY_ONCE,
+                retain=False,
+            )
+            info.wait_for_publish(timeout=5)
+            if not info.is_published():
+                logger.warning("Timed out publishing self-test history.")
+        except Exception as e:
+            logger.warning(f"Unable to publish self-test history: {e}")
+
+
+type SelfTest = Callable[[SelfTestLifecycle, CustomLogger, str, str], None]
 REGISTERED_SELF_TESTS: list[SelfTest] = []
 
 
@@ -97,13 +131,13 @@ def timeout_self_test(test_name: str, timeout_seconds: float) -> Iterator[None]:
 
 
 def test_pioreactor_HAT_present(
-    managed_state: managed_lifecycle, logger: CustomLogger, unit: str, experiment: str
+    managed_state: SelfTestLifecycle, logger: CustomLogger, unit: str, experiment: str
 ) -> None:
     assert is_HAT_present(), "HAT is not connected"
 
 
 def test_REF_is_in_correct_position(
-    managed_state: managed_lifecycle, logger: CustomLogger, unit: str, experiment: str
+    managed_state: SelfTestLifecycle, logger: CustomLogger, unit: str, experiment: str
 ) -> None:
     # Toggle stirring between SLEEPING and READY. The REF channel should have a much smaller
     # ON/OFF effect than signal channels if it is physically in the REF position.
@@ -122,7 +156,13 @@ def test_REF_is_in_correct_position(
     test_channels = {str(channel): "90" for channel, angle in pd_channels.items()}
 
     all_channels = [cast(PdChannel, channel) for channel in test_channels]
+    phases: list[dict] = []
     relative_effect_per_channel: dict[PdChannel, list[float]] = {channel: [] for channel in all_channels}
+    managed_state.record(
+        reference_channel=reference_channel,
+        phase_medians=phases,
+        relative_effects=relative_effect_per_channel,
+    )
 
     with (
         stirring.start_stirring(
@@ -172,6 +212,7 @@ def test_REF_is_in_correct_position(
         for _ in range(n_cycles):
             off_medians = collect_phase_medians(JobState.SLEEPING)
             on_medians = collect_phase_medians(JobState.READY)
+            phases.append({"off": off_medians, "on": on_medians})
             for channel in all_channels:
                 EPS = 1e-9
                 relative_effect_per_channel[channel].append(
@@ -183,6 +224,7 @@ def test_REF_is_in_correct_position(
         channel: float(median(relative_effects))
         for channel, relative_effects in relative_effect_per_channel.items()
     }
+    managed_state.record(median_relative_effects=effect_per_channel)
     ref_effect = effect_per_channel[reference_channel]
     signal_effects = {channel: effect_per_channel[channel] for channel in signal_channels}
     highest_signal_channel = max(signal_effects, key=signal_effects.__getitem__)
@@ -208,7 +250,7 @@ def test_REF_is_in_correct_position(
 
 
 def test_all_positive_correlations_between_pds_and_leds(
-    managed_state: managed_lifecycle, logger: CustomLogger, unit: str, experiment: str
+    managed_state: SelfTestLifecycle, logger: CustomLogger, unit: str, experiment: str
 ) -> None:
     """
     This tests that there is a positive correlation between the IR LED channel, and the photodiodes
@@ -274,6 +316,13 @@ def test_all_positive_correlations_between_pds_and_leds(
                 varying_intensity_results: dict[PdChannel, list[float]] = {
                     pd_channel: [] for pd_channel in pd_channels_available
                 }
+                correlations: dict[PdChannel, float] = {}
+                managed_state.record(
+                    led_channel=led_channel,
+                    intensities=INTENSITIES,
+                    voltages=varying_intensity_results,
+                    correlations=correlations,
+                )
                 for intensity in INTENSITIES:
                     # turn on the LED to set intensity
                     led_intensity(
@@ -322,6 +371,7 @@ def test_all_positive_correlations_between_pds_and_leds(
         # compute the linear correlation between the intensities and observed PD measurements
         for pd_channel in pd_channels_available:
             measured_correlation = round(correlation(INTENSITIES, varying_intensity_results[pd_channel]), 2)
+            correlations[pd_channel] = measured_correlation
             results[(led_channel, pd_channel)] = measured_correlation
             logger.debug(f"Corr({led_channel}, {pd_channel}) = {measured_correlation}")
             logger.debug(
@@ -373,7 +423,7 @@ def test_all_positive_correlations_between_pds_and_leds(
 
 
 def test_ambient_light_interference(
-    managed_state: managed_lifecycle, logger: CustomLogger, unit: str, experiment: str
+    managed_state: SelfTestLifecycle, logger: CustomLogger, unit: str, experiment: str
 ) -> None:
     # test ambient light IR interference. With all LEDs off, and the Pioreactor not in a sunny room, we should see near 0 light.
     assert is_HAT_present(), "HAT is not detected."
@@ -396,6 +446,7 @@ def test_ambient_light_interference(
     )
 
     readings = adc_reader.take_reading()
+    managed_state.record(voltages={ch: readings[ch].reading for ch in pd_channels_available})
 
     assert all(
         [readings[pd_channel].reading < 0.080 for pd_channel in pd_channels_available]
@@ -403,7 +454,7 @@ def test_ambient_light_interference(
 
 
 def test_dark_offset_correction_is_effective(
-    managed_state, logger: CustomLogger, unit: str, experiment: str
+    managed_state: SelfTestLifecycle, logger: CustomLogger, unit: str, experiment: str
 ) -> None:
     assert is_HAT_present(), "HAT is not detected."
     pd_channels_available = list(get_available_pd_channels())
@@ -453,6 +504,8 @@ def test_dark_offset_correction_is_effective(
     sleep(0.125)
     adc_reader.clear_batched_readings()
 
+    dark_stats: dict[PdChannel, dict[str, float]] = {}
+    managed_state.record(corrected_dark_voltages=corrected_dark_readings_by_channel, statistics=dark_stats)
     for _ in range(8):
         reading = adc_reader.take_reading()
         for pd_channel in pd_channels_available:
@@ -466,6 +519,7 @@ def test_dark_offset_correction_is_effective(
     for pd_channel, corrected_dark_readings in corrected_dark_readings_by_channel.items():
         corrected_dark_mean = mean(corrected_dark_readings)
         corrected_dark_variance = variance(corrected_dark_readings)
+        dark_stats[pd_channel] = {"mean": corrected_dark_mean, "variance": corrected_dark_variance}
         assert (
             corrected_dark_mean <= MAX_CORRECTED_DARK_MEAN
         ), f"Dark offset correction left pd{pd_channel} too far from baseline: {corrected_dark_readings}"
@@ -475,7 +529,7 @@ def test_dark_offset_correction_is_effective(
 
 
 def test_REF_is_lower_than_0_dot_256_volts(
-    managed_state: managed_lifecycle, logger: CustomLogger, unit: str, experiment: str
+    managed_state: SelfTestLifecycle, logger: CustomLogger, unit: str, experiment: str
 ) -> None:
     assert is_HAT_present(), "HAT is not detected."
     pd_channels = config["od_config.photodiode_channel"]
@@ -517,7 +571,8 @@ def test_REF_is_lower_than_0_dot_256_volts(
         experiment=experiment,
         verbose=False,
     ):
-        samples = []
+        samples: list[float] = []
+        managed_state.record(reference_channel=reference_channel, ir_intensity=ir_intensity, voltages=samples)
 
         sleep(1.0)  # let the LED warm up => more stable
         adc_reader.tune_adc_with_ir_on()  # tune under illuminated conditions
@@ -525,31 +580,37 @@ def test_REF_is_lower_than_0_dot_256_volts(
         for i in range(6):
             samples.append(adc_reader.take_reading()[reference_channel].reading)
 
+        sample_mean = mean(samples)
+        sample_variance = variance(samples)
+        managed_state.record(mean=sample_mean, variance=sample_variance)
         lb, ub = 0.001, 1.0
         assert (
-            lb <= mean(samples) <= ub
-        ), f"Recorded {mean(samples):0.3f} in REF, should ideally be between {lb} and {ub}. Current IR LED: {ir_intensity}%."
+            lb <= sample_mean <= ub
+        ), f"Recorded {sample_mean:0.3f} in REF, should ideally be between {lb} and {ub}. Current IR LED: {ir_intensity}%."
 
-        # also check for stability: the std. of the reference should be quite low:
+        # Check the stability of the reference signal.
         assert (
-            variance(samples) < 1e-2
-        ), f"Too much noise in REF channel, observed {variance(samples)}. Data: {samples}."
+            sample_variance < 1e-2
+        ), f"Too much noise in REF channel, observed {sample_variance}. Data: {samples}."
         logger.debug(f"data: {samples}")
 
 
 def test_PD_is_near_0_volts_for_blank(
-    managed_state: managed_lifecycle, logger: CustomLogger, unit: str, experiment: str
+    managed_state: SelfTestLifecycle, logger: CustomLogger, unit: str, experiment: str
 ) -> None:
     assert is_HAT_present(), "HAT is not detected."
 
     pd_channels = config["od_config.photodiode_channel"]
     signal_pd_channels = {k: v for k, v in pd_channels.items() if v != REF_keyword}
 
+    channels: dict[str, dict] = {}
+    managed_state.record(channels=channels)
     for channel, angle in signal_pd_channels.items():
         channel = cast(PdChannel, channel)
         assert angle in ["90", "45", "135"], f"Angle {angle} not valid for this test."
 
-        signals = []
+        signals: list[float] = []
+        channels[channel] = {"angle": angle, "voltages": signals}
 
         with start_od_reading(
             channels={channel: angle},
@@ -567,6 +628,7 @@ def test_PD_is_near_0_volts_for_blank(
                     break
 
         mean_signal = mean(signals)
+        channels[channel]["mean"] = mean_signal
 
         threshold = {"90": 0.035, "45": 0.035, "135": 0.15}[angle]
         assert (
@@ -575,18 +637,19 @@ def test_PD_is_near_0_volts_for_blank(
 
 
 def test_detect_heating_pcb(
-    managed_state: managed_lifecycle, logger: CustomLogger, unit: str, experiment: str
+    managed_state: SelfTestLifecycle, logger: CustomLogger, unit: str, experiment: str
 ) -> None:
     assert is_heating_pcb_present(), "Heater PCB is not connected, or i2c is not working."
 
 
 def test_positive_correlation_between_temperature_and_heating(
-    managed_state: managed_lifecycle, logger: CustomLogger, unit: str, experiment: str
+    managed_state: SelfTestLifecycle, logger: CustomLogger, unit: str, experiment: str
 ) -> None:
     assert is_heating_pcb_present(), "Heater PCB is not connected, or i2c is not working."
 
-    measured_pcb_temps = []
+    measured_pcb_temps: list[float] = []
     dcs = list(range(0, 30, 3))
+    managed_state.record(duty_cycles=dcs, measured_pcb_temps=measured_pcb_temps)
 
     with OnlyRecordTemperature(unit=unit, experiment=experiment) as tc:
         logger.debug("Varying heating.")
@@ -597,6 +660,7 @@ def test_positive_correlation_between_temperature_and_heating(
 
         tc._update_heater(0)
         measured_correlation = round(correlation(dcs, measured_pcb_temps), 2)
+        managed_state.record(correlation=measured_correlation)
         logger.debug(f"Correlation between temp sensor and heating: {measured_correlation}")
         logger.debug(f"{measured_pcb_temps=}\n{dcs=}")
         assert (
@@ -605,25 +669,28 @@ def test_positive_correlation_between_temperature_and_heating(
 
 
 def test_aux_power_is_not_too_high(
-    client: managed_lifecycle, logger: CustomLogger, unit: str, experiment: str
+    managed_state: SelfTestLifecycle, logger: CustomLogger, unit: str, experiment: str
 ) -> None:
     assert is_HAT_present(), "HAT was not detected."
     aux_voltage = voltage_in_aux()
+    managed_state.record(aux_voltage=aux_voltage)
     assert aux_voltage <= 18.0, f"Voltage measured {aux_voltage} > 18.0V"
 
 
 def test_positive_correlation_between_rpm_and_stirring(
-    client: managed_lifecycle, logger: CustomLogger, unit: str, experiment: str
+    managed_state: SelfTestLifecycle, logger: CustomLogger, unit: str, experiment: str
 ) -> None:
     assert is_HAT_present(), "HAT was not detected."
     assert is_heating_pcb_present(), "Heating PCB was not detected."
     aux_voltage = voltage_in_aux()
+    managed_state.record(aux_voltage=aux_voltage)
     assert aux_voltage <= 18.0, f"Voltage measured {aux_voltage} > 18.0V"
 
     initial_dc = config.getfloat("stirring.config", "initial_duty_cycle")
 
-    dcs = []
-    measured_rpms = []
+    dcs: list[float] = []
+    measured_rpms: list[float] = []
+    managed_state.record(duty_cycles=dcs, measured_rpms=measured_rpms)
     n_samples = 8
     start = min(initial_dc * 1.2, 100)
     end = max(initial_dc * 0.8, 5)
@@ -652,16 +719,19 @@ def test_positive_correlation_between_rpm_and_stirring(
                 dcs.append(dc)
 
         measured_correlation = round(correlation(dcs, measured_rpms), 2)
+        managed_state.record(correlation=measured_correlation)
         logger.debug(f"Correlation between stirring RPM and duty cycle: {measured_correlation}")
         logger.debug(f"{dcs=}, {measured_rpms=}")
         assert measured_correlation > 0.9, f"RPM correlation not high enough: {(dcs, measured_rpms)}"
 
 
 def test_camera_capture(
-    managed_state: managed_lifecycle, logger: CustomLogger, unit: str, experiment: str
+    managed_state: SelfTestLifecycle, logger: CustomLogger, unit: str, experiment: str
 ) -> None:
     with camera_captured_image(unit, experiment=experiment, capture_focus_score=False) as (image_path, _):
-        assert image_path.stat().st_size > 0, "Camera captured an empty image."
+        size = image_path.stat().st_size
+        managed_state.record(image_size_bytes=size)
+        assert size > 0, "Camera captured an empty image."
 
 
 BUILTIN_SELF_TESTS: tuple[SelfTest, ...] = (
@@ -689,11 +759,18 @@ def get_builtin_self_tests() -> list[SelfTest]:
 
 def run_tests(
     tests_to_run: list[SelfTest],
-    managed_state: managed_lifecycle,
+    managed_state: SelfTestLifecycle,
     logger: CustomLogger,
     unit: str,
     testing_experiment: str,
 ) -> SummableDict:
+    try:
+        model = get_pioreactor_model()
+    except (exc.NoModelAssignedError, exc.UnknownModelAssignedError):
+        model = None
+
+    run_id = str(uuid4())
+    firmware_version = version.tuple_to_text(version.get_firmware_version()) or None
     count_tested = 0
     count_passed = 0
     failed_tests: list[str] = []
@@ -704,19 +781,37 @@ def run_tests(
 
         test_name = test.__name__
 
-        success = True
+        managed_state.measurements = {}
+        started_at = current_utc_datetime()
+        error = None
         logger.debug(f"Starting test {test_name}...")
         try:
             with timeout_self_test(test_name, SELF_TEST_TIMEOUT_SECONDS):
                 test(managed_state, logger, unit, testing_experiment)
         except SelfTestTimedOut as e:
-            success = False
+            error = str(e) or type(e).__name__
             logger.warning(str(e))
         except Exception as e:
-            success = False
+            error = str(e) or type(e).__name__
             logger.debug(e, exc_info=True)
             logger.warning(f"{test_name.replace('_', ' ')}: {e}")
 
+        success = error is None
+        result = structs.SelfTestResult(
+            run_id=run_id,
+            model_name=model.model_name if model else None,
+            model_version=model.model_version if model else None,
+            hardware_version=version.tuple_to_text(version.hardware_version_info) or None,
+            firmware_version=firmware_version,
+            software_version=version.__version__,
+            rpi_version=version.rpi_version_info,
+            test_name=test_name,
+            started_at=started_at,
+            finished_at=current_utc_datetime(),
+            passed=success,
+            error=error,
+            measurements=managed_state.measurements,
+        )
         logger.debug(f"{test_name}: {'✅' if success else '❌'}")
 
         count_tested += 1
@@ -728,6 +823,7 @@ def run_tests(
 
         with local_persistent_storage("self_test_results") as c:
             c[test_name] = int(success)
+        managed_state.publish_history(result, logger)
 
     return SummableDict(
         {
@@ -765,7 +861,7 @@ def click_self_test(k: str | None, retry_failed: bool) -> None:
     testing_experiment = UNIVERSAL_EXPERIMENT
     logger = create_logger("self_test", unit=unit, experiment=testing_experiment)
 
-    with managed_lifecycle(unit, testing_experiment, "self_test") as managed_state:
+    with SelfTestLifecycle(unit, testing_experiment, "self_test") as managed_state:
         if any(
             is_pio_job_running(
                 ["od_reading", "temperature_automation", "stirring", "dosing_automation", "led_automation"]
