@@ -216,7 +216,9 @@ def test_leave_cluster_undoes_join_and_can_run_twice(join_env: dict[str, Mock]) 
     assert not shared_config.exists()
     assert unit_config.exists()
     join_env["jobs"].return_value.__enter__.return_value.kill_jobs.assert_called_with(all_jobs=True)
-    join_env["sudo"].assert_called_with("rm", "-f", str(cluster_membership.CHRONY_LEADER_SOURCE))
+    join_env["sudo"].assert_called_with(
+        "rm", "-f", str(cluster_membership.CHRONY_LEADER_SOURCE), str(cluster_membership.SSH_POLICY)
+    )
 
 
 def test_leave_cluster_is_a_noop_on_the_leader(join_env: dict[str, Mock]) -> None:

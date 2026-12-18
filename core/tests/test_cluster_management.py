@@ -111,6 +111,9 @@ class _AddWorkerEvents:
             "cp_file_across_cluster",
             lambda unit, source, target, timeout: self.events.append(("stage", unit, source, target)),
         )
+        monkeypatch.setattr(
+            cluster_management, "secure_worker_ssh", lambda *args: self.events.append(("secure", *args))
+        )
         monkeypatch.setattr(cluster_management.networking, "ssh", ssh)
         monkeypatch.setattr(cluster_management.subprocess, "run", run)
 
@@ -181,7 +184,7 @@ def test_add_worker_registers_before_configuring_then_reboots(
     result = CliRunner().invoke(add_worker, args)
 
     assert result.exit_code == 0, result.output
-    assert events.names() == ["ssh_setup", "register", "stage", "join", "reboot"]
+    assert events.names() == ["ssh_setup", "register", "stage", "join", "secure", "reboot"]
     register = events.events[1]
     assert register[1] == {
         "pioreactor_unit": "unit1",
@@ -195,7 +198,8 @@ def test_add_worker_registers_before_configuring_then_reboots(
     _, _, join_command, detached = events.events[3]
     assert staged_file in join_command
     assert detached is False
-    assert events.events[4] == ("reboot", "10.0.0.5", True)
+    assert events.events[4] == ("secure", "unit1", "10.0.0.5", "leader")
+    assert events.events[5] == ("reboot", "10.0.0.5", True)
     assert "cluster join " in join_command
     assert "--staged-config " in join_command
     assert ("--model-name pioreactor_40ml --model-version 1.5" in join_command) is selected
@@ -269,3 +273,17 @@ def test_assign_worker_reports_saved_assignment_and_mqtt_retry_advice(
     assert result.exit_code != 0
     assert "Assignment saved" in result.output
     assert "Retry the same assignment." in result.output
+
+
+def test_failed_ssh_confirmation_does_not_reboot_during_rollback(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    events = _AddWorkerEvents(monkeypatch)
+    monkeypatch.setattr(cluster_management, "_find_reachable_worker_add_address", lambda *a: "10.0.0.5")
+    monkeypatch.setattr(
+        cluster_management, "secure_worker_ssh", Mock(side_effect=cluster_management.SSHError("offline"))
+    )
+    result = CliRunner().invoke(add_worker, ["unit1"])
+    assert result.exit_code == 1
+    assert "joined but was not rebooted" in result.output
+    assert "reboot" not in events.names()

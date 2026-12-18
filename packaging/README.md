@@ -113,3 +113,26 @@ worker's local queue.
 
 The profile runner publishes profile names on the leader's broker, where the
 database writer records them in `experiment_profile_runs`.
+
+### Worker access
+
+The packaged worker broker listens on `127.0.0.1:1883`. Use the leader for
+LAN MQTT clients. On promotion the broker restores the packaged network
+listener only if Pioreactor changed it during enrollment.
+
+After joining, the leader verifies a fresh SSH public-key login to the
+expected worker, checks membership, and disables password and keyboard-interactive
+authentication. A second key login must confirm the change within 90 seconds
+or the worker restores its previous SSH settings. Leave the worker
+powered on during this check. The SSH policy on the leader is unchanged.
+
+The release migration runs once on the leader 15 minutes after its update,
+allowing time for workers to upgrade. Offline, outdated or unverified workers
+retain their existing SSH policy. Check `journalctl -u pioreactor-worker-ssh`
+for warnings. Re-enroll skipped workers after verifying their host keys.
+Administrators can connect from the
+leader with `ssh pioreactor@UNIT.local`.
+
+Leaving the cluster removes only `/etc/ssh/sshd_config.d/00-pioreactor-worker.conf`.
+The previous SSH policy takes effect on reboot so another leader can enroll
+the unit. Restrict access to the cluster leave API on untrusted networks.

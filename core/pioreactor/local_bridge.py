@@ -6,8 +6,10 @@ Only standard-library imports belong here.
 """
 import configparser
 import os
+import re
 import socket
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -65,7 +67,27 @@ def prepare_broker(config: configparser.ConfigParser, unit: str, fragment: Path)
     return True
 
 
-def main(dot_pioreactor: Path, unit: str, fragment: Path) -> int:
+def configure_listener(path: Path, worker: bool) -> None:
+    """Change only the packaged TCP listener. Preserve custom loopback bindings on promotion."""
+    public = "listener 1883"
+    local = "listener 1883 127.0.0.1"
+    marker = "# Pioreactor worker TCP listener"
+    text = path.read_text(encoding="utf-8")
+    before, after = public, f"{marker}\n{local}"
+    if not worker:
+        before, after = after, before
+    updated = re.sub(f"^{re.escape(before)}$", after, text, flags=re.MULTILINE)
+    if updated == text:
+        if worker and local not in text.splitlines():
+            raise ValueError("Expected the packaged MQTT listener or a loopback listener on port 1883.")
+        return
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as pending:
+        pending.write(updated.encode())
+        os.fchmod(pending.fileno(), path.stat().st_mode & 0o777)
+    os.replace(pending.name, path)
+
+
+def main(dot_pioreactor: Path, unit: str, fragment: Path, broker_config: Path) -> int:
     """Exit code for systemd's ExecCondition: 0 starts Mosquitto, 1 skips it, and 255 fails it."""
     config = configparser.ConfigParser(strict=False, allow_no_value=True)
     config.optionxform = str  # type: ignore[assignment,method-assign]
@@ -81,7 +103,12 @@ def main(dot_pioreactor: Path, unit: str, fragment: Path) -> int:
         return 0
 
     try:
-        return 0 if prepare_broker(config, unit, fragment) else 1
+        if not prepare_broker(config, unit, fragment):
+            return 1
+        leader = config.get("cluster.topology", "leader_hostname", fallback="")
+        if leader:
+            configure_listener(broker_config, worker=leader != unit)
+        return 0
     except (OSError, ValueError, KeyError, configparser.Error) as exc:
         print(exc, file=sys.stderr)
         return 255
@@ -94,5 +121,6 @@ if __name__ == "__main__":
             Path("/home/pioreactor/.pioreactor"),
             socket.gethostname(),
             Path("/etc/mosquitto/pioreactor.d/bridge.conf"),
+            Path("/etc/mosquitto/mosquitto.conf"),
         )
     )

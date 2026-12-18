@@ -30,6 +30,7 @@ from pioreactor.unit_model import report_model_to_leader
 from pioreactor.unit_model import save_local_model
 from pioreactor.utils.job_manager import JobManager
 from pioreactor.whoami import get_unit_name
+from pioreactor.worker_ssh import SSH_POLICY
 
 CHRONY_LEADER_SOURCE = Path("/etc/chrony/conf.d/pioreactor-leader.conf")
 
@@ -193,7 +194,7 @@ def leave_cluster(stop_activities: bool = False) -> bool:
 
     with JobManager() as manager:
         manager.kill_jobs(all_jobs=True)
-    _sudo("rm", "-f", str(CHRONY_LEADER_SOURCE))
+    _sudo("rm", "-f", str(CHRONY_LEADER_SOURCE), str(SSH_POLICY))
     if standalone is None:
         resolve_global_config_path().unlink(missing_ok=True)
     else:

@@ -32,6 +32,7 @@ from pioreactor.pubsub import subscribe
 from pioreactor.utils import networking
 from pioreactor.utils.locks import local_file_lock
 from pioreactor.utils.timing import catchtime
+from pioreactor.worker_ssh import secure_worker_ssh
 
 WORKER_SSH_SETUP_SCRIPT = "/usr/local/bin/add_new_pioreactor_worker_from_leader.sh"
 
@@ -242,6 +243,16 @@ def add_worker(
                 except HTTPException as error:
                     logger.warning(f"Could not roll back the inventory registration for {hostname}: {error}")
             raise
+        try:
+            secure_worker_ssh(hostname, worker_address, whoami.get_unit_name())
+        except SSHError as error:
+            # Rebooting now could cancel the worker's pending SSH rollback.
+            message = (
+                f"`{hostname}` joined but was not rebooted. Could not verify key-only SSH: {error}. "
+                "Check leader key access and retry enrollment."
+            )
+            logger.error(message)
+            raise click.ClickException(message) from error
         try:
             networking.ssh(worker_address, "sudo reboot")
         except SSHError as error:

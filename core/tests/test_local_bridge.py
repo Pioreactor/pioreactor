@@ -10,6 +10,7 @@ from pioreactor.config import get_leader_hostname
 from pioreactor.config import get_mqtt_connection
 from pioreactor.config import temporary_config_changes
 from pioreactor.local_bridge import bridge_topic_rules
+from pioreactor.local_bridge import configure_listener
 from pioreactor.local_bridge import main
 from pioreactor.local_bridge import prepare_broker
 from pioreactor.utils.sqlite_worker import Sqlite3Worker
@@ -116,30 +117,47 @@ def _write_config(dot_pioreactor: Path, text: str) -> None:
     ids=["missing", "unparseable", "blank-leader", "leader"],
 )
 def test_leader_broker_starts_unless_another_leader_is_named(tmp_path: Path, config_text: str | None) -> None:
+    broker = tmp_path / "mosquitto.conf"
+    broker.write_text("per_listener_settings true\nlistener 1883\nprotocol mqtt\n")
     dot_pioreactor = tmp_path / "dot"
     fragment = tmp_path / "bridge.conf"
     fragment.write_text("stale bridge from a previous boot\n")
     if config_text is not None:
         _write_config(dot_pioreactor, config_text)
 
-    assert main(dot_pioreactor, "leader", fragment) == 0
+    assert main(dot_pioreactor, "leader", fragment, broker) == 0
     assert not fragment.exists()
 
 
 def test_joined_unit_skips_broker_unless_opted_in(tmp_path: Path) -> None:
+    broker = tmp_path / "mosquitto.conf"
+    broker.write_text("per_listener_settings true\nlistener 1883\nprotocol mqtt\n")
     dot_pioreactor = tmp_path / "dot"
     database = tmp_path / "history.sqlite"
     fragment = tmp_path / "bridge.conf"
     joined = f"[cluster.topology]\nleader_hostname=leader\n[storage]\ndatabase={database}\n"
 
     _write_config(dot_pioreactor, joined)
-    assert main(dot_pioreactor, "worker", fragment) == 1
+    assert main(dot_pioreactor, "worker", fragment, broker) == 1
 
     _write_config(dot_pioreactor, joined + "[mqtt]\nlocal_bridge=true\n")
-    assert main(dot_pioreactor, "worker", fragment) == 255
+    assert main(dot_pioreactor, "worker", fragment, broker) == 255
     assert not database.exists()
     assert not fragment.exists()
 
     sqlite3.connect(database).close()
-    assert main(dot_pioreactor, "worker", fragment) == 0
+    assert main(dot_pioreactor, "worker", fragment, broker) == 0
     assert "connection worker-bridge" in fragment.read_text()
+
+    assert "listener 1883 127.0.0.1" in broker.read_text()
+    assert main(dot_pioreactor, "worker", fragment, broker) == 0
+    _write_config(dot_pioreactor, "[cluster.topology]\nleader_hostname=worker\n")
+    assert main(dot_pioreactor, "worker", fragment, broker) == 0
+    assert broker.read_text() == "per_listener_settings true\nlistener 1883\nprotocol mqtt\n"
+
+
+def test_promotion_preserves_custom_local_listener(tmp_path: Path) -> None:
+    broker = tmp_path / "mosquitto.conf"
+    broker.write_text("listener 1883 127.0.0.1\n")
+    configure_listener(broker, worker=False)
+    assert broker.read_text() == "listener 1883 127.0.0.1\n"

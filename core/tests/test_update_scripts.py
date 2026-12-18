@@ -218,3 +218,22 @@ def test_experiment_start_migration_rolls_back_a_failed_commit(tmp_path: Path) -
             "existing",
             "2026-01-01T00:00:00.000Z",
         )
+
+
+def test_worker_ssh_migration_checks_each_remote_worker_once(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from unittest.mock import Mock
+
+    from pioreactor.exc import SSHError
+
+    secure = Mock(side_effect=[SSHError("offline"), None])
+    monkeypatch.setattr("pioreactor.worker_ssh.secure_worker_ssh", secure)
+    monkeypatch.setattr("pioreactor.whoami.get_unit_name", lambda: "leader")
+    monkeypatch.setattr(
+        "pioreactor.cluster_management.get_workers_in_inventory", lambda: ("leader", "first", "second")
+    )
+    (migration,) = SCRIPT_DIRECTORY.parent.glob("*/migrate_worker_ssh.py")
+    runpy.run_path(str(migration))
+    assert [call.args[0] for call in secure.call_args_list] == ["first", "second"]
+    assert "first: offline" in capsys.readouterr().out

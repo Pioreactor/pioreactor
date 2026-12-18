@@ -2,6 +2,10 @@
 
 #### Breaking changes
 
+ - Disabled password SSH on enrolled workers after the leader verifies key access. Connect from the leader with `ssh pioreactor@WORKER.local`. Leaving the cluster restores the previous SSH policy on reboot.
+   - Existing clusters get one check 15 minutes after the leader updates. Offline or unverified workers keep their previous SSH settings. Check `journalctl -u pioreactor-worker-ssh` on the leader for skipped workers.
+ - Restricted bridged workers’ MQTT port `1883` and all units’ WebSocket port `9001` to localhost. Point network MQTT clients at the leader. Browser clients use the same-origin `/mqtt` proxy with read-only access.
+ - Masked MQTT passwords and local access point passphrases in configuration responses, history and ZIP downloads. Saving `<redacted>` preserves the current value. Keep a separate copy of credentials for restores to new units.
  - Replaced both `jobs/settings/job_name` GET routes with one request for the latest run of a job in an experiment. Use `GET /unit_api/experiments/<experiment>/jobs/<job_name>` on a worker or `GET /api/workers/<unit>/experiments/<experiment>/jobs/<job_name>` through the leader.
    - Read `state` at the top level and individual settings under `settings`, for example `settings.target_rpm`.
    - After a clean stop, the worker returns HTTP 200 with `"state": "disconnected"` and empty settings. An unknown state is `null`. HTTP 404 means the worker has no record of the job in that experiment.
