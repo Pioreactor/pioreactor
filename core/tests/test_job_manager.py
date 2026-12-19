@@ -105,6 +105,16 @@ def test_list_jobs_includes_long_running_jobs(job_manager: JobManager) -> None:
     assert listed_job_ids == {regular_job_id, long_running_job_id}
 
 
+def test_stop_led_for_deleted_experiment_uses_job_experiment(
+    job_manager: JobManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = Mock()
+    monkeypatch.setattr("pioreactor.utils.job_manager.run", run)
+    job_manager.register_and_set_running("unit", "exp1", "led_intensity", "test", 12345, "leader", False)
+    assert job_manager.kill_jobs(experiment="exp1") == 1
+    assert run.call_args.kwargs["env"]["EXPERIMENT"] == "exp1"
+
+
 def test_kill_all_jobs_excludes_long_running_jobs(
     job_manager: JobManager, monkeypatch: pytest.MonkeyPatch
 ) -> None:

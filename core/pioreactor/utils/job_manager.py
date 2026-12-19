@@ -340,7 +340,12 @@ class JobManager:
                 if job == "led_intensity":
                     # Best effort: a running OD reading can briefly hold the LED lock.
                     pio = environ.get("PIO_EXECUTABLE", "pio")
-                    run((pio, "run", "led_intensity", "--A", "0", "--B", "0", "--C", "0", "--D", "0"))
+                    # During experiment deletion the leader has already removed the assignment.
+                    experiment = query.get("experiment")
+                    run(
+                        (pio, "run", "led_intensity", "--A", "0", "--B", "0", "--C", "0", "--D", "0"),
+                        env={**environ, "EXPERIMENT": str(experiment)} if experiment else None,
+                    )
                     self.set_not_running(job_id)
                 elif pid <= 0:
                     raise OSError("The saved job has no positive process ID")

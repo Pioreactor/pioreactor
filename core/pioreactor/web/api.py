@@ -3549,15 +3549,37 @@ def create_experiment() -> ResponseReturnValue:
         abort_with(500, str(e))
 
 
+def _experiment_participation(column: t.Literal["pioreactor_unit", "experiment"]) -> str:
+    """Shared scope for history sync and deletion. Only the current membership can grant access."""
+    return f"""
+        SELECT a.pioreactor_unit, a.experiment, a.assigned_at, NULL AS unassigned_at,
+               h.model_name, h.model_version, h.software_version
+        FROM experiment_worker_assignments a
+        LEFT JOIN experiment_worker_assignments_history h USING (pioreactor_unit, experiment, assigned_at)
+        WHERE a.{column} = ?1
+        UNION ALL
+        SELECT h.pioreactor_unit, h.experiment, h.assigned_at, h.unassigned_at,
+               h.model_name, h.model_version, h.software_version
+        FROM experiment_worker_assignments_history h
+        JOIN workers w ON w.pioreactor_unit = h.pioreactor_unit AND w.added_at <= h.assigned_at
+        JOIN experiments e ON e.experiment = h.experiment AND e.created_at <= h.assigned_at
+        WHERE h.{column} = ?1 AND h.unassigned_at IS NOT NULL
+    """
+
+
 @api_bp.route("/experiments/<experiment>", methods=["DELETE"])
 def delete_experiment(experiment: str) -> ResponseReturnValue:
-    experiment_exists = query_app_db(
-        "SELECT 1 FROM experiments WHERE experiment=?;",
+    rows = query_app_db(
+        f"""
+        WITH participation AS ({_experiment_participation("experiment")})
+        SELECT DISTINCT e.created_at, p.pioreactor_unit
+        FROM experiments e LEFT JOIN participation p USING (experiment)
+        WHERE e.experiment = ?1
+        """,
         (experiment,),
-        one=True,
     )
 
-    if experiment_exists is None:
+    if not rows:
         abort_with(
             404,
             f"Experiment {experiment} not found",
@@ -3565,7 +3587,10 @@ def delete_experiment(experiment: str) -> ResponseReturnValue:
             remediation="List experiments and choose a valid experiment name.",
         )
 
-    task = tasks.delete_experiment_task(experiment, get_all_units())
+    assert isinstance(rows, list)
+    # The leader may be running a profile even when it isn't assigned.
+    units = {HOSTNAME} | {row["pioreactor_unit"] for row in rows if row["pioreactor_unit"] is not None}
+    task = tasks.delete_experiment_task(experiment, rows[0]["created_at"], sorted(units))
     return create_task_response(task)
 
 
@@ -4840,11 +4865,52 @@ def get_worker(pioreactor_unit: str) -> ResponseReturnValue:
 ### Experiment worker assignments
 
 
+@api_bp.route("/workers/<pioreactor_unit>/experiment_history", methods=["GET"])
+def get_worker_experiment_history(pioreactor_unit: str) -> ResponseReturnValue:
+    # One read snapshot. Removing a worker must never look like an explicit
+    # unassignment to a departing unit. Return 404 for missing inventory.
+    rows = query_app_db(
+        f"""
+        WITH participation AS ({_experiment_participation("pioreactor_unit")})
+        SELECT p.experiment, e.created_at, e.started_at, e.description,
+               p.assigned_at, p.unassigned_at, p.model_name, p.model_version, p.software_version
+        FROM workers w
+        LEFT JOIN participation p ON p.pioreactor_unit = w.pioreactor_unit
+        LEFT JOIN experiments e ON e.experiment = p.experiment
+        WHERE w.pioreactor_unit = ?1
+        ORDER BY p.assigned_at
+        """,
+        (pioreactor_unit,),
+    )
+    if not rows:
+        abort_with(404, f"Worker `{pioreactor_unit}` is not registered.")
+    assert isinstance(rows, list)
+    return jsonify(
+        leader=HOSTNAME,
+        pioreactor_unit=pioreactor_unit,
+        assignments=[row for row in rows if row["experiment"] is not None],
+    )
+
+
 def publish_worker_experiment_assignment(
     pioreactor_unit: str,
     experiment: str | None,
     assigned_at: str | None,
 ) -> bool:
+    if pioreactor_unit != HOSTNAME:
+        # A delayed notification always refreshes the latest state. The worker
+        # also reconciles periodically if this request fails.
+        try:
+            tasks.request_unit_task(
+                "POST",
+                pioreactor_unit,
+                "/unit_api/cluster/sync_experiments",
+                json={"leader": HOSTNAME},
+                timeout=10,
+            )
+        except (HueyException, sqlite3.Error) as error:
+            logger.warning(f"Unable to queue experiment sync for `{pioreactor_unit}`: {error}")
+
     topic = f"pioreactor/{pioreactor_unit}/$experiment/assignment"
     payload = {
         "pioreactor_unit": pioreactor_unit,
@@ -5003,9 +5069,11 @@ def get_list_of_workers_for_experiment(experiment: str) -> ResponseReturnValue:
 def get_list_of_historical_workers_for_experiment(experiment: str) -> ResponseReturnValue:
     workers = query_app_db(
         """
-         SELECT pioreactor_unit, experiment, MAX(unassigned_at is NULL) as is_currently_assigned_to_experiment
-         FROM experiment_worker_assignments_history
-         WHERE experiment=?
+         -- Only the current assignment table determines membership after an offline leave.
+         SELECT h.pioreactor_unit, h.experiment, MAX(a.pioreactor_unit IS NOT NULL) AS is_currently_assigned_to_experiment
+         FROM experiment_worker_assignments_history h
+         LEFT JOIN experiment_worker_assignments a USING (pioreactor_unit, experiment)
+         WHERE h.experiment=?
          GROUP by 1,2;
         """,
         (experiment,),

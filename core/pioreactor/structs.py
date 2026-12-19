@@ -870,6 +870,15 @@ class ChangeWorkerModelRequest(Struct, forbid_unknown_fields=True):
     model_version: str
 
 
+class SyncExperimentsRequest(Struct, forbid_unknown_fields=True):
+    leader: str
+
+
+class DeleteExperimentReplicaRequest(Struct, forbid_unknown_fields=True):
+    leader: str
+    created_at: str
+
+
 class LeaveClusterRequest(Struct, forbid_unknown_fields=True):
     # The leader removing a unit stops its activities; a unit leaving on its own asks for them to be stopped first.
     stop_activities: bool = False

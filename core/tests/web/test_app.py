@@ -16,6 +16,7 @@ from flask import g
 from flask.testing import FlaskClient
 from msgspec.yaml import encode as yaml_encode
 from pioreactor import structs
+from pioreactor.web.app import HOSTNAME
 from pioreactor.web.config import huey
 from pioreactor.web.utils import decode_ui_descriptor
 from pytest import MonkeyPatch
@@ -30,6 +31,16 @@ huey.immediate = True
 @pytest.fixture(autouse=True)
 def noop_retained_assignment_publish(monkeypatch: MonkeyPatch) -> None:
     monkeypatch.setattr("pioreactor.web.api.publish", lambda *_args, **_kwargs: None)
+
+
+@pytest.fixture
+def assignment_sync(monkeypatch: MonkeyPatch) -> Mock:
+    from pioreactor.web import tasks
+
+    # Preserve the Huey signatures used by multicast for stopping jobs.
+    sync = Mock(s=tasks.request_unit_task.s)
+    monkeypatch.setattr(tasks, "request_unit_task", sync)
+    return sync
 
 
 def test_process_delayed_json_response_accepts_created_status() -> None:
@@ -230,6 +241,7 @@ def test_stale_setup_rollback_preserves_replacement_registration(
     assert client.get("/api/workers/new-worker").get_json()["added_at"] == replacement.get_json()["added_at"]
 
 
+@pytest.mark.usefixtures("assignment_sync")
 def test_setup_rollback_keeps_a_worker_that_was_assigned_during_setup(client: FlaskClient) -> None:
     worker = "new-worker"
     receipt = client.put("/api/workers", json={"pioreactor_unit": worker}).get_json()["added_at"]
@@ -564,7 +576,7 @@ def test_add_worker_to_experiment(client) -> None:
 
 
 def test_add_worker_to_experiment_publishes_retained_assignment(
-    client: FlaskClient, monkeypatch: MonkeyPatch
+    client: FlaskClient, monkeypatch: MonkeyPatch, assignment_sync: Mock
 ) -> None:
     published: list[tuple[str, dict[str, object], dict[str, object]]] = []
 
@@ -579,6 +591,9 @@ def test_add_worker_to_experiment_publishes_retained_assignment(
     assert response.status_code == 200
     assert len(published) == 1
     topic, payload, kwargs = published[0]
+    assignment_sync.assert_called_once_with(
+        "POST", "unit4", "/unit_api/cluster/sync_experiments", json={"leader": HOSTNAME}, timeout=10
+    )
     assert topic == "pioreactor/unit4/$experiment/assignment"
     assert kwargs["retain"] is True
     assert kwargs["qos"] == 1
@@ -588,6 +603,7 @@ def test_add_worker_to_experiment_publishes_retained_assignment(
     assert isinstance(payload["updated_at"], str)
 
 
+@pytest.mark.usefixtures("assignment_sync")
 def test_assignment_retry_republishes_after_broker_failure_without_repeating_reassignment(
     client: FlaskClient, monkeypatch: MonkeyPatch
 ) -> None:
@@ -639,6 +655,7 @@ def test_assignment_retry_republishes_after_broker_failure_without_repeating_rea
     log.assert_called_once()
 
 
+@pytest.mark.usefixtures("assignment_sync")
 def test_concurrent_reassignment_publishes_the_committed_assignments_in_order(
     app: Flask, monkeypatch: MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -691,6 +708,7 @@ def test_concurrent_reassignment_publishes_the_committed_assignments_in_order(
     assert [call.kwargs["json"]["experiment"] for call in stop.call_args_list] == ["exp1", "exp2"]
 
 
+@pytest.mark.usefixtures("assignment_sync")
 def test_reassign_worker_to_experiment_stops_jobs_from_previous_experiment(
     client: FlaskClient, monkeypatch: MonkeyPatch
 ) -> None:
@@ -736,6 +754,21 @@ def test_remove_worker_from_experiment(client) -> None:
     assert "unit2" not in units
 
 
+def test_open_worker_history_after_offline_leave_is_not_a_current_assignment(client: FlaskClient) -> None:
+    from pioreactor.web.app import modify_app_db
+
+    modify_app_db(
+        "INSERT INTO experiment_worker_assignments_history (pioreactor_unit, experiment, assigned_at) "
+        "VALUES (?, ?, ?)",
+        ("unit4", "exp1", "2026-12-01T00:00:00Z"),
+    )
+    rows = client.get("/api/experiments/exp1/historical_worker_assignments").get_json()
+    assert (
+        next(row for row in rows if row["pioreactor_unit"] == "unit4")["is_currently_assigned_to_experiment"]
+        == 0
+    )
+
+
 def test_all_existing_workers_ever_assigned_to_experiment_includes_unassigned_workers(client) -> None:
     from pioreactor.web.app import get_all_existing_workers_ever_assigned_to_experiment
     from pioreactor.web.app import modify_app_db
@@ -764,7 +797,7 @@ def test_all_existing_workers_ever_assigned_to_experiment_includes_unassigned_wo
 
 
 def test_remove_worker_from_experiment_publishes_retained_unassignment(
-    client: FlaskClient, monkeypatch: MonkeyPatch
+    client: FlaskClient, monkeypatch: MonkeyPatch, assignment_sync: Mock
 ) -> None:
     published: list[tuple[str, dict[str, object], dict[str, object]]] = []
 
@@ -777,6 +810,9 @@ def test_remove_worker_from_experiment_publishes_retained_unassignment(
         response = client.delete("/api/experiments/exp1/workers/unit2")
 
     assert response.status_code == 200
+    assignment_sync.assert_called_once_with(
+        "POST", "unit2", "/unit_api/cluster/sync_experiments", json={"leader": HOSTNAME}, timeout=10
+    )
     assert len(published) == 1
     topic, payload, kwargs = published[0]
     assert topic == "pioreactor/unit2/$experiment/assignment"
@@ -1809,13 +1845,27 @@ def test_delete_experiment_endpoint_schedules_task(client, monkeypatch: MonkeyPa
 
     captured: dict[str, object] = {}
 
-    def fake_delete_experiment_task(experiment: str, units: list[str]) -> DummyTask:
+    def fake_delete_experiment_task(experiment: str, created_at: str, units: list[str]) -> DummyTask:
         captured["experiment"] = experiment
+        captured["created_at"] = created_at
         captured["units"] = units
         return DummyTask()
 
     monkeypatch.setattr(api.tasks, "delete_experiment_task", fake_delete_experiment_task)
-    monkeypatch.setattr(api, "get_all_units", lambda: ["leader", "unit1", "unit2"])
+    monkeypatch.setattr(api, "HOSTNAME", "leader")
+    # unit2 was unassigned, unit3 left and rejoined, unit4 knew a prior run of exp1.
+    db = g._app_database
+    db.execute("DELETE FROM experiment_worker_assignments WHERE pioreactor_unit='unit2'")
+    db.execute("UPDATE workers SET added_at='2023-11-01' WHERE pioreactor_unit='unit3'")
+    db.execute("UPDATE workers SET added_at='2023-08-01' WHERE pioreactor_unit='unit4'")
+    db.executescript(
+        """INSERT INTO experiment_worker_assignments_history
+           (pioreactor_unit, experiment, assigned_at, unassigned_at) VALUES
+           ('unit2', 'exp1', '2023-10-02', '2023-10-03'),
+           ('unit2', 'exp1', '2023-10-04', '2023-10-05'),
+           ('unit3', 'exp1', '2023-10-06', '2023-10-07'),
+           ('unit4', 'exp1', '2023-09-01', '2023-09-02');"""
+    )
 
     response = client.delete("/api/experiments/exp1")
 
@@ -1823,8 +1873,11 @@ def test_delete_experiment_endpoint_schedules_task(client, monkeypatch: MonkeyPa
     assert response.get_json()["task_id"] == "delete-experiment-task"
     assert captured == {
         "experiment": "exp1",
+        "created_at": "2023-10-01T12:00:00Z",
         "units": ["leader", "unit1", "unit2"],
     }
+    assert client.delete("/api/experiments/exp0").status_code == 202
+    assert captured["units"] == ["leader"]
 
 
 def test_delete_experiment_endpoint_returns_404_without_scheduling_task(
@@ -1832,7 +1885,7 @@ def test_delete_experiment_endpoint_returns_404_without_scheduling_task(
 ) -> None:
     import pioreactor.web.api as api
 
-    def fail_delete_experiment_task(experiment: str, units: list[str]) -> None:
+    def fail_delete_experiment_task(experiment: str, created_at: str, units: list[str]) -> None:
         raise AssertionError("delete task should not be scheduled")
 
     monkeypatch.setattr(api.tasks, "delete_experiment_task", fail_delete_experiment_task)

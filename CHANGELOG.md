@@ -14,6 +14,8 @@
  - Renamed the MQTT topic suffixes `dosing_events` to `events/dosing` and `led_change_events` to `events/led_change`. Update plugins and scripts that publish or subscribe to either event.
  - Moved automation settings changes from `<family>_automation/<family>_automation_settings` to `events/<family>_automation_settings_changed`. Use `dosing`, `led`, or `temperature` for `<family>`.
  - Renamed the MQTT topic suffix `monitor/flicker_led_response_okay` to `monitor/commands/identify` and `monitor/flicker_led_with_error_code` to `monitor/commands/blink_error`. Update any plugins or scripts that publish blink requests. On a bridged worker, publish error codes to the worker’s local broker.
+ - Extended experiment deletion on the leader to **local copies on connected workers** that participated in the experiment. Workers check the experiment name and creation time before deleting their copy. Offline workers keep their data.
+   - If you left the cluster while the leader was unreachable, export any readings you want to keep before rejoining the same cluster. The leader may still consider the worker part of the original experiment.
 
 #### Enhancements
 
@@ -28,6 +30,7 @@
  - Stirring now warns when the supply voltage differs by more than 1 V from the voltage its stirring calibration was made at, for example a calibration made at 5 V on a unit now powered at 12 V. Recalibrate stirring when you see this.
  - Added **Add point** to the **Edit recorded data** dialog for saved calibrations. Enter both coordinates and save to refit the curve with the new point.
  - Reduced disk space used by the unit activity timeline on new installations. Custom queries against new `pioreactor_unit_activity_data` tables should use `(experiment, pioreactor_unit, timestamp)` in place of `rowid`. Existing databases keep their current layout.
+ - Added local experiment history for leader-capable workers with the MQTT bridge enabled. They keep their last confirmed assignment through disconnections and reboots. After leaving the cluster with `pio cluster leave`, you can use **Export Data** on the standalone Pioreactor to download its own readings with elapsed experiment times.
 
 #### Bug fixes
 
@@ -36,6 +39,7 @@
  - Fixed stirring settling ~30% above its target RPM when dodging OD readings. Thanks to felpeg for reporting!
  - Fixed the stir bar being thrown off at start-up on 12 V supplies (like the 40 ml XR with external power). The kick that gets the stirring fan going was always 100% duty cycle. It's now scaled to the supply voltage: about 70% at 5 V and about 30% at 12 V. This also applies when resuming stirring, after each OD reading when dodging, and during stirring calibration. The kick to recover a stalled stir bar is still 100%. Thanks to Teo for the measurements!
  - Fixed stirring failing to start, or to change its target RPM, when the active stirring calibration has no duty cycle for the target RPM. It now warns and uses its learned duty cycle instead.
+ - Fixed a new experiment inheriting cached values and retained MQTT messages when you reused a deleted experiment’s name.
 
 ### 26.13.0
 

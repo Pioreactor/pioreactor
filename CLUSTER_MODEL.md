@@ -11,23 +11,23 @@ constraint.
 
 ## The picture so far
 
+> **Each Pioreactor owns its local data. While joined, it delegates experiment coordination to its leader.**
+
 These are the goals for v2. The baseline below records what works on current units.
 
 1. **Out of the box, every v2 Pioreactor is standalone:** a one-unit cluster with its
    own broker, database, global UI and screen.
 2. **A cluster forms from the leader.** The leader (its screen or the global UI) lists
-   standalone units nearby and adds them. Added units become workers. A worker leaves
-   from either side and becomes standalone again. The intended time to change clusters
-   is between experiments. Whether assignment alone should block a join is open (D2).
-3. **Experiments are print jobs.** They usually span several units and belong to the
-   leader. A unit is busy while assigned; moving it off the network then is
-   unsupported. Reassigning within the cluster is fine.
+   standalone units nearby and adds them. Added units become workers. Only an explicit
+   leave or removal returns a leader-capable worker to standalone operation.
+3. **Workers keep their own experiment history.** The leader coordinates the
+   cluster. Each worker saves its assignment locally so it can continue in
+   the same experiment away from the leader, even after a reboot.
 4. **The leader's screen runs the cluster:** create experiments, assign units, run
    profiles, and see a status tile per unit. A laptop is optional. Each unit's screen
    controls only that unit.
-5. **Accidental outages don't stop the bench.** If the leader drops mid-experiment, a
-   unit's screen keeps full local control, and its data is buffered and sent when the
-   leader returns.
+5. **Moving a worker out of network range is supported.** Local control and
+   recording continue. The worker reconnects to its leader when possible.
 6. **One global UI per cluster.** A worker's address redirects to the leader's UI.
 7. **Losing the leader:** restore the latest backup onto another unit, which becomes
    the leader.
@@ -41,8 +41,8 @@ Facts the questions below start from:
 - **The leader owns the cluster view.** Its broker and database collect cluster data.
   It hosts the global UI, experiments, assignments and profile runner.
 - **A new job needs its experiment.** `whoami.get_assigned_experiment_name` reads
-  `EXPERIMENT` from the job environment or calls `GET /api/workers/<unit>/experiment`
-  on the leader. An offline caller must already know the assignment to supply it.
+  `EXPERIMENT` first. A bridged leader-capable worker can read its own saved
+  assignment from SQLite. Other lookups still ask the leader over HTTP.
 - **A bridged worker records through a leader outage.** Running jobs publish to local
   Mosquitto. The local `mqtt_to_db_streaming` writes the worker's readings to SQLite,
   and Mosquitto queues selected messages for the leader. On reconnect, the leader's
@@ -71,52 +71,63 @@ Most questions below are really this one.
 | 2. Autonomous units, leader aggregates (the 3D printer farm) | Each unit can run and record on its own. The leader collects, coordinates and shows the whole cluster. | Local data, local experiment identity, and a sync/reconcile story. |
 | 3. Peers | No special leader, or an elected one. | Much more complex. Probably not. |
 
-### Experiments are print jobs
+### Membership and connectivity
 
-Like a 3D printer during a print, a Pioreactor stays in its cluster for the whole of an
-experiment. Deliberately taking it off the network mid-experiment is unsupported:
-expect things not to work. Between experiments, a unit can leave and come back, or go
-elsewhere.
+Target behaviour for a leader-capable unit with local MQTT and SQLite recording.
+These decisions supersede the 2026-10-11 restriction on moving an assigned unit
+and reopen T1. The baseline above describes current support.
 
-- This is about the network, not about experiments: reassigning a unit to another
-  experiment mid-experiment (inside the cluster) is still allowed.
-- So the leader stays the authority during an experiment (model 1 or a light model
-  2), and autonomy matters only for accidental outages (S1, S2, S5) and between
-  experiments (D).
+| Behaviour | Connected worker | Disconnected worker | Standalone |
+| --- | --- | --- | --- |
+| Who coordinates experiments? | Cluster leader | Same leader, temporarily unreachable | This unit |
+| Which assignment does the unit use? | Leader's assignment, stored locally | Last confirmed assignment | Assignment retained on departure, if any |
+| Record locally and control local jobs | Yes | Yes | Yes |
+| Create experiments locally | No | No | Yes |
+| On regaining network access | Stay joined | Reconnect to the same leader and reconcile | Stay standalone |
 
-### Autonomy ladder
+Moving rooms, losing Wi-Fi, losing the leader and restarting the worker all
+preserve membership. A disconnected worker can start jobs in its saved
+experiment, stop them and change settings. An idle worker stays idle until
+assigned or explicitly made standalone. A reboot preserves the assignment
+and history. Automatic restart of interrupted jobs is a separate question.
 
-"Can a worker leave the network and still work?" means different things. Pick a rung:
+A user can explicitly leave on the unit even if the leader is gone. A user
+can also remove a reachable worker from the leader. Once standalone, the unit
+controls its own copy and never rejoins just because the old leader returns.
+The former leader keeps its cluster history. Joining again is explicit.
+
+### Levels of autonomy
+
+"Can a worker leave the network and still work?" means different things. The first three levels build on one another.
 
 | Level | A unit away from the leader can... | Today |
 | --- | --- | --- |
 | L0 | keep running jobs it already had | Yes |
 | L1 | keep **recording** locally and deliver queued readings when the leader returns | Deployed on bridged workers. Automatic catch-up covers the messages still in the broker queue. |
-| L2 | start/stop jobs and change settings from its screen | Partial. Local MQTT and `/unit_api` are available on a bridged worker. Starting a job still requires a known experiment or a reachable leader. |
+| L2 | start/stop jobs and change settings from its screen | Partial. Local MQTT and `/unit_api` are available on a bridged worker. Local jobs can use the saved assignment. Screen support is separate. |
 | L3 | start a **new experiment** and reconcile it with the leader on return | No |
-| L4 | be a standalone Pioreactor, and later join a cluster bringing its history | No |
+| L4 | explicitly leave and run standalone with local history | Leader-capable units can leave. T1 preserves the last confirmed assignment and local history. |
 
-Each rung needs the ones below it. L1 allows the worker to keep a local record even
+L1 allows the worker to keep a local record even
 when the outage outlasts the bridge queue. A lasting gap in the leader's copy requires
 separate reconciliation.
 
-Experiments typically span several units. L2 is the target during an accidental
-outage. Starting a separate experiment offline (L3) has little value for that case.
-Standalone operation (L4) is an unboxing question (D1).
+L2 applies whenever a worker is disconnected, including deliberate moves.
+L3 is excluded. L4 requires an explicit membership change.
 
-### Scenarios to decide the rung
+### Scenarios
 
-From a unit's point of view, "I left the leader" and "the leader left me" are the same
-event. Which of these must work?
+An unreachable leader and a worker out of range look the same to the worker.
+Neither counts as a request to leave.
 
 | # | Scenario | Needs |
 | --- | --- | --- |
 | S1 | The leader reboots for an update during a 3-day run (minutes away) | L1 |
 | S2 | Flaky Wi-Fi drops a unit for a few minutes, several times a day | L1 |
 | S3 | The leader's SD card dies mid-experiment (hours to days away) | L1, plus local data or a fast leader replacement (C3, D5) |
-| S4 | ~~A unit is carried off the network mid-experiment and adjusted there~~ | Out of scope: experiments are print jobs |
-| S5 | A unit reboots while the leader is unreachable (power blip) | L1 and a correct clock (A3) |
-| S6 | Someone wants a single Pioreactor on a desk, no cluster | L4 (or today's leader+worker image), between experiments |
+| S4 | A unit is carried out of range and adjusted mid-experiment | L2, then reconnect automatically or explicitly leave for L4 |
+| S5 | A unit reboots while the leader is unreachable | L2 with persistent membership, assignment and a usable clock (A3) |
+| S6 | Someone wants a single Pioreactor on a desk, no cluster | Standalone from first boot or after explicit leave (L4) |
 
 Bridged workers cover the recording part of S1 and S2. S5 also requires a usable
 clock and assignment after the worker reboots. S3 still calls for restoring a leader
@@ -126,36 +137,30 @@ backup (D5).
 
 ### A. Autonomy and connectivity
 
-1. ~~Which rung is the target?~~ Decided: on an accidental outage during an
-   experiment, full local control (L2). Deliberate moves are unsupported.
+1. Full local control (L2) applies to both planned moves and outages.
 2. Where does data go during an outage? On bridged workers the local SQLite writer
    keeps recording, and the broker buffers outbound messages. Worker-local USB export
    and recovery of missed rows from SQLite remain open (C2, C3).
 3. Clock: no RTC on v2 (decided), so time comes from the network (the leader's
-   chrony). During an experiment the unit is in its cluster, so this mostly holds. The
-   gap is S5: a unit that reboots while the leader is down starts from
+   chrony). A unit rebooting away from the network (S5) starts from
    `fake-hwclock`'s last saved time. Options: refuse to start jobs until the clock
    syncs, or mark readings "unsynced" and correct on return.
 4. On reconnect the broker drains its outbound queue. How should the UI show a worker
    catching up, or a gap that persists after the queue drains?
-5. A unit moved to another room or network: does it look for its old leader, or can it
-   meet a different one?
+5. A moved worker keeps trying its configured leader until explicitly removed
+   or made standalone. It never selects a new leader automatically.
 
 ### B. Experiments
 
-1. Is an experiment a cluster object (lives on the leader; units join it) or can a
-   unit own one?
+1. The cluster leader owns the experiment while the worker is joined. Upon
+   explicit departure the unit takes authority over its own copy.
 2. Who can create one? Decided: the leader's screen or the global UI. A laptop is
    optional, so the leader's screen must be able to set up a whole multi-unit
    experiment (create it and add units).
-3. If a worker creates one while the leader is reachable, it's a `POST` to the leader,
-   so it appears in every screen's list like any other. Is that wanted, or should a
-   worker-created experiment be private to it until someone else joins?
-4. Creating while away (L3): forbid it, or create it locally with a collision-free name
-   and register it on return? What if the name was taken meanwhile?
-5. ~~What's the common case: one unit per experiment, or many?~~ Several (see
-   Decisions). So experiments are cluster objects that the leader owns, and B1 leans
-   that way too.
+3. A worker controls its own jobs within its assignment.
+4. A disconnected worker must leave explicitly before creating experiments.
+5. Experiments typically span several units. A worker keeps only its own
+   participation in each cluster experiment.
 6. Ending, renaming, notes and profiles: leader-only, or the owner's?
 7. What does a screen show when the global UI reassigns its unit mid-use? (Open in
    `KIOSK.md`.)
@@ -207,9 +212,13 @@ backup (D5).
    Lean (cheapest, least surprising): it stays on the unit, read-only and
    USB-exportable, and isn't merged. Merging into the leader can come later.
 3. Several clusters on one network: how does a new unit pick, and how is that shown?
-4. Leaving a cluster: decided, from either side (the leader, or the worker's own
-   screen), between experiments only. The unit keeps its calibrations and its local
-   settings. A unit ignores a leave request from a leader other than its own (the
+4. **Explicit leave works while assigned**, including from an offline unit.
+   Keep the model, calibrations, settings, current assignment and
+   [local experiment history](#export-after-leaving-a-cluster). An assignment
+   alone does not prevent leaving. Existing running-job checks still apply.
+   Today the unit's own leave requires stopping activities first, and a leader
+   removal stops them. Moving out of range requires neither action.
+   A unit ignores a leave request from a leader other than its own (the
    leader's request names itself; the unit's own screen and CLI don't).
    `cluster_membership.leave_cluster` stops jobs, removes the chrony drop-in, and
    changes the active config before reboot. The leader reaches it through
@@ -288,10 +297,10 @@ backup (D5).
   broker, database and web UI running. The hardware must carry that plus the screen.
 - **A joined worker can keep its own broker.** With the bridge enabled, local jobs
   use the same MQTT endpoint through a leader outage. The configured upstream address
-  still identifies the cluster broker. Assignment lookups and leader-run profiles
-  still use HTTP.
-- **Membership changes belong between experiments.** D2 records the open question
-  about joining with an assignment and no running activities.
+  still identifies the cluster broker. The worker refreshes its assignment over HTTP.
+  Leader-run profiles still depend on connectivity.
+- **Leaving and joining are separate decisions.** Leaving keeps the assignment.
+  Whether an assigned standalone unit can join without unassigning remains open (D2).
 - **The leader's screen gets cluster abilities:** create experiments, add units to the
   cluster, assign and unassign units, run profiles, and a compact status tile per unit.
   Controlling another unit's jobs stays on that unit's screen or the global UI. This
@@ -335,7 +344,7 @@ Ordered by value now, not by v2 dependency.
 | # | Change | Size | Files | Helps today | Sets up for v2 |
 | --- | --- | --- | --- | --- | --- |
 | T0 | **The unit owns its model.** See "Sketch: the unit owns its model" below. | M | `whoami.py`, `web/unit_api.py`, `web/api.py`, `cluster_management/__init__.py`, `background_jobs/monitor.py`, `actions/leader/experiment_profile.py`, `structs.py` | Safety limits (max temperature, max fill) and hardware layout stop depending on the leader answering | A standalone unit knows its model; adding it needs no model picker |
-| T1 | **Local experiment assignment (deferred).** The worker owns its model and active flag. A new job still takes its experiment from `EXPERIMENT` or asks the leader. | S-M | `whoami.py`, `web/api.py` | Start jobs with the correct assignment while the leader is down | Full local control (L2) |
+| T1 | **Persist the worker's experiment and assignments (reopened).** See [local experiment history](#export-after-leaving-a-cluster). | M | `whoami.py`, cluster membership, leader and unit APIs | Local control after disconnection or reboot | Standalone continuity and export |
 | T2 | **MQTT client queue (done).** Each job's Paho client can queue 10,000 outgoing QoS 1 and 2 messages in memory. This queue lasts for the life of the process. | XS | `pubsub.py` | Covers a temporary disconnect from the job's broker | V2 adds a persistent queue on the worker's broker |
 | T3 | **Frequent backups and a restore-leader flow.** Back up after each experiment ends and nightly instead of relying on a 30-day warning, to the configured workers. Add "restore this backup and become leader" (and a CLI). | M | `actions/leader/backup_database.py`, `background_jobs/monitor.py`, timers in `packaging/`, CustoPiZer | Recovery from a dead leader card today | D5 decision |
 | T4 | **A cluster id.** The leader generates a UUID once, stores it in the shared config (pushed to workers), and advertises it. | S | `config.py`, `cluster_management/`, an update script | Telling clusters apart in `pio workers discover`; diagnostics | Workers re-find a restored leader under a new address; several clusters on one network |
@@ -353,8 +362,6 @@ Ordered by value now, not by v2 dependency.
 T4 `pio-a2mt`, T6 `pio-iigk`, T7 `pio-c4lk`, T8 `pio-idiz`, T11 `pio-lfoz`.
 
 **Deferred** as larger risk:
-- T1's local membership cache was reverted on 2026-10-13. The retained assignment
-  now crosses the bridge, but a fresh job without `EXPERIMENT` still asks the leader.
 - T3 (frequent backups, restore-leader): backups copy the whole database to workers
   (I/O and SD wear on a Pi, possibly during experiments), and restore is a new,
   high-stakes flow.
@@ -453,7 +460,7 @@ Verify that a unit already joined to a different leader is excluded. This exerci
 the remaining V4 discovery gap without settling the assignment-only policy.
 
 1. T3 covers recovery from a failed leader. V2 already covers temporary uplink
-   outages within the bridge queue. T1 remains deferred for offline job starts.
+   outages within the bridge queue. T1 adds offline job starts using the saved assignment.
 2. Continue the cluster identity, discovery and UI work (T4–T7).
 3. Carry the deployed broker and writer behavior into the unified image as join
    and leave mature (T9, T10, V1).
@@ -606,15 +613,15 @@ it; if it says inactive, the leader skips a unit that's in service.
 **Open.**
 - Should deactivating from a unit's screen ask for confirmation, since it stops jobs
   mid-experiment?
-- With this, T1 shrinks to the experiment only, which stays leader-owned (experiments
-  belong to the leader).
+
+T1 covers experiment state. The model and active flag remain unit-owned.
 
 ## Which data each unit records
 
 | Role | What gets written to SQLite |
 | --- | --- |
 | Leader, including a leader+worker | The cluster writer records supported messages arriving on its broker from any unit, including its own jobs. The leader API owns experiments, assignments, inventory and configuration history. |
-| Worker with `local_bridge=true` | Its writer records supported messages on the local broker under `pioreactor/<self>/`, including its own readings and logs. |
+| Worker with `local_bridge=true` | Its writer records its own readings and logs. T1 adds the worker's experiment state at assignment time. |
 | Worker with `local_bridge=false` | Jobs publish directly to the upstream broker. The leader writes their telemetry. |
 
 A worker and the leader each writing a row for the same reading is intentional. The
@@ -622,6 +629,97 @@ leader can also have rows that originated there, such as profile runs, and a wor
 can have readings the leader missed. Reconnect replays queued MQTT messages. If the
 leader's broker received a reading while its database writer was down, restoring
 that row from the worker's SQLite history requires a separate recovery step.
+
+### Export after leaving a cluster
+
+**Target (T1).** At assignment time the worker needs a durable copy of enough
+state to operate and export if it never reaches the leader again. Use the same
+schema on each unit, with only the relevant subset of rows.
+
+| Local table | What the unit keeps |
+| --- | --- |
+| `experiments` | Name, creation time, start time for elapsed hours and description for each experiment the unit participated in |
+| `experiment_worker_assignments` | This unit's current assignment, or no row when explicitly unassigned |
+| `experiment_worker_assignments_history` | Its own assignment intervals and model and software versions at assignment |
+
+An explicit unassignment clears the current row and closes the interval.
+Disconnection and explicit leave both preserve the current row. An idle unit
+must never resurrect its last experiment. On returning to standalone, the
+normal experiment list and export workflow use this database without contacting
+the former leader. This only covers readings recorded locally.
+
+**How T1 works.** A leader assignment or unassignment queues a Huey request
+to `POST /unit_api/cluster/sync_experiments`. The worker fetches
+`GET /api/workers/<unit>/experiment_history` from its configured leader.
+A delayed notification fetches the latest state. The worker also
+checks every five minutes to recover missed changes. It needs local bridging,
+a saved standalone config and the assignment history schema on both units.
+The MQTT assignment message is unchanged. Neither `monitor` nor the telemetry
+writer manages assignments.
+
+The worker serializes refreshes with leave and saves the three tables in one
+transaction. An empty history for a registered unit means idle. A missing
+inventory entry, failed request or stale leader leaves the local copy intact.
+Only this membership's assignment intervals are imported. Experiment metadata
+is captured on first receipt. Later edits on the leader do not propagate.
+
+The leader returns its assignment response without waiting for the worker.
+Replication is asynchronous. If the worker loses contact before committing
+the change it continues with the last confirmed assignment. Policy for
+assigning unreachable workers and conflicting running jobs remains deferred.
+
+**Explicit deletion.** History sync and deletion use the same participation
+rule. A worker qualifies if it is assigned now or was assigned to this run
+during its current cluster membership. Unassignment preserves participation.
+Leaving and rejoining starts a new membership. If a worker continues an
+experiment standalone and later rejoins without being reassigned to that run,
+deleting the leader's copy leaves the worker's copy intact.
+
+The leader identifies participants before deleting its copy. After the
+deletion commits, it queues `DELETE /unit_api/cluster/experiments/<experiment>`
+for each participating worker with its hostname and the original `created_at`.
+It does not wait for workers. A worker checks its current leader under the
+same lock used for refresh and leave before stopping any jobs. Workers with
+local replicas also require a matching name and `created_at` before stopping
+jobs. Workers without replication only stop jobs for the named experiment.
+Job stops are best effort.
+
+The leader and worker use the same local deletion routine. Both the name and
+`created_at` must match. One database transaction removes the experiment,
+readings, current assignments and assignment history. After commit, the unit
+clears bioreactor values, OD blanks, OD normalization, the IR reference,
+camera stills and retained MQTT state for that experiment. The leader also
+clears the retained assignment for each unit still assigned to the deleted
+run. These cleanup steps are best effort and independent of the transaction.
+A missing or mismatched local experiment leaves the unit's files and caches
+intact. Successful cleanup lets a reused name start with fresh local state.
+
+Delivery is best effort. A worker that misses deletion keeps its local data
+and may reject a reused name. Periodic refresh never infers deletion from an
+absent experiment. [Offline deletion reconciliation](https://github.com/Pioreactor/pioreactor-tickets/blob/main/pio-r5nm.md)
+is deferred.
+
+**Name collisions ([pio-2fpi](https://github.com/Pioreactor/pioreactor-tickets/blob/main/pio-2fpi.md)).**
+If a local experiment has the same name but a different `created_at`, the worker
+preserves local metadata and skips the conflicting assignment. It logs a
+warning on assignment notifications and a debug message on periodic refresh.
+Creation time is only a heuristic.
+Readings still use the name, so an export can mix runs and use the wrong time
+zero. Deleting a matching experiment also removes any readings already mixed
+under that name. Use distinct names across clusters until the
+[stable experiment ID refactor](https://github.com/Pioreactor/pioreactor-tickets/blob/main/pio-2up1.md)
+separates identity from display names.
+
+**Bench check (2026-12-19).** Pioreactor1 and Pioreactor4 ran temporary web
+and Huey processes with isolated databases and MQTT brokers. With the test
+link down, Pioreactor4 started a probe job, accepted a setting change, recorded
+a synthetic temperature and retained its assignment through a physical reboot.
+After a leave using the test config, the standalone API showed the assignment
+and the exported ZIP contained the reading, elapsed time and worker version.
+After rejoin, scheduled reconciliation recovered a missed reassignment.
+The test isolated cluster traffic, left live membership intact and stubbed
+system changes during leave and join. It did not exercise offline clock accuracy
+or automatic job restart.
 
 **Open work**
 
@@ -684,3 +782,6 @@ that row from the worker's SQLite history requires a separate recovery step.
 | 2026-10-15 | T13: `is_active` ownership | The unit stores it; the leader's `workers.is_active` is a mirror. The leader's change goes through to the unit; activating an unreachable unit is refused, deactivating one changes only the mirror. The unit reports only its own changes, and when it joins. | The 80% answer, like the model: a unit's job-start check stops depending on the leader, and its screen can take it out of service. Same version on both sides, so no fallbacks. |
 | 2026-11-18 | D2/D4: standalone shared config | Save `config.ini.standalone` on join and restore it on leave. A unit with that file restores it on leave; others wait for a leader. The update seeds it from the stock template on leader-capable units that lack a saved copy. | Preserve the unit's standalone settings across repeated cluster moves. |
 | 2026-12-02 | A2 / C1 / V2 | Deployed worker-local MQTT and SQLite recording on the Pioreactor1 cluster in `26.14.0rc0`. The shared `local_bridge` setting enables workers, with individual overrides. | Workers keep recording through uplink outages and the leader receives queued telemetry when the link returns. |
+| 2026-12-19 | A1 / S4 / S5 | Workers keep local control and recording across planned moves and outages. Membership and the last confirmed assignment survive a reboot. | Supersedes the restriction on deliberate moves. |
+| 2026-12-19 | D4 / L4 | Only explicit leave or removal makes a joined unit standalone. Local leave works offline and keeps the current assignment and history. | Losing connectivity must never change authority. |
+| 2026-12-19 | T1 / C1 | Reopen T1. Persist the worker's own experiment, current assignment and assignment history locally at assignment time. | Local jobs and standalone exports must work even if the leader never returns. |

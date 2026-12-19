@@ -29,6 +29,7 @@ from pioreactor.unit_model import get_local_model
 from pioreactor.unit_model import report_model_to_leader
 from pioreactor.unit_model import save_local_model
 from pioreactor.utils.job_manager import JobManager
+from pioreactor.utils.locks import local_file_lock
 from pioreactor.whoami import get_unit_name
 from pioreactor.worker_ssh import SSH_POLICY
 
@@ -178,6 +179,7 @@ def _standalone_config_for(unit: str) -> str:
     return config_text
 
 
+@local_file_lock("worker-experiments.lock")
 def leave_cluster(stop_activities: bool = False) -> bool:
     """
     Undo `join_cluster`. Keeps this unit's model, calibrations, estimators and unit settings.

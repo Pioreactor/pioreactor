@@ -17,8 +17,10 @@ from pioreactor.pubsub import patch_into
 from pioreactor.pubsub import patch_into_leader
 from pioreactor.pubsub import post_into
 from pioreactor.pubsub import post_into_leader
+from pioreactor.pubsub import prune_retained_messages
 from pioreactor.pubsub import put_into
 from pioreactor.pubsub import put_into_leader
+from pioreactor.pubsub import subscribe
 from pioreactor.pubsub import subscribe_and_callback
 from tests.conftest import capture_requests
 
@@ -29,6 +31,18 @@ def test_add_hash_suffix() -> None:
     assert len(result) == len(s) + 5  # 4 random characters and a hyphen
     assert result[: len(s)] == s
     assert result[len(s)] == "-"
+
+
+def test_prune_retained_messages_clears_more_than_one_inflight_batch() -> None:
+    prefix = "pioreactor/unit1/test_prune"
+    with create_client() as client:
+        for index in range(100):
+            message = client.publish(f"{prefix}/job/setting_{index}", b"old", retain=True, qos=1)
+        message.wait_for_publish(timeout=5)
+        assert message.is_published()
+    assert subscribe(f"{prefix}/job/setting_99", timeout=1) is not None
+    prune_retained_messages(["pioreactor/unit2/test_prune/#", f"{prefix}/#"])
+    assert subscribe(f"{prefix}/#", timeout=0.25) is None
 
 
 @pytest.fixture

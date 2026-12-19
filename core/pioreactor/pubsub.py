@@ -350,8 +350,9 @@ def subscribe_and_callback(
 
         sub_ready = threading.Event()
 
+        qos = mqtt_kwargs.pop("qos", QOS.EXACTLY_ONCE)
         userdata = {
-            "topics": [(topic, mqtt_kwargs.pop("qos", QOS.EXACTLY_ONCE)) for topic in topics],
+            "topics": [(topic, qos) for topic in topics],
             "name": name,
         }
 
@@ -383,18 +384,26 @@ def subscribe_and_callback(
     return client
 
 
-def prune_retained_messages(topics_to_prune: str = "#") -> None:
-    topics = []
+def prune_retained_messages(topics_to_prune: str | list[str] = "#") -> None:
+    topics: set[str] = set()
+    unsubscribed = threading.Event()
 
     def on_message(message: pt.MQTTMessage) -> None:
-        topics.append(message.topic)
+        if message.retain:
+            topics.add(message.topic)
 
-    client = subscribe_and_callback(on_message, topics_to_prune, allow_retained=True)
-    sleep(0.05)  # to collect
-    for topic in topics.copy():
-        client.publish(topic, None, retain=True)
-
-    client.shutdown()
+    # Mosquitto queues the retained snapshot before the unsubscribe acknowledgement.
+    # Request QoS 0 so the broker's in-flight limit cannot defer part of the snapshot.
+    with subscribe_and_callback(on_message, topics_to_prune, qos=QOS.AT_MOST_ONCE) as client:
+        client.on_unsubscribe = lambda *_: unsubscribed.set()
+        client.unsubscribe(topics_to_prune)
+        if not unsubscribed.wait(timeout=5):
+            raise RuntimeError("Timed out collecting retained MQTT topics.")
+        messages = [client.publish(topic, None, qos=QOS.AT_LEAST_ONCE, retain=True) for topic in topics]
+        if messages:
+            messages[-1].wait_for_publish(timeout=5)
+            if not messages[-1].is_published():
+                raise RuntimeError("Timed out clearing retained MQTT topics.")
 
 
 class collect_all_logs_of_level:

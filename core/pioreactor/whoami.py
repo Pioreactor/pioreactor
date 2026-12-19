@@ -41,6 +41,17 @@ def _get_assigned_experiment_name(unit_name: "pt.Unit") -> "pt.Experiment":
     elif is_testing_env():
         return "_testing_experiment"
 
+    # Lazy imports avoid the config -> whoami cycle. Only this unit's own
+    # assignment is replicated. Profile checks for other units stay live.
+    from pioreactor.config import uses_local_mqtt_bridge
+
+    if unit_name == get_unit_name() and uses_local_mqtt_bridge():
+        from pioreactor.cluster_membership import standalone_config_path
+        from pioreactor.experiment_assignments import local_experiment
+
+        if standalone_config_path().exists():
+            return local_experiment(unit_name)
+
     return get_assigned_experiment_name_from_leader(unit_name)
 
 

@@ -14,11 +14,13 @@ import os
 import pwd
 import shutil
 import socket
+import sqlite3
 import stat
 import zipfile
 from collections.abc import Callable
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
 from shlex import join
@@ -41,6 +43,7 @@ import huey.api as huey_api
 from huey import chord as huey_chord
 from huey import Error
 from huey import SKIPPED
+from huey.exceptions import HueyException
 from huey.exceptions import ResultTimeout
 from msgspec import DecodeError
 from msgspec import to_builtins
@@ -49,6 +52,7 @@ from msgspec.json import encode as json_encode
 from pioreactor import exc
 from pioreactor import types as pt
 from pioreactor import whoami
+from pioreactor.bioreactor import get_bioreactor_variable_definitions
 from pioreactor.calibrations.structured_session import CalibrationSession
 from pioreactor.calibrations.structured_session import finish_calibration_cleanup
 from pioreactor.camera import camera_auto_capture_is_enabled
@@ -58,6 +62,7 @@ from pioreactor.camera import CameraUnavailableError
 from pioreactor.camera import capture_camera_focus_preview
 from pioreactor.camera import capture_camera_still
 from pioreactor.camera import delete_camera_focus_preview
+from pioreactor.camera import delete_camera_stills_for_experiment
 from pioreactor.camera import get_camera_detection_status
 from pioreactor.camera import get_camera_status
 from pioreactor.camera import list_camera_still_metadata
@@ -65,8 +70,13 @@ from pioreactor.camera import start_camera_warmer
 from pioreactor.camera import stop_camera_warmer
 from pioreactor.cli.pio import is_staged_release_archive
 from pioreactor.cluster_management import get_workers_in_inventory
+from pioreactor.cluster_membership import configured_leader
+from pioreactor.cluster_membership import standalone_config_path
 from pioreactor.config import config as pioreactor_config
 from pioreactor.config import get_leader_hostname
+from pioreactor.config import uses_local_mqtt_bridge
+from pioreactor.experiment_assignments import apply_history
+from pioreactor.experiment_assignments import WorkerHistory
 from pioreactor.http_response import decode_unit_api_error_payload
 from pioreactor.logging import create_logger
 from pioreactor.mureq import HTTPErrorStatus
@@ -80,21 +90,26 @@ from pioreactor.plugin_management.utils import get_plugin_artifact_display_name
 from pioreactor.plugin_management.utils import get_plugin_display_name
 from pioreactor.plugin_management.utils import get_python_plugin_file_display_name
 from pioreactor.pubsub import delete_from_unit
+from pioreactor.pubsub import get_from_leader
 from pioreactor.pubsub import get_from_unit
 from pioreactor.pubsub import patch_into_unit
 from pioreactor.pubsub import post_into_unit
+from pioreactor.pubsub import prune_retained_messages
 from pioreactor.pubsub import publish
 from pioreactor.structs import CalibrationBase
 from pioreactor.structs import EstimatorBase
 from pioreactor.structs import subclass_union
+from pioreactor.utils import local_persistent_storage
 from pioreactor.utils import usb as usb_utils
 from pioreactor.utils.files import write_file_atomically
+from pioreactor.utils.locks import local_file_lock
 from pioreactor.utils.networking import cp_file_across_cluster
 from pioreactor.utils.networking import MAX_PARALLEL_COPIES
 from pioreactor.utils.networking import resolve_to_address
 from pioreactor.utils.timing import current_utc_datetime
 from pioreactor.utils.timing import current_utc_timestamp
 from pioreactor.web.config import huey
+from pioreactor.web.db import delete_experiment_records
 from pioreactor.web.db import get_database_space_stats
 from pioreactor.web.db import open_app_database_connection
 from pioreactor.whoami import get_unit_name
@@ -1429,27 +1444,90 @@ def export_experiment_data_to_usb_task(
     }
 
 
+def clear_experiment_caches(experiment: str) -> None:
+    with local_persistent_storage("bioreactor") as cache, cache.transaction():
+        for variable in get_bioreactor_variable_definitions():
+            del cache[(experiment, variable)]
+    for name in ("od_blank", "od_normalization_mean", "ir_led_reference_normalization"):
+        with local_persistent_storage(name) as cache:
+            del cache[experiment]
+
+
+def stop_experiment_jobs(experiment: str) -> None:
+    # Run inline so the membership check and stop share the worker's leave lock.
+    try:
+        kill_jobs_task.call_local(experiment=experiment)
+    except (OSError, sqlite3.Error) as error:
+        logger.warning(f"Unable to stop jobs for experiment `{experiment}`: {error}")
+
+
+def delete_local_experiment(
+    experiment: str, created_at: str, *, is_leader: bool
+) -> dict[str, int | float] | None:
+    """Only a matching local run authorizes cleanup of state keyed by name alone."""
+    if not experiment or experiment == whoami.UNIVERSAL_EXPERIMENT or any(c in experiment for c in "+#/"):
+        raise ValueError("Expected a single named experiment for deletion.")
+    if not is_leader and (not uses_local_mqtt_bridge() or not standalone_config_path().exists()):
+        # Workers without replication still run jobs, but have no local run to delete.
+        stop_experiment_jobs(experiment)
+        return None
+
+    unit = get_unit_name()
+    topics = [f"pioreactor/{'+' if is_leader else unit}/{experiment}/#"]
+    with closing(open_app_database_connection()) as conn, conn:
+        if not conn.execute(
+            "SELECT 1 FROM experiments WHERE experiment = ? AND created_at = ?", (experiment, created_at)
+        ).fetchone():
+            return None
+        stop_experiment_jobs(experiment)
+        if is_leader:
+            # These retained topics live outside the experiment prefix. Capture
+            # only current assignments before the foreign key cascade removes them.
+            topics.extend(
+                f"pioreactor/{assigned_unit}/$experiment/assignment"
+                for (assigned_unit,) in conn.execute(
+                    "SELECT pioreactor_unit FROM experiment_worker_assignments WHERE experiment = ?",
+                    (experiment,),
+                )
+            )
+        if not delete_experiment_records(conn, experiment, created_at):
+            return None
+        database_space = get_database_space_stats(conn)
+
+    # These stores are independent of the app database. A failed cleanup must
+    # not prevent the remaining stores or other units from getting their turn.
+    try:
+        clear_experiment_caches(experiment)
+    except sqlite3.Error as error:
+        logger.warning(f"Unable to clear caches for experiment `{experiment}`: {error}")
+    try:
+        delete_camera_stills_for_experiment(unit, experiment)
+    except (OSError, sqlite3.Error, ValueError) as error:
+        logger.warning(f"Unable to clear camera stills for experiment `{experiment}`: {error}")
+    try:
+        prune_retained_messages(topics)
+    except (OSError, RuntimeError, ValueError) as error:
+        logger.warning(f"Unable to clear retained messages for experiment `{experiment}`: {error}")
+    return database_space
+
+
 @huey.task()
 @huey.lock_task("delete-experiment-lock")
-def delete_experiment_records_task(experiment: str) -> dict[str, Any]:
-    conn = open_app_database_connection()
-    try:
-        started = monotonic()
-        cursor = conn.execute("DELETE FROM experiments WHERE experiment=?;", (experiment,))
-        deleted = cursor.rowcount > 0
-        logger.debug(
-            f"Deleting experiment `{experiment}`: SQL deletion finished in {monotonic() - started:.3f}s; committing."
-        )
-        started = monotonic()
-        conn.commit()
-        logger.debug(f"Deleting experiment `{experiment}`: commit finished in {monotonic() - started:.3f}s.")
+def delete_experiment_task(experiment: str, created_at: str, units: list[str]) -> dict[str, Any]:
+    database_space = delete_local_experiment(experiment, created_at, is_leader=True)
+    if database_space is None:
+        raise ValueError(f"Experiment {experiment} not found.")
 
-        if not deleted:
-            raise ValueError(f"Experiment {experiment} not found.")
-
-        database_space = get_database_space_stats(conn)
-    finally:
-        conn.close()
+    # Commit first so a worker refreshing its assignments cannot fetch the deleted run again.
+    leader = get_unit_name()
+    endpoint = f"/unit_api/cluster/experiments/{quote(experiment, safe='')}"
+    for unit in units:
+        if unit == leader:
+            continue
+        try:
+            request_unit_task("DELETE", unit, endpoint, json={"leader": leader, "created_at": created_at})
+        except (HueyException, sqlite3.Error) as error:
+            logger.warning(f"Unable to queue deletion of experiment `{experiment}` on `{unit}`: {error}")
 
     return {
         "result": True,
@@ -1457,26 +1535,6 @@ def delete_experiment_records_task(experiment: str) -> dict[str, Any]:
         "database_space": database_space,
         "msg": "Deleted experiment",
     }
-
-
-@huey.task()
-def delete_experiment_task(experiment: str, units: list[str]) -> dict[str, Any]:
-    started = monotonic()
-    logger.debug(f"Deleting experiment `{experiment}`: task started.")
-    # Stops and camera cleanup are best effort; deletion does not wait for their results.
-    endpoint = f"/unit_api/camera/experiments/{quote(experiment, safe="")}/stills"
-    try:
-        for unit in units:
-            request_unit_task("POST", unit, "/unit_api/jobs/stop", {"experiment": experiment})
-            request_unit_task("DELETE", unit, endpoint)
-        result = delete_experiment_records_task.call_local(experiment)
-    except Exception:
-        logger.exception(f"Deleting experiment `{experiment}`: failed after {monotonic() - started:.3f}s.")
-        raise
-    logger.debug(
-        f"Deleting experiment `{experiment}`: completed in {monotonic() - started:.3f}s (background stop and camera cleanup may still be running)."
-    )
-    return result
 
 
 @huey.task(priority=100)
@@ -1845,6 +1903,50 @@ def reboot(wait: int = 0) -> bool:
         return True
     result = run(["sudo", "reboot"])
     return result.returncode == 0
+
+
+@huey.task()
+def delete_experiment_replica(experiment: str, created_at: str, leader: str) -> bool:
+    with local_file_lock("worker-experiments.lock"):
+        if not leader or leader == get_unit_name() or configured_leader() != leader:
+            return False
+        return delete_local_experiment(experiment, created_at, is_leader=False) is not None
+
+
+@periodic_task(crontab(minute="*/5"))
+def reconcile_experiments() -> None:
+    sync_experiments.call_local(periodic=True)
+
+
+@huey.task()
+def sync_experiments(*, periodic: bool = False) -> bool:
+    """Refresh on a leader notification and recover missed changes after reconnect."""
+    if not uses_local_mqtt_bridge() or not standalone_config_path().exists():
+        return False
+
+    unit = get_unit_name()
+    leader = get_leader_hostname()
+    # Serialize the read as well as the write so an older response cannot win.
+    with local_file_lock("worker-experiments.lock"):
+        if configured_leader() != leader:
+            return False
+        try:
+            response = get_from_leader(f"/api/workers/{quote(unit, safe='')}/experiment_history", timeout=3)
+            response.raise_for_status()
+        except HTTPException as error:
+            logger.debug(f"Keeping local experiment assignments while sync is unavailable: {error}")
+            return False
+        history = json_decode(response.content, type=WorkerHistory)
+        if history.leader != leader or history.pioreactor_unit != unit:
+            raise ValueError("Experiment history belongs to a different leader or worker.")
+        conflicts = apply_history(history)
+        log_conflict = logger.debug if periodic else logger.warning
+        for experiment in conflicts:
+            log_conflict(
+                f"Experiment `{experiment}` has a different local creation time. "
+                "Keeping local metadata. Exports may mix readings from both experiments."
+            )
+        return not conflicts
 
 
 @huey.task()

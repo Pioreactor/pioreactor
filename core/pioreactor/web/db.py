@@ -28,6 +28,19 @@ def open_app_database_connection() -> sqlite3.Connection:
     return conn
 
 
+def delete_experiment_records(conn: sqlite3.Connection, experiment: str, created_at: str) -> bool:
+    """Delete one run in the caller's transaction, including its assignment history."""
+    deleted = conn.execute(
+        "DELETE FROM experiments WHERE experiment = ? AND created_at = ?", (experiment, created_at)
+    )
+    if not deleted.rowcount:
+        return False
+    # History has no cascading foreign key. Leaving it would give a reused name
+    # the previous run's first-assignment metadata in exports.
+    conn.execute("DELETE FROM experiment_worker_assignments_history WHERE experiment = ?", (experiment,))
+    return True
+
+
 def get_database_space_stats(conn: sqlite3.Connection) -> dict[str, int | float]:
     page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
     page_count = int(conn.execute("PRAGMA page_count").fetchone()[0])

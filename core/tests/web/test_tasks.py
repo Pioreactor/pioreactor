@@ -11,6 +11,7 @@ from http.client import HTTPMessage
 from pathlib import Path
 from subprocess import TimeoutExpired
 from typing import Any
+from unittest.mock import Mock
 from urllib.parse import urlparse
 
 import pytest
@@ -20,6 +21,8 @@ from huey.storage import SqliteStorage
 from pioreactor import hardware
 from pioreactor import pubsub
 from pioreactor.camera import CameraStillMetadata
+from pioreactor.config import config
+from pioreactor.config import temporary_config_change
 from pioreactor.mureq import HTTPException
 from pioreactor.mureq import Response
 from pioreactor.web import db as web_db
@@ -448,31 +451,43 @@ def test_delete_experiment_task_deletes_and_reports_reclaimable_space(
                 experiment TEXT NOT NULL UNIQUE,
                 created_at TEXT NOT NULL
             );
-            CREATE TABLE workers (
-                pioreactor_unit TEXT NOT NULL UNIQUE
-            );
+            CREATE TABLE experiment_worker_assignments (pioreactor_unit TEXT, experiment TEXT);
+            INSERT INTO experiment_worker_assignments VALUES ('unit1', 'exp1'), ('unit2', 'exp2');
+            CREATE TABLE experiment_worker_assignments_history (experiment TEXT NOT NULL);
+            INSERT INTO experiment_worker_assignments_history VALUES ('exp1'), ('exp2');
             CREATE TABLE logs (
                 experiment TEXT NOT NULL,
                 message TEXT NOT NULL,
                 FOREIGN KEY (experiment) REFERENCES experiments (experiment) ON DELETE CASCADE
             );
             INSERT INTO experiments (experiment, created_at) VALUES ('exp1', '2026-01-01T00:00:00Z');
-            INSERT INTO workers (pioreactor_unit) VALUES ('unit1'), ('unit2');
             INSERT INTO logs (experiment, message) VALUES ('exp1', 'hello');
             """
         )
 
-    original_config_get = web_db.pioreactor_config.get
+    monkeypatch.setattr(web_db, "get_app_database_path", lambda: db_path)
+    monkeypatch.setenv("DOT_PIOREACTOR", str(tmp_path))
+    stop = Mock()
+    monkeypatch.setattr(tasks.kill_jobs_task, "call_local", stop)
+    removed = [
+        "pioreactor/unit1/exp1/bioreactor/current_volume_ml",
+        "pioreactor/unit2/exp1/camera/latest_still",
+        "pioreactor/unit1/$experiment/assignment",
+    ]
+    preserved = ["pioreactor/unit2/$experiment/assignment", "pioreactor/unit1/exp2/od_blank/means"]
+    for topic in removed + preserved:
+        pubsub.publish(topic, b"retained", retain=True)
+    with temporary_config_change(config, "storage", "persistent_cache", str(tmp_path / "cache.sqlite")):
+        with pytest.raises(ValueError, match="not found"):
+            tasks.delete_experiment_task.call_local("exp1", "2025-01-01T00:00:00Z", [])
+        stop.assert_not_called()
+        assert pubsub.subscribe(removed[0], timeout=1) is not None
+        result = tasks.delete_experiment_task.call_local("exp1", "2026-01-01T00:00:00Z", [])
 
-    def fake_config_get(section: str, option: str, *args: Any, **kwargs: Any) -> str:
-        if section == "storage" and option == "database":
-            return str(db_path)
-        return original_config_get(section, option, *args, **kwargs)
-
-    monkeypatch.setattr(web_db.pioreactor_config, "get", fake_config_get)
-
-    result = tasks.delete_experiment_records_task.call_local("exp1")
-
+    stop.assert_called_once_with(experiment="exp1")
+    assert pubsub.subscribe(removed, timeout=0.25) is None
+    for topic in preserved:
+        assert pubsub.subscribe(topic, timeout=1) is not None
     assert result["result"] is True
     assert result["experiment"] == "exp1"
     assert result["msg"] == "Deleted experiment"
@@ -481,56 +496,49 @@ def test_delete_experiment_task_deletes_and_reports_reclaimable_space(
     with sqlite3.connect(db_path) as conn:
         assert conn.execute("SELECT COUNT(*) FROM experiments WHERE experiment='exp1'").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM logs").fetchone()[0] == 0
+        assert conn.execute("SELECT experiment FROM experiment_worker_assignments_history").fetchall() == [
+            ("exp2",)
+        ]
 
 
 @pytest.mark.parametrize("units", [[], ["leader"], ["leader", "unit1", "unit2"]])
-@pytest.mark.parametrize("stop_outcome", ["success", "false", "failed", "unreachable", "exception"])
+@pytest.mark.parametrize("stop_fails", [False, True])
 def test_delete_experiment_through_huey(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, units: list[str], stop_outcome: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, units: list[str], stop_fails: bool
 ) -> None:
     db_path = tmp_path / "app.db"
     with sqlite3.connect(db_path) as conn:
-        conn.execute("CREATE TABLE experiments (experiment TEXT PRIMARY KEY)")
-        conn.execute("INSERT INTO experiments VALUES ('exp1')")
+        conn.execute("CREATE TABLE experiments (experiment TEXT PRIMARY KEY, created_at TEXT NOT NULL)")
+        conn.execute("CREATE TABLE experiment_worker_assignments (pioreactor_unit TEXT, experiment TEXT)")
+        conn.execute("CREATE TABLE experiment_worker_assignments_history (experiment TEXT NOT NULL)")
+        conn.execute("INSERT INTO experiments VALUES ('exp1', '2026-01-01T00:00:00Z')")
 
     monkeypatch.setattr(web_db, "get_app_database_path", lambda: db_path)
+    monkeypatch.setattr(tasks, "delete_camera_stills_for_experiment", Mock())
+    monkeypatch.setattr(tasks, "clear_experiment_caches", Mock())
+    monkeypatch.setattr(tasks, "prune_retained_messages", Mock())
+    monkeypatch.setattr(tasks, "get_unit_name", lambda: "leader")
     monkeypatch.setattr(tasks.huey, "_immediate", False)
     monkeypatch.setattr(tasks.huey, "storage", SqliteStorage(tasks.huey.name, filename=tmp_path / "huey.db"))
     monkeypatch.setattr(tasks, "resolve_to_address", lambda unit: unit)
     events: list[str] = []
 
-    def stop_request(address: str, endpoint: str, **kwargs: Any) -> Response:
-        assert endpoint == "/unit_api/jobs/stop"
-        assert kwargs["json"] == {"experiment": "exp1"}
-        events.append(f"stop:{address}")
-        if stop_outcome == "unreachable":
-            raise tasks.HTTPException("offline")
-        if stop_outcome == "exception":
-            raise RuntimeError("unexpected stop failure")
-        return _response(202, {"result_url_path": "/unit_api/task_results/stop"})
-
-    def stop_result(address: str, endpoint: str, **kwargs: Any) -> Response:
-        events.append(f"result:{address}")
-        return _response(
-            200,
-            {
-                "task_id": "stop",
-                "status": "failed" if stop_outcome == "failed" else "succeeded",
-                "result": stop_outcome == "success",
-                "error": "stop failed",
-            },
-        )
+    stop = Mock(side_effect=OSError("stop failed") if stop_fails else None)
+    monkeypatch.setattr(tasks.kill_jobs_task, "call_local", stop)
 
     def cleanup_request(address: str, endpoint: str, **kwargs: Any) -> Response:
-        assert endpoint == "/unit_api/camera/experiments/exp1/stills"
-        events.append(f"cleanup:{address}")
-        return _response(200, {"deleted_image_ids": []})
+        assert endpoint == "/unit_api/cluster/experiments/exp1"
+        assert kwargs["json"] == {"leader": "leader", "created_at": "2026-01-01T00:00:00Z"}
+        events.append(f"replica:{address}")
+        if address == "unit1":
+            raise tasks.HTTPException("offline")
+        return _response(200, {"result": True})
 
-    monkeypatch.setattr(pubsub, "post_into", stop_request)
-    monkeypatch.setattr(pubsub, "get_from", stop_result)
+    post = Mock()
+    monkeypatch.setattr(pubsub, "post_into", post)
     monkeypatch.setattr(pubsub, "delete_from", cleanup_request)
 
-    result = tasks.delete_experiment_task("exp1", units)
+    result = tasks.delete_experiment_task("exp1", "2026-01-01T00:00:00Z", units)
     deletion = tasks.huey.dequeue()
     assert deletion is not None
     tasks.huey.execute(deletion)
@@ -538,21 +546,19 @@ def test_delete_experiment_through_huey(
     assert payload["experiment"] == "exp1"
     assert payload["result"] is True
     assert events == []
+    stop.assert_called_once_with(experiment="exp1")
     assert "stop_failures" not in payload
     with sqlite3.connect(db_path) as conn:
         assert conn.execute("SELECT COUNT(*) FROM experiments").fetchone()[0] == 0
 
-    for _ in range(2 * len(units)):
+    workers = [unit for unit in units if unit != "leader"]
+    for _ in workers:
         request = tasks.huey.dequeue()
         assert request is not None
         assert request.retries == 0
         tasks.huey.execute(request)
-    assert sorted(event for event in events if event.startswith("stop:")) == [
-        f"stop:{unit}" for unit in sorted(units)
-    ]
-    assert sorted(event for event in events if event.startswith("cleanup:")) == [
-        f"cleanup:{unit}" for unit in sorted(units)
-    ]
+    assert sorted(events) == [f"replica:{unit}" for unit in sorted(workers)]
+    post.assert_not_called()
     assert tasks.huey.dequeue() is None
 
 

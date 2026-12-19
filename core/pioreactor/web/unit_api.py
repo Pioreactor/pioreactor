@@ -1151,6 +1151,22 @@ def remove_file() -> DelayedResponseReturnValue:
     return create_task_response(task)
 
 
+@unit_api_bp.route("/cluster/sync_experiments", methods=["POST"])
+def sync_experiments() -> DelayedResponseReturnValue:
+    body = decode_request_body(structs.SyncExperimentsRequest)
+    if whoami.am_I_leader() or body.leader != get_leader_hostname():
+        abort_with(409, "Only this worker's current leader can request a refresh.")
+    return create_task_response(tasks.sync_experiments())
+
+
+@unit_api_bp.route("/cluster/experiments/<experiment>", methods=["DELETE"])
+def delete_experiment_replica(experiment: str) -> DelayedResponseReturnValue:
+    body = decode_request_body(structs.DeleteExperimentReplicaRequest)
+    if whoami.am_I_leader() or body.leader != get_leader_hostname():
+        abort_with(409, "Only this worker's current leader can request deletion.")
+    return create_task_response(tasks.delete_experiment_replica(experiment, body.created_at, body.leader))
+
+
 @unit_api_bp.route("/cluster/leave", methods=["POST"])
 def leave_cluster() -> DelayedResponseReturnValue:
     """
