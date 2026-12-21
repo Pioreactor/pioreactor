@@ -301,35 +301,35 @@ def click_led_intensity(
     if d is not None:
         state["D"] = d
 
-    status = led_intensity(
+    if not led_intensity(
         state,
         source_of_event=source_of_event,
         unit=unit,
         experiment=experiment,
         verbose=not no_log,
-    )
+    ):
+        raise click.ClickException("Unable to update all requested LED channels.")
 
     # Only the standalone CLI command represents persistent LED state as a running job.
     # Internal callers such as camera and OD reading share their host process and must not
     # create a synthetic job-manager entry for it.
-    if status:
-        with local_intermittent_storage("leds") as cache:
-            all_leds_are_off = not any(read_led_intensities(cache).values())
+    with local_intermittent_storage("leds") as cache:
+        all_leds_are_off = not any(read_led_intensities(cache).values())
 
-        with JobManager() as job_manager:
-            if all_leds_are_off:
-                # an earlier `pio run led_intensity` registered itself; with every LED off, it's no longer running.
-                while (job_id := job_manager.get_running_job_id("led_intensity")) is not None:
-                    job_manager.set_not_running(job_id)
-            elif not job_manager.does_pid_exist(os.getpid()):
-                job_manager.register_and_set_running(
-                    unit,
-                    experiment,
-                    "led_intensity",
-                    source_of_event or os.environ.get("JOB_SOURCE", "user"),
-                    os.getpid(),
-                    "",
-                    False,
-                )
+    with JobManager() as job_manager:
+        if all_leds_are_off:
+            # an earlier `pio run led_intensity` registered itself; with every LED off, it's no longer running.
+            while (job_id := job_manager.get_running_job_id("led_intensity")) is not None:
+                job_manager.set_not_running(job_id)
+        elif not job_manager.does_pid_exist(os.getpid()):
+            job_manager.register_and_set_running(
+                unit,
+                experiment,
+                "led_intensity",
+                source_of_event or os.environ.get("JOB_SOURCE", "user"),
+                os.getpid(),
+                "",
+                False,
+            )
 
-    return status
+    return True

@@ -198,17 +198,27 @@ def test_led_intensity_can_be_killed_by_pio_kill() -> None:
 def test_pio_kill_reports_leds_that_could_not_be_turned_off() -> None:
     from pioreactor.actions.led_intensity import click_led_intensity
     from pioreactor.cli.pio import kill
+    from pioreactor.unit_active import save_local_active
 
     runner = CliRunner()
     assert runner.invoke(click_led_intensity, ["--A", "10"]).exit_code == 0
     with lock_leds_temporarily(["A"]):
         result = runner.invoke(kill, ["--job-name", "led_intensity"])
 
-    assert result.exit_code == 1
+    assert result.exit_code == 1, result.output
     assert "Requested stop for 0 jobs." in result.output
+    assert "Unable to stop led_intensity" in result.output
     with JobManager() as job_manager, local_intermittent_storage("leds") as cache:
         assert job_manager.is_job_running("led_intensity")
         assert cache.getfloat("A") == 10.0
+
+    save_local_active(False, stop_activities=False)
+    retry = runner.invoke(kill, ["--job-name", "led_intensity"])
+    assert retry.exit_code == 0, retry.output
+    assert "Requested stop for 1 job." in retry.output
+    with JobManager() as job_manager, local_intermittent_storage("leds") as cache:
+        assert not job_manager.is_job_running("led_intensity")
+        assert cache.getfloat("A") == 0.0
 
 
 def test_turning_all_leds_off_from_the_cli_ends_the_led_intensity_job() -> None:

@@ -2,6 +2,7 @@
 import time
 from datetime import datetime
 from signal import Signals
+from subprocess import CompletedProcess
 from unittest.mock import Mock
 
 import pytest
@@ -108,7 +109,7 @@ def test_list_jobs_includes_long_running_jobs(job_manager: JobManager) -> None:
 def test_stop_led_for_deleted_experiment_uses_job_experiment(
     job_manager: JobManager, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    run = Mock()
+    run = Mock(return_value=CompletedProcess(args=[], returncode=0))
     monkeypatch.setattr("pioreactor.utils.job_manager.run", run)
     job_manager.register_and_set_running("unit", "exp1", "led_intensity", "test", 12345, "leader", False)
     assert job_manager.kill_jobs(experiment="exp1") == 1

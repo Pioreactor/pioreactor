@@ -342,10 +342,12 @@ class JobManager:
                     pio = environ.get("PIO_EXECUTABLE", "pio")
                     # During experiment deletion the leader has already removed the assignment.
                     experiment = query.get("experiment")
-                    run(
+                    result = run(
                         (pio, "run", "led_intensity", "--A", "0", "--B", "0", "--C", "0", "--D", "0"),
                         env={**environ, "EXPERIMENT": str(experiment)} if experiment else None,
                     )
+                    if result.returncode != 0:
+                        raise OSError(f"LED shutdown command exited with status {result.returncode}.")
                     self.set_not_running(job_id)
                 elif pid <= 0:
                     raise OSError("The saved job has no positive process ID")

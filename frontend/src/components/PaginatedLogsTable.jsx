@@ -272,7 +272,7 @@ function PaginatedLogTable({pioreactorUnit, experiment, relabelMap, logLevel, in
               {error}
             </Alert>
           )}
-          <Box sx={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 1, mt: 2 }}>
+          <Box sx={{ display: "flex", justifyContent: "center", mt: 2 }}>
             <Button onClick={() => loadLogs(skip)} disabled={!!error || loading || (skip % 50 !== 0) || (skip === 0) }>
               {loading && skip > 0 ? "Loading..." : "Load older logs"}
             </Button>
