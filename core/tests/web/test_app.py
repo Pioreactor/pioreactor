@@ -453,6 +453,27 @@ def test_assign_worker_to_experiment_rejects_unregistered_worker(client: FlaskCl
     assert response.status_code == 400
 
 
+@pytest.mark.parametrize("foreign_keys", [True, False])
+def test_missing_experiment_preserves_current_assignment(
+    client: FlaskClient, monkeypatch: MonkeyPatch, foreign_keys: bool
+) -> None:
+    g._app_database.execute("PRAGMA foreign_keys = ON" if foreign_keys else "PRAGMA foreign_keys = OFF")
+    publish = Mock()
+    stop_jobs = Mock()
+    monkeypatch.setattr("pioreactor.web.api.publish_worker_experiment_assignment", publish)
+    monkeypatch.setattr("pioreactor.web.api.multicast_to_worker", stop_jobs)
+    query = "SELECT * FROM experiment_worker_assignments WHERE pioreactor_unit = 'unit2'"
+    before = g._app_database.execute(query).fetchone()
+    assert before["experiment"] == "exp1"
+
+    response = client.put("/api/experiments/deleted/workers", json={"pioreactor_unit": "unit2"})
+
+    assert response.status_code == 404
+    assert g._app_database.execute(query).fetchone() == before
+    publish.assert_not_called()
+    stop_jobs.assert_not_called()
+
+
 def test_discover_workers_endpoint(client, monkeypatch) -> None:
     from pioreactor.utils.networking import DiscoveredWorker
 

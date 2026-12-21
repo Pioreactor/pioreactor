@@ -5114,10 +5114,12 @@ def _assign_worker(pioreactor_unit: str, experiment: str) -> ResponseReturnValue
         assigned_at = current_utc_timestamp()
         row_count = modify_app_db(
             "INSERT OR REPLACE INTO experiment_worker_assignments (pioreactor_unit, experiment, assigned_at) "
-            "VALUES (?, ?, ?)",
-            (pioreactor_unit, experiment, assigned_at),
+            "SELECT ?, experiment, ? FROM experiments WHERE experiment = ?",
+            (pioreactor_unit, assigned_at, experiment),
         )
         if row_count == 0:
+            if not query_app_db("SELECT 1 FROM experiments WHERE experiment = ?", (experiment,), one=True):
+                abort_with(404, f"Experiment {experiment} not found")
             abort_with(500, "Failed to assign the worker.", remediation="Check database logs and retry.")
         if isinstance(previous, dict):
             multicast_to_worker(
