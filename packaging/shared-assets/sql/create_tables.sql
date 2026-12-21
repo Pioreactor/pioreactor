@@ -448,11 +448,12 @@ CREATE TABLE IF NOT EXISTS pioreactor_unit_activity_data (
 ) WITHOUT ROWID;
 
 -- a rollup of the pioreactor_unit_activity_data to the minute
+-- Export time bounds compare UTC timestamps as text, including the millisecond suffix.
 CREATE VIEW IF NOT EXISTS pioreactor_unit_activity_data_rollup AS
 SELECT
     experiment,
     pioreactor_unit,
-    datetime(strftime('%Y-%m-%dT%H:%M:00', timestamp)) AS timestamp,
+    strftime('%Y-%m-%dT%H:%M:00.000Z', timestamp) AS timestamp,
     avg(od_reading) AS avg_od_reading,
     avg(od_fused) AS avg_od_fused,
     avg(normalized_od_reading) AS avg_normalized_od_reading,
@@ -463,7 +464,7 @@ SELECT
     sum(remove_waste_ml) AS sum_remove_waste_ml,
     sum(add_alt_media_ml) AS sum_add_alt_media_ml
 FROM pioreactor_unit_activity_data
-GROUP BY experiment, pioreactor_unit, datetime(strftime('%Y-%m-%dT%H:%M:00', timestamp));
+GROUP BY experiment, pioreactor_unit, 3;
 
 
 CREATE TABLE IF NOT EXISTS calibrations (

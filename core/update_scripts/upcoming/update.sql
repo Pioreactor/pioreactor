@@ -62,3 +62,24 @@ ON self_test_results (pioreactor_unit, started_at DESC);
 
 CREATE INDEX IF NOT EXISTS self_test_results_test_name_ix
 ON self_test_results (test_name);
+
+-- Export time bounds compare UTC timestamps as text, including the millisecond suffix.
+BEGIN IMMEDIATE;
+DROP VIEW IF EXISTS pioreactor_unit_activity_data_rollup;
+CREATE VIEW IF NOT EXISTS pioreactor_unit_activity_data_rollup AS
+SELECT
+    experiment,
+    pioreactor_unit,
+    strftime('%Y-%m-%dT%H:%M:00.000Z', timestamp) AS timestamp,
+    avg(od_reading) AS avg_od_reading,
+    avg(od_fused) AS avg_od_fused,
+    avg(normalized_od_reading) AS avg_normalized_od_reading,
+    avg(temperature_c) AS avg_temperature_c,
+    avg(growth_rate) AS avg_growth_rate,
+    avg(measured_rpm) AS avg_measured_rpm,
+    sum(add_media_ml) AS sum_add_media_ml,
+    sum(remove_waste_ml) AS sum_remove_waste_ml,
+    sum(add_alt_media_ml) AS sum_add_alt_media_ml
+FROM pioreactor_unit_activity_data
+GROUP BY experiment, pioreactor_unit, 3;
+COMMIT;

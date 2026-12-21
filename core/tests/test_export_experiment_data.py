@@ -824,6 +824,47 @@ def test_export_experiment_data_with_partition_by_unit_if_pioreactor_unit_col_do
         assert any(name.startswith("od_readings/od_readings-exp1-all_units") for name in zf.namelist())
 
 
+@pytest.mark.parametrize(
+    "start_time, end_time, expected",
+    [
+        ("2026-01-01T12:02:00Z", None, [("2026-01-01T12:02:00.000Z", 800)]),
+        (None, "2026-01-01T12:01:00Z", [("2026-01-01T12:01:00.000Z", 500)]),
+        ("2026-01-01T12:01:00Z", "2026-01-01T12:01:59Z", [("2026-01-01T12:01:00.000Z", 500)]),
+    ],
+)
+def test_activity_rollup_export_filters_minute_buckets(
+    tmp_path: Path, start_time: str | None, end_time: str | None, expected: list[tuple[str, int]]
+) -> None:
+    assets = Path(__file__).parents[2] / "packaging/shared-assets"
+    db = sqlite3.connect(":memory:")
+    db.executescript((assets / "sql/create_tables.sql").read_text())
+    db.executescript(
+        """
+        INSERT INTO experiments VALUES ('exp', '2026-01-01', '2026-01-01T12:00:00.000Z', NULL);
+        INSERT INTO pioreactor_unit_activity_data (experiment, pioreactor_unit, timestamp, measured_rpm)
+        VALUES ('exp', 'unit1', '2026-01-01T12:01:10.000Z', 400),
+               ('exp', 'unit1', '2026-01-01T12:01:30.000Z', 600),
+               ('exp', 'unit1', '2026-01-01T12:02:10.000Z', 800);
+        """
+    )
+    output = tmp_path / "rollup.zip"
+    with patch("sqlite3.connect", return_value=db), patch.object(
+        export_experiment_data_module, "get_dot_pioreactor_path", return_value=assets / "pioreactor"
+    ):
+        export_experiment_data(
+            experiment="exp",
+            output=str(output),
+            dataset_names=["pioreactor_unit_activity_data_rollup"],
+            start_time=start_time,
+            end_time=end_time,
+        )
+    with zipfile.ZipFile(output) as archive:
+        paths = json.loads(archive.read("manifest.json"))["datasets"][0]["csv_paths"]
+        assert len(paths) == 1
+        rows = csv.DictReader(archive.read(paths[0]).decode().splitlines())
+        assert [(row["timestamp"], float(row["avg_measured_rpm"])) for row in rows] == expected
+
+
 @pytest.mark.usefixtures("mock_load_exportable_datasets")
 def test_export_experiment_data_with_start_time(temp_zipfile) -> None:
     # Set up a temporary SQLite database with sample data spanning two timestamps
