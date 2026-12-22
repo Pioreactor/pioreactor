@@ -83,3 +83,17 @@ SELECT
 FROM pioreactor_unit_activity_data
 GROUP BY experiment, pioreactor_unit, 3;
 COMMIT;
+
+-- Let the volume and alt-media charts sample each unit's history instead of reading every row.
+-- Rebuild each index in its own transaction, to block other writers as briefly as possible.
+BEGIN IMMEDIATE;
+DROP INDEX IF EXISTS liquid_volumes_ix;
+CREATE INDEX IF NOT EXISTS liquid_volumes_ix
+ON liquid_volumes (experiment, pioreactor_unit, timestamp);
+COMMIT;
+
+BEGIN IMMEDIATE;
+DROP INDEX IF EXISTS alt_media_fractions_ix;
+CREATE INDEX IF NOT EXISTS alt_media_fractions_ix
+ON alt_media_fractions (experiment, pioreactor_unit, timestamp);
+COMMIT;

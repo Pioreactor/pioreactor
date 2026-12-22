@@ -4,6 +4,11 @@ set -xeu
 
 export LC_ALL=C
 
+# This release renames MQTT topics these services subscribe to, so load the new code now.
+# Skip stopped services: `pio repair` starts the ones this unit needs.
+systemctl try-restart pioreactor_startup_run@monitor.service || :
+systemctl try-restart pioreactor_startup_run@mqtt_to_db_streaming.service || :
+
 # The leader updates first. Run one pass after workers have had time to upgrade.
 # Pass the source to systemd because the release directory is removed on exit.
 if [[ $(hostname) == "$(sudo -u pioreactor -i pio config get cluster.topology leader_hostname)" ]]; then

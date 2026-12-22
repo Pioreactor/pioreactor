@@ -1103,6 +1103,37 @@ def test_paginated_logs_filter_and_order(client: FlaskClient, path: str, expecte
     assert [row["message"] for row in response.get_json()] == expected
 
 
+def test_unit_logs_filter_levels_and_use_ordered_index_ranges(client: FlaskClient) -> None:
+    db = g._app_database
+    db.execute(
+        "INSERT INTO experiment_worker_assignments_history (experiment, pioreactor_unit, assigned_at, unassigned_at)"
+        " VALUES ('unit-logs', 'unit9', '2023-10-04T12:00:00Z', '2023-10-04T13:00:00Z')"
+    )
+    db.executemany(
+        "INSERT INTO logs (experiment, pioreactor_unit, timestamp, message, source, level) VALUES ('unit-logs', ?, ?, ?, 'app', ?)",
+        [
+            ("unit9", "2023-10-04T11:00:00Z", "Before assignment", "ERROR"),
+            ("unit9", "2023-10-04T12:01:00Z", "Older error", "ERROR"),
+            ("unit9", "2023-10-04T12:02:00Z", "Info", "INFO"),
+            ("unit9", "2023-10-04T12:03:00Z", "Newer warning", "WARNING"),
+            ("unit8", "2023-10-04T12:04:00Z", "Other unit", "ERROR"),
+            ("unit9", "2023-10-04T14:00:00Z", "After unassignment", "ERROR"),
+        ],
+    )
+    db.commit()
+    statements: list[str] = []
+    db.set_trace_callback(statements.append)
+    response = client.get("/api/workers/unit9/experiments/unit-logs/logs?min_level=WARNING")
+    db.set_trace_callback(None)
+
+    assert [row["message"] for row in response.get_json()] == ["Newer warning", "Older error"]
+
+    query = next(statement for statement in statements if "FROM logs" in statement)
+    details = "\n".join(row["detail"] for row in db.execute("EXPLAIN QUERY PLAN " + query))
+    assert details.count("logs_exp_level_timestamp_ix (experiment=? AND level=?)") == 2
+    assert "TEMP B-TREE" not in details
+
+
 @pytest.mark.parametrize(
     ("q", "expected"),
     [
@@ -1205,8 +1236,8 @@ def test_fallback_time_series_rejects_invalid_sql_identifiers(client: FlaskClien
 @pytest.mark.parametrize(
     "path",
     [
-        "/api/experiments/exp1/time_series/liquid_volumes/liquid_volume",
-        "/api/workers/unit1/experiments/exp1/time_series/liquid_volumes/liquid_volume",
+        "/api/experiments/exp1/time_series/stirring_rates/measured_rpm",
+        "/api/workers/unit1/experiments/exp1/time_series/stirring_rates/measured_rpm",
     ],
 )
 def test_fallback_time_series_accepts_valid_sql_identifiers(client: FlaskClient, path: str) -> None:
@@ -1771,6 +1802,26 @@ def test_time_series_partitions_channel_sources(client: FlaskClient, monkeypatch
             ("source-test", "unit-a", "2025-12-31T22:00:00.000Z", 0.123456789, 1),
             "unit-a-1",
             0.1234568,
+        ),
+        (
+            "liquid_volumes/liquid_volume",
+            """
+            INSERT INTO liquid_volumes (experiment, pioreactor_unit, timestamp, liquid_volume)
+            VALUES (?, ?, ?, ?)
+            """,
+            ("source-test", "unit-a", "2025-12-31T22:00:00.000Z", 14.1234),
+            "unit-a",
+            14.1234,
+        ),
+        (
+            "alt_media_fractions/alt_media_fraction",
+            """
+            INSERT INTO alt_media_fractions (experiment, pioreactor_unit, timestamp, alt_media_fraction)
+            VALUES (?, ?, ?, ?)
+            """,
+            ("source-test", "unit-a", "2025-12-31T22:00:00.000Z", 0.1234),
+            "unit-a",
+            0.1234,
         ),
     ],
 )

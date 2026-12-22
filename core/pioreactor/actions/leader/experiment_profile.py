@@ -15,6 +15,7 @@ from pioreactor.cluster_management import get_active_workers_in_experiment
 from pioreactor.exc import NotAssignedAnExperimentError
 from pioreactor.exc import ProfileSettingUnavailable
 from pioreactor.experiment_profiles import profile_struct as struct
+from pioreactor.experiment_profiles.parser import UNIT_ASSIGNMENTS
 from pioreactor.experiment_profiles.plugin_versions import parse_plugin_version_constraint
 from pioreactor.experiment_profiles.validate import (
     check_syntax_of_bool_expression as validate_check_syntax_of_bool_expression,
@@ -38,6 +39,7 @@ from pioreactor.utils.job_manager import ClusterJobManager
 from pioreactor.utils.networking import resolve_to_address
 from pioreactor.utils.timing import current_utc_timestamp
 from pioreactor.whoami import get_assigned_experiment_name_from_leader
+from pioreactor.whoami import get_assignment_from_leader
 from pioreactor.whoami import get_unit_name
 from pioreactor.whoami import is_testing_env
 
@@ -453,7 +455,8 @@ def _prepare_action_execution(
     action_count = action_metrics.increment()
     parent_job.publish_setting("action_count", action_count)
 
-    if get_assigned_experiment_name_from_leader(unit) != experiment:
+    assignment = get_assignment_from_leader(unit)
+    if assignment["experiment"] != experiment:
         logger.debug(
             f"Skipping {action_name} action on `{unit}` due to not being assigned to experiment `{experiment}`."
         )
@@ -462,6 +465,7 @@ def _prepare_action_execution(
     return action_count, env | {
         "hours_elapsed": action_metrics.hours_elapsed(),
         "action_count": action_metrics.count,
+        UNIT_ASSIGNMENTS: {unit: assignment},
     }
 
 
@@ -487,12 +491,14 @@ def when(
 ) -> Callable[..., None]:
     def _callable() -> None:
         # first check if the Pioreactor is still part of the experiment.
-        if (get_assigned_experiment_name_from_leader(unit) != experiment) and not is_testing_env():
+        assignment = get_assignment_from_leader(unit)
+        if (assignment["experiment"] != experiment) and not is_testing_env():
             return
 
         current_env = env | {
             "hours_elapsed": action_metrics.hours_elapsed(),
             "action_count": action_metrics.count,
+            UNIT_ASSIGNMENTS: {unit: assignment},
         }
 
         try:
@@ -561,7 +567,8 @@ def repeat(
 
     def _callable() -> None:
         # first check if the Pioreactor is still part of the experiment.
-        if get_assigned_experiment_name_from_leader(unit) != experiment:
+        assignment = get_assignment_from_leader(unit)
+        if assignment["experiment"] != experiment:
             logger.debug(
                 f"Skipping repeat action on `{unit}` due to not being assigned to experiment `{experiment}`."
             )
@@ -571,6 +578,7 @@ def repeat(
         env = env | {
             "hours_elapsed": action_metrics.hours_elapsed(),
             "action_count": action_metrics.count,
+            UNIT_ASSIGNMENTS: {unit: assignment},
         }
 
         if (not is_first_loop or evaluate_bool_expression(if_, env)) and evaluate_bool_expression(

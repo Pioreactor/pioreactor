@@ -172,7 +172,9 @@ def mock_external_leader_webserver_apis(mocker, active_workers_in_cluster):
             mm.json.return_value = [worker_details[unit] for unit in active_workers_in_cluster]
             return mm
         elif re.search("/api/workers/.*/experiment", endpoint):
-            mm.json.return_value = {"experiment": "_testing_experiment"}
+            unit = endpoint.split("/")[-2]
+            details = worker_details.get(unit, {"is_active": 1})
+            mm.json.return_value = {**details, "experiment": "_testing_experiment"}
             return mm
         else:
             raise ValueError(f"No leader API mock is configured for endpoint: {endpoint}")

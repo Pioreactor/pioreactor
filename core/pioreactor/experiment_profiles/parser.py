@@ -11,9 +11,14 @@ from pioreactor.exc import NotActiveWorkerError
 from pioreactor.exc import ProfileSettingUnavailable
 from pioreactor.mureq import HTTPException
 from pioreactor.pubsub import get_from_unit
-from pioreactor.whoami import get_assigned_experiment_name_from_leader
+from pioreactor.whoami import get_assignment_from_leader
+from pioreactor.whoami import get_unit_name
 from pioreactor.whoami import is_active
 
+
+# Env key for the leader's assignments already read during one action, by unit, so its lookups don't request
+# them again. The space keeps profile expressions from reading or shadowing it.
+UNIT_ASSIGNMENTS = "unit assignments"
 
 # Setting references and functions must precede bare names.
 _SETTING_PATH = r"[a-zA-Z_$][a-zA-Z0-9_]*(?:\.(?:[a-zA-Z_$][a-zA-Z0-9_]*|[0-9]+))*"
@@ -177,9 +182,13 @@ def lookup_setting(data_string: str, env: dict[str, Any]) -> Any:
     if job == "job_name()":
         job = env["job_name"]
 
-    experiment = get_assigned_experiment_name_from_leader(unit)
+    assignments = env.get(UNIT_ASSIGNMENTS, {})
+    if unit not in assignments:
+        assignments[unit] = get_assignment_from_leader(unit)
+    experiment = assignments[unit]["experiment"]
 
-    if not is_active(unit):
+    # This unit owns whether it's active. For other units, use the leader's mirror.
+    if not (is_active(unit) if unit == get_unit_name() else assignments[unit]["is_active"]):
         raise NotActiveWorkerError(f"Worker {unit} is not active.")
 
     experiment_path = quote(experiment, safe="")

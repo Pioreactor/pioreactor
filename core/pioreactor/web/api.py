@@ -132,6 +132,8 @@ TimeSeriesDataSource = t.Literal[
     "od_readings",
     "od_readings_fused",
     "raw_od_readings",
+    "liquid_volumes",
+    "alt_media_fractions",
 ]
 TIME_SERIES_SOURCE_CONFIG: dict[TimeSeriesDataSource, tuple[str, int, bool]] = {
     "growth_rates": ("rate", 5, False),
@@ -140,6 +142,8 @@ TIME_SERIES_SOURCE_CONFIG: dict[TimeSeriesDataSource, tuple[str, int, bool]] = {
     "od_readings": ("od_reading", 7, True),
     "od_readings_fused": ("od_reading", 7, False),
     "raw_od_readings": ("od_reading", 7, True),
+    "liquid_volumes": ("liquid_volume", 7, False),
+    "alt_media_fractions": ("alt_media_fraction", 7, False),
 }
 
 for rule, options, view_func in registered_api_routes():
@@ -1697,12 +1701,12 @@ def get_logs_for_unit_and_experiment(pioreactor_unit: str, experiment: str) -> R
     """Shows event logs from specific unit and experiment, uses pagination."""
 
     skip = parse_integer_query_parameter("skip", 0, minimum=0)
-    min_level = request.args.get("min_level", "INFO")
-    level_filter, level_params = get_level_filter(min_level)
+    levels = get_levels_for_min_level(request.args.get("min_level", "INFO"))
     search_filter, search_params = get_search_filter(request.args.get("q", ""), "l.")
 
-    recent_logs = query_app_db(
-        f"""SELECT l.timestamp, level, l.pioreactor_unit, message, task, l.experiment
+    # Read each level from its own timestamp-ordered index range, like build_logs_query. Filtering with
+    # `level IN` instead walks past every other log in the experiment to find the rare levels.
+    select = f"""SELECT l.timestamp, l.level, l.pioreactor_unit, l.message, l.task, l.experiment
             FROM logs AS l
             JOIN experiment_worker_assignments_history h
                -- Current invariant: assignment identity includes experiment;
@@ -1711,12 +1715,16 @@ def get_logs_for_unit_and_experiment(pioreactor_unit: str, experiment: str) -> R
                and h.experiment = l.experiment
                and h.assigned_at <= l.timestamp
                and DATETIME(l.timestamp) <= DATETIME(coalesce(h.unassigned_at, STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'NOW')), '+5 seconds')
-            WHERE (l.experiment=?)
-                AND (l.pioreactor_unit=? or l.pioreactor_unit=?)
-                AND {level_filter}{search_filter}
-            ORDER BY l.timestamp DESC LIMIT 100 OFFSET ?;""",
-        (experiment, pioreactor_unit, UNIVERSAL_IDENTIFIER, *level_params, *search_params, skip),
+            WHERE l.experiment=?
+                AND l.level=?
+                AND (l.pioreactor_unit=? or l.pioreactor_unit=?){search_filter}"""
+    query = "\nUNION ALL\n".join([select] * len(levels))
+    params = tuple(
+        arg
+        for level in levels
+        for arg in (experiment, level, pioreactor_unit, UNIVERSAL_IDENTIFIER, *search_params)
     )
+    recent_logs = query_app_db(f"{query} ORDER BY timestamp DESC LIMIT 100 OFFSET ?", (*params, skip))
 
     return jsonify(recent_logs)
 
@@ -1909,6 +1917,44 @@ def get_od_raw_readings(experiment: str) -> ResponseReturnValue:
         pioreactor_unit=None,
     )
     return time_series_response(raw_od_readings)
+
+
+@api_bp.route("/experiments/<experiment>/time_series/liquid_volumes/liquid_volume", methods=["GET"])
+@api_bp.route(
+    "/workers/<pioreactor_unit>/experiments/<experiment>/time_series/liquid_volumes/liquid_volume",
+    methods=["GET"],
+)
+def get_liquid_volumes(experiment: str, pioreactor_unit: str | None = None) -> ResponseReturnValue:
+    """Gets liquid volumes for all units, or for one unit"""
+    lookback, target_points = parse_time_series_query_parameters()
+
+    liquid_volumes = query_time_series_from_database(
+        experiment,
+        "liquid_volumes",
+        lookback,
+        target_points,
+        pioreactor_unit,
+    )
+    return time_series_response(liquid_volumes)
+
+
+@api_bp.route("/experiments/<experiment>/time_series/alt_media_fractions/alt_media_fraction", methods=["GET"])
+@api_bp.route(
+    "/workers/<pioreactor_unit>/experiments/<experiment>/time_series/alt_media_fractions/alt_media_fraction",
+    methods=["GET"],
+)
+def get_alt_media_fractions(experiment: str, pioreactor_unit: str | None = None) -> ResponseReturnValue:
+    """Gets alt media fractions for all units, or for one unit"""
+    lookback, target_points = parse_time_series_query_parameters()
+
+    alt_media_fractions = query_time_series_from_database(
+        experiment,
+        "alt_media_fractions",
+        lookback,
+        target_points,
+        pioreactor_unit,
+    )
+    return time_series_response(alt_media_fractions)
 
 
 @api_bp.route("/experiments/<experiment>/time_series/<data_source>/<column>", methods=["GET"])

@@ -10,3 +10,12 @@ bash "$SCRIPT_DIR/install-local-mqtt-bridge.sh"
 systemctl daemon-reload
 bash "$SCRIPT_DIR/install-browser-mqtt.sh"
 systemctl try-restart mosquitto.service
+
+# Sample the volume and alt-media charts, like the OD charts. Without this, they load every row of the experiment.
+for chart in 03_alt_media_fraction.yaml 08_current_volume_ml.yaml; do
+    chart="/home/pioreactor/.pioreactor/ui/charts/$chart"
+    if [ -f "$chart" ]; then
+        sudo -u pioreactor sed -i 's/^down_sample: false$/down_sample: true/' "$chart"
+        chown pioreactor:www-data "$chart"
+    fi
+done

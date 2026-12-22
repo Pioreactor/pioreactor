@@ -69,7 +69,7 @@ CREATE TABLE IF NOT EXISTS alt_media_fractions (
 );
 
 CREATE INDEX IF NOT EXISTS alt_media_fractions_ix
-ON alt_media_fractions (experiment);
+ON alt_media_fractions (experiment, pioreactor_unit, timestamp);
 
 
 CREATE TABLE IF NOT EXISTS liquid_volumes (
@@ -83,7 +83,7 @@ CREATE TABLE IF NOT EXISTS liquid_volumes (
 );
 
 CREATE INDEX IF NOT EXISTS liquid_volumes_ix
-ON liquid_volumes (experiment);
+ON liquid_volumes (experiment, pioreactor_unit, timestamp);
 
 
 

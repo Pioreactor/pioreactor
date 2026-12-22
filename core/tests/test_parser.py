@@ -7,6 +7,7 @@ import pytest
 from hypothesis import given
 from hypothesis import settings
 from hypothesis import strategies as st
+from pioreactor.exc import NotActiveWorkerError
 from pioreactor.exc import ProfileSettingUnavailable
 from pioreactor.experiment_profiles.parser import check_syntax
 from pioreactor.experiment_profiles.parser import parse_profile_expression
@@ -84,7 +85,7 @@ def test_property_syntax_check_has_no_runtime_effects(source: str) -> None:
             "random",
             "get_from_unit",
             "is_active",
-            "get_assigned_experiment_name_from_leader",
+            "get_assignment_from_leader",
         ):
             stack.enter_context(
                 patch(
@@ -342,7 +343,7 @@ def test_syntax_validation_has_no_runtime_dependencies(
     def unexpected_call(*args: object, **kwargs: object) -> None:
         pytest.fail("Syntax validation evaluated live state")
 
-    for name in ("get_from_unit", "is_active", "get_assigned_experiment_name_from_leader", "random"):
+    for name in ("get_from_unit", "is_active", "get_assignment_from_leader", "random"):
         monkeypatch.setattr(f"pioreactor.experiment_profiles.parser.{name}", unexpected_call)
     assert check_syntax(expression)
 
@@ -353,7 +354,7 @@ def test_boolean_short_circuit(operator: str, left: str, right: str, monkeypatch
     def unexpected_call(*args: object, **kwargs: object) -> None:
         pytest.fail("Short-circuited operand was evaluated")
 
-    for name in ("get_from_unit", "is_active", "get_assigned_experiment_name_from_leader", "random"):
+    for name in ("get_from_unit", "is_active", "get_assignment_from_leader", "random"):
         monkeypatch.setattr(f"pioreactor.experiment_profiles.parser.{name}", unexpected_call)
     assert parse_profile_expression(f"{left} {operator} {right}") is (left == "True")
 
@@ -408,3 +409,8 @@ def test_comparison_chains_require_explicit_grouping(first: str, second: str) ->
     assert not check_syntax(f"1 {first} 2 {second} 3")
     assert check_syntax(f"(1 {first} 2) {second} 3")
     assert check_syntax(f"1 {first} (2 {second} 3)")
+
+
+def test_lookup_refuses_inactive_worker() -> None:
+    with pytest.raises(NotActiveWorkerError, match="notactiveworker is not active"):
+        parse_profile_expression("notactiveworker:stirring:target_rpm")

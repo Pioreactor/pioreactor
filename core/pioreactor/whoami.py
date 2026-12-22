@@ -5,6 +5,7 @@ import os
 import sys
 import time
 from functools import cache
+from typing import Any
 from typing import TYPE_CHECKING
 
 from pioreactor.exc import NoModelAssignedError
@@ -60,6 +61,11 @@ def get_assigned_experiment_name_from_leader(unit_name: "pt.Unit") -> "pt.Experi
     Always asks the leader, ignoring this process's EXPERIMENT env.
     Use for checks about another unit's live membership.
     """
+    return get_assignment_from_leader(unit_name)["experiment"]
+
+
+def get_assignment_from_leader(unit_name: "pt.Unit") -> dict[str, Any]:
+    """Return the unit's live `experiment`, and the leader's mirror of its `is_active`, in one request."""
     from pioreactor.pubsub import get_from_leader
     from pioreactor.config import leader_address
     from pioreactor.mureq import HTTPErrorStatus
@@ -71,8 +77,7 @@ def get_assigned_experiment_name_from_leader(unit_name: "pt.Unit") -> "pt.Experi
         try:
             result = get_from_leader(f"/api/workers/{unit_name}/experiment")
             result.raise_for_status()
-            data = result.json()
-            return data["experiment"]
+            return result.json()
         except HTTPErrorStatus as e:
             if e.status_code == 401:
                 # auth error, something is wrong

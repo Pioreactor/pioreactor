@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import pytest
 from msgspec.json import encode
+from pioreactor import pubsub
 from pioreactor.actions.leader import experiment_profile as experiment_profile_module
 from pioreactor.actions.leader.experiment_profile import _verify_experiment_profile
 from pioreactor.actions.leader.experiment_profile import check_plugins
@@ -1698,6 +1699,38 @@ def test_when_waits_for_a_running_job_even_with_retained_state(
             assert schedule.run(blocking=False) is None
         log_request.assert_called_once()
         assert log_request.call_args.kwargs["json"]["message"] == "stirring is ready"
+
+
+def test_when_asks_leader_for_each_units_assignment_once_per_check(profile_settings: dict) -> None:
+    profile_settings["unit1", "stirring", "target_rpm"] = 500
+    profile_settings["unit1", "stirring", "measured_rpm"] = 500
+    profile_settings["unit2", "stirring", "target_rpm"] = 500
+    schedule = scheduler(lambda: 0.0, lambda _delay: None)
+    check = experiment_profile_module.wrapped_execute_action(
+        "unit1",
+        "_testing_experiment",
+        {},
+        "stirring",
+        MagicMock(),
+        schedule,
+        experiment_profile_module.ActionMetrics(),
+        MagicMock(exit_event=Event()),
+        When(
+            t="0s",
+            wait_until="${{::stirring:target_rpm + ::stirring:measured_rpm + unit2:stirring:target_rpm > 2000}}",
+            actions=[],
+        ),
+    )
+
+    with patch("pioreactor.pubsub.get_from_leader", wraps=pubsub.get_from_leader) as leader_request:
+        check()
+        expected = ["/api/workers/unit1/experiment", "/api/workers/unit2/experiment"]
+        assert [call.args[0] for call in leader_request.call_args_list] == expected
+
+        # The next check must see reassignments, so it asks again.
+        (retry,) = schedule.queue
+        retry.action()
+        assert [call.args[0] for call in leader_request.call_args_list] == expected * 2
 
 
 @pytest.mark.slow
