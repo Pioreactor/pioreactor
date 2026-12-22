@@ -476,6 +476,9 @@ def export_experiment_data(
             con.set_trace_callback(logger.debug)
             con.set_progress_handler(check_resources_from_sqlite_progress, 50_000)
 
+            # Keep one read snapshot across datasets. WAL writers can still
+            # commit during the export, including changes to the start time.
+            cursor.execute("BEGIN")
             for dataset_name in dataset_names:
                 _check_export_resources(tmp_output_path, database_path)
 

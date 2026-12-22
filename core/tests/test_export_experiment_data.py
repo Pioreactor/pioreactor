@@ -5,6 +5,7 @@ import json
 import re
 import sqlite3
 import zipfile
+from contextlib import closing
 from pathlib import Path
 from typing import cast
 from unittest.mock import patch
@@ -133,6 +134,49 @@ def mock_load_exportable_datasets():
 @pytest.fixture
 def temp_zipfile(tmpdir):
     return tmpdir.join("test.zip")
+
+
+@pytest.mark.usefixtures("mock_load_exportable_datasets")
+def test_datasets_share_one_snapshot_while_writes_continue(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    path = tmp_path / "live.sqlite"
+    output = tmp_path / "data.zip"
+    monkeypatch.setitem(export_experiment_data_module.config["storage"], "database", str(path))
+    with closing(sqlite3.connect(path)) as writer:
+        writer.executescript(
+            """
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE experiments (experiment TEXT, started_at TEXT);
+            CREATE TABLE test_table (timestamp TEXT, reading REAL);
+            CREATE TABLE test_table_with_experiment (experiment TEXT, timestamp TEXT, reading REAL);
+            INSERT INTO experiments VALUES ('exp1', '2026-01-01T00:00:00Z');
+            INSERT INTO test_table VALUES ('2026-01-01T00:00:00Z', 1);
+            INSERT INTO test_table_with_experiment VALUES ('exp1', '2026-01-01T00:00:00Z', 1);
+            """
+        )
+        validate = export_experiment_data_module.validate_dataset_information
+
+        def edit_between_datasets(dataset: Dataset, cursor: sqlite3.Cursor) -> None:
+            if dataset.dataset_name == "test_table_with_experiment":
+                with writer:
+                    writer.execute("UPDATE test_table SET reading = 2")
+                    writer.execute("UPDATE test_table_with_experiment SET reading = 2")
+            validate(dataset, cursor)
+
+        monkeypatch.setattr(
+            export_experiment_data_module, "validate_dataset_information", edit_between_datasets
+        )
+        export_experiment_data("exp1", ["test_table", "test_table_with_experiment"], str(output))
+        assert writer.execute("SELECT reading FROM test_table").fetchone() == (2,)
+
+    with zipfile.ZipFile(output) as archive:
+        readings = [
+            float(next(csv.DictReader(archive.read(name).decode().splitlines()))["reading"])
+            for name in archive.namelist()
+            if name.endswith(".csv")
+        ]
+    assert readings == [1, 1]
 
 
 @pytest.mark.usefixtures("mock_load_exportable_datasets")
