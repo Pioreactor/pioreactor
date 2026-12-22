@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+from os import getpid
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -147,7 +148,7 @@ def test_start_pump_session_reports_conflicts_without_saving(
                 experiment="experiment",
                 job_name=job_name,
                 job_source="test",
-                pid=12345,
+                pid=getpid(),
                 leader="leader",
                 is_long_running_job=False,
             )

@@ -17,10 +17,17 @@ from pioreactor.config import config
 from pioreactor.exc import JobRequiredError
 from pioreactor.exc import RoleError
 from pioreactor.pubsub import post_into_unit
+from pioreactor.utils import is_process_alive
 from pioreactor.utils.timing import catchtime
 
 
 JobMetadataKey = int
+
+
+def job_owner_is_alive(job_name: str, pid: int) -> bool:
+    # Standalone LED commands register the state of the LEDs, which persists
+    # after the process exits and still needs to respond to a stop request.
+    return job_name == "led_intensity" or is_process_alive(pid)
 
 
 class JobManager:
@@ -151,7 +158,7 @@ class JobManager:
             raise sqlite3.IntegrityError(f"Integrity error for {job_id=}, {pid=}, {setting=} and {value=}.")
 
     def set_not_running(self, job_id: JobMetadataKey) -> None:
-        update_query = "UPDATE pio_job_metadata SET is_running=0, ended_at=STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'NOW') WHERE job_id=(?)"
+        update_query = "UPDATE pio_job_metadata SET is_running=0, ended_at=STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'NOW') WHERE job_id=? AND is_running=1"
         self.cursor.execute(update_query, (job_id,))
         return
 
@@ -175,15 +182,19 @@ class JobManager:
 
     def get_running_job_id(self, job_name: str) -> int | None:
         select_query = """
-            SELECT job_id
+            SELECT job_id, pid
             FROM pio_job_metadata
             WHERE job_name = (?) AND is_running = 1
-            ORDER BY started_at DESC
-            LIMIT 1
+            ORDER BY started_at DESC, job_id DESC
         """
         self.cursor.execute(select_query, (job_name,))
-        result = self.cursor.fetchone()
-        return int(result[0]) if result else None
+        for job_id, pid in self.cursor.fetchall():
+            if job_owner_is_alive(job_name, pid):
+                return int(job_id)
+            # An OOM kill or SIGKILL bypasses cleanup. Retire only that job
+            # so its replacement can start and the old history is preserved.
+            self.set_not_running(job_id)
+        return None
 
     def get_setting_from_running_job(self, job_name: str, setting: str, timeout: float | None = None) -> Any:
         if timeout is not None and not self.is_job_running(job_name):

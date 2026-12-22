@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import time
 from datetime import datetime
+from os import getpid
 from signal import Signals
 from subprocess import CompletedProcess
 from unittest.mock import Mock
@@ -22,14 +23,14 @@ def job_manager():
 
 
 @pytest.fixture
-def job_id(job_manager):
+def job_id(job_manager: JobManager) -> int:
     # Register a job to get a job_id to use in upsert tests
     return job_manager.register_and_set_running(
         unit="unit_test",
         experiment="experiment_test",
         job_name="test_job",
         job_source="source_test",
-        pid=12345,
+        pid=getpid(),
         leader="leader_test",
         is_long_running_job=False,
     )
@@ -82,6 +83,7 @@ def test_can_kill_long_running_job_if_request(
 ) -> None:
     send_signal = Mock()
     monkeypatch.setattr("pioreactor.utils.job_manager.kill", send_signal)
+    monkeypatch.setattr("pioreactor.utils.job_manager.is_process_alive", lambda pid: pid == 12345)
     job_manager.register_and_set_running(
         "test_unit", "test_experiment", "monitor", "test_source", 12345, "test_leader", True
     )
@@ -95,10 +97,10 @@ def test_can_kill_long_running_job_if_request(
 
 def test_list_jobs_includes_long_running_jobs(job_manager: JobManager) -> None:
     regular_job_id = job_manager.register_and_set_running(
-        "test_unit", "test_experiment", "stirring", "test_source", 12345, "test_leader", False
+        "test_unit", "test_experiment", "stirring", "test_source", getpid(), "test_leader", False
     )
     long_running_job_id = job_manager.register_and_set_running(
-        "test_unit", "test_experiment", "monitor", "test_source", 12346, "test_leader", True
+        "test_unit", "test_experiment", "monitor", "test_source", getpid(), "test_leader", True
     )
 
     listed_job_ids = {job_id for _, _, job_id in job_manager.list_jobs()}
@@ -147,6 +149,7 @@ def test_pio_kill_reports_rejected_signals_and_continues(
         signaled.append(pid)
 
     monkeypatch.setattr("pioreactor.utils.job_manager.kill", send_signal)
+    monkeypatch.setattr("pioreactor.utils.job_manager.is_process_alive", lambda pid: pid != 12345)
     for name, pid in [("missing", 12345), ("denied", 12346)]:
         job_manager.register_and_set_running("unit", "experiment", name, "test", pid, "leader", False)
     if include_running_job:
@@ -195,9 +198,50 @@ def test_process_group_ids_cannot_be_registered_or_signaled(
     send_signal.assert_not_called()
 
 
+def test_dead_service_can_restart_and_preserves_history(
+    job_manager: JobManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def check_process(pid: int, signal: int) -> None:
+        assert signal == 0
+        if pid == 12345:
+            raise ProcessLookupError
+        if pid == 12346:
+            raise PermissionError
+
+    monkeypatch.setattr("os.kill", check_process)
+    job = "mqtt_to_db_streaming"
+    original = job_manager.register_and_set_running("unit", "$experiment", job, "test", 12345, "leader", True)
+    job_manager.upsert_setting(original, "$state", "ready")
+    assert job_manager.get_running_job_id(job) is None
+    history = job_manager.get_job_info(original)
+    assert history is not None and history[6] is not None and not history[7]
+    current = job_manager.register_and_set_running("unit", "$experiment", job, "test", 12346, "leader", True)
+    assert job_manager.get_running_job_id(job) == current
+
+
+def test_running_job_lookup_skips_dead_owner_but_preserves_persistent_leds(
+    job_manager: JobManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def check_process(pid: int, signal: int) -> None:
+        assert signal == 0
+        if pid != getpid():
+            raise ProcessLookupError
+
+    monkeypatch.setattr("os.kill", check_process)
+    live = job_manager.register_and_set_running("unit", "exp", "example", "test", getpid(), "leader", False)
+    exited = getpid() + 1
+    stale = job_manager.register_and_set_running("unit", "exp", "example", "test", exited, "leader", False)
+    assert stale > live
+    led = job_manager.register_and_set_running(
+        "unit", "exp", "led_intensity", "test", exited, "leader", False
+    )
+    assert job_manager.get_running_job_id("example") == live
+    assert job_manager.get_running_job_id("led_intensity") == led
+
+
 def test_is_job_running(job_manager: JobManager) -> None:
     job_key = job_manager.register_and_set_running(
-        "test_unit", "test_experiment", "test_name", "test_source", 12345, "test_leader", False
+        "test_unit", "test_experiment", "test_name", "test_source", getpid(), "test_leader", False
     )
     assert job_manager.is_job_running("test_name") is True
     job_manager.set_not_running(job_key)
@@ -331,7 +375,7 @@ def test_upsert_setting_update(job_manager, job_id) -> None:
 
 def test_retrieve_setting(job_manager, job_id) -> None:
     job_key = job_manager.register_and_set_running(
-        "test_unit", "test_experiment", "test_name", "test_source", 12345, "test_leader", False
+        "test_unit", "test_experiment", "test_name", "test_source", getpid(), "test_leader", False
     )
 
     setting = "my_setting_str"
@@ -364,8 +408,10 @@ def test_retrieve_setting_with_zero_timeout(
 
 
 def test_count_running_jobs_excludes_stopped_jobs_and_optionally_services(job_manager: JobManager) -> None:
-    ordinary = job_manager.register_and_set_running("unit", "exp", "stirring", "test", 12345, "leader", False)
-    job_manager.register_and_set_running("unit", "exp", "monitor", "test", 12346, "leader", True)
+    ordinary = job_manager.register_and_set_running(
+        "unit", "exp", "stirring", "test", getpid(), "leader", False
+    )
+    job_manager.register_and_set_running("unit", "exp", "monitor", "test", getpid(), "leader", True)
     assert job_manager.count_running_jobs(include_long_running_jobs=True) == 2
     assert job_manager.count_running_jobs(include_long_running_jobs=False) == 1
     job_manager.set_not_running(ordinary)

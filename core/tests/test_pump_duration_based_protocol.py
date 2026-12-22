@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+from os import getpid
 from typing import cast
 
 import pytest
@@ -50,7 +51,7 @@ def test_start_pump_session_rejects_conflicting_jobs(
             experiment="experiment",
             job_name=running_job,
             job_source="test",
-            pid=12345,
+            pid=getpid(),
             leader="leader",
             is_long_running_job=False,
         )
@@ -80,7 +81,7 @@ def test_start_pump_session_allows_stopped_pumps_and_unrelated_jobs(
             experiment="experiment",
             job_name="stirring",
             job_source="test",
-            pid=12346,
+            pid=getpid(),
             leader="leader",
             is_long_running_job=False,
         )

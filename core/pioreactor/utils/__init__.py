@@ -367,7 +367,11 @@ def is_lock_owner_alive(owner: object) -> bool:
     parts = owner.split(":")
     if len(parts) != 2 or not all(part.isdecimal() for part in parts):
         return True
-    pid = int(parts[0])
+    return is_process_alive(int(parts[0]))
+
+
+def is_process_alive(pid: int) -> bool:
+    """Only an absent process is proof that we can reclaim its resources."""
     if pid <= 0:
         return True
     try:

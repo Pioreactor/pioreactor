@@ -614,7 +614,7 @@ def test_pio_status_excludes_long_running_jobs() -> None:
             experiment=whoami.UNIVERSAL_EXPERIMENT,
             job_name="stirring",
             job_source="test",
-            pid=12345,
+            pid=os.getpid(),
             leader=get_leader_hostname(),
             is_long_running_job=False,
         )
@@ -623,7 +623,7 @@ def test_pio_status_excludes_long_running_jobs() -> None:
             experiment=whoami.UNIVERSAL_EXPERIMENT,
             job_name="monitor",
             job_source="test",
-            pid=12346,
+            pid=os.getpid(),
             leader=get_leader_hostname(),
             is_long_running_job=True,
         )
@@ -2227,7 +2227,7 @@ def test_pio_job_info_lists_job() -> None:
             experiment=experiment,
             job_name=job_name,
             job_source="cli",
-            pid=12345,
+            pid=os.getpid(),
             leader=get_leader_hostname(),
             is_long_running_job=True,
         )
@@ -2283,7 +2283,7 @@ def test_pio_job_list_running_lists_running_job() -> None:
             experiment=experiment,
             job_name=job_name_running,
             job_source="cli",
-            pid=98766,
+            pid=os.getpid(),
             leader=get_leader_hostname(),
             is_long_running_job=False,
         )
@@ -2334,7 +2334,7 @@ def test_pio_job_info_shows_metadata_and_settings() -> None:
             experiment=experiment,
             job_name=job_name,
             job_source="cli",
-            pid=112233,
+            pid=os.getpid(),
             leader=get_leader_hostname(),
             is_long_running_job=False,
         )
@@ -2407,7 +2407,7 @@ def test_job_manager_get_running_job_id() -> None:
             experiment=experiment,
             job_name=job_name,
             job_source="cli",
-            pid=123456,
+            pid=os.getpid(),
             leader=get_leader_hostname(),
             is_long_running_job=False,
         )
