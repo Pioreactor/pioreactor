@@ -32,6 +32,10 @@ def catchtime() -> t.Generator[t.Callable[[], float], None, None]:
 
 
 def to_iso_format(dt: datetime) -> str:
+    # MQTT ingestion uses this as its SQLite adapter. Indexed text ranges
+    # require equivalent instants to sort identically across UTC offsets.
+    if dt.tzinfo is not None and dt.tzinfo is not timezone.utc:
+        dt = dt.astimezone(timezone.utc)
     return dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 

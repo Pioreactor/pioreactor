@@ -834,7 +834,7 @@ class PublishExperimentLogRequest(Struct, forbid_unknown_fields=True):
     message: str
     source: str
     level: str
-    timestamp: str
+    timestamp: t.Annotated[datetime, Meta(tz=True)]
     task: str | None = None
     source_: str = "ui"
 

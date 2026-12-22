@@ -1790,6 +1790,7 @@ def publish_new_log(pioreactor_unit: str, experiment: str) -> ResponseReturnValu
     }
     """
     body = decode_request_body(structs.PublishExperimentLogRequest)
+    timestamp = to_iso_format(body.timestamp)
 
     with create_client() as client:
         if pioreactor_unit == UNIVERSAL_IDENTIFIER:
@@ -1803,7 +1804,7 @@ def publish_new_log(pioreactor_unit: str, experiment: str) -> ResponseReturnValu
                         msg=body.message,
                         source=body.source,
                         level=body.level.upper(),
-                        timestamp=body.timestamp,
+                        timestamp=timestamp,
                         task=body.task or "",
                     ),
                     qos=QOS.EXACTLY_ONCE,
@@ -1818,7 +1819,7 @@ def publish_new_log(pioreactor_unit: str, experiment: str) -> ResponseReturnValu
                     msg=body.message,
                     source=body.source,
                     level=body.level.upper(),
-                    timestamp=body.timestamp,
+                    timestamp=timestamp,
                     task=body.task or "",
                 ),
                 qos=QOS.EXACTLY_ONCE,

@@ -702,6 +702,27 @@ def test_export_experiment_data_with_experiment(temp_zipfile) -> None:
 
 
 @pytest.mark.usefixtures("mock_load_exportable_datasets")
+def test_export_elapsed_time_preserves_milliseconds_either_side_of_start(tmp_path: Path) -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE test_table_with_experiment (experiment TEXT, timestamp TEXT)")
+    conn.execute("CREATE TABLE experiments (experiment TEXT, started_at TEXT)")
+    conn.execute("INSERT INTO experiments VALUES ('exp1', '2026-01-01T12:00:00.600Z')")
+    conn.executemany(
+        "INSERT INTO test_table_with_experiment VALUES ('exp1', ?)",
+        [("2026-01-01T12:00:00.100Z",), ("2026-01-01T12:00:00.600Z",), ("2026-01-01T12:00:01.101Z",)],
+    )
+    conn.commit()
+    output = tmp_path / "data.zip"
+    with patch("sqlite3.connect", return_value=conn):
+        export_experiment_data("exp1", ["test_table_with_experiment"], str(output))
+    with zipfile.ZipFile(output) as archive:
+        name = next(n for n in archive.namelist() if n.endswith(".csv"))
+        rows = csv.DictReader(archive.read(name).decode("utf-8").splitlines())
+        seconds = [float(row["hours_since_experiment_started"]) * 3600 for row in rows]
+    assert seconds == pytest.approx([-0.5, 0, 0.501], abs=1e-8)
+
+
+@pytest.mark.usefixtures("mock_load_exportable_datasets")
 def test_export_virtual_experiment_preserves_rows_without_elapsed_time(tmp_path: Path) -> None:
     conn = sqlite3.connect(":memory:")
     conn.execute("CREATE TABLE test_table_with_experiment (id INTEGER, experiment TEXT, timestamp TEXT)")

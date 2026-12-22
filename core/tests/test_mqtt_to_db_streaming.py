@@ -72,6 +72,28 @@ def streaming_database(
         yield connection.cursor(), experiment
 
 
+def test_offset_log_timestamps_are_stored_as_utc(streaming_database: tuple[sqlite3.Cursor, str]) -> None:
+    cursor, experiment = streaming_database
+    row = m2db.parse_logs(
+        f"pioreactor/unit1/{experiment}/logs/ui/info",
+        encode(
+            {
+                "level": "INFO",
+                "source": "ui",
+                "task": "qa",
+                "message": "test",
+                "timestamp": "2026-01-01T09:00:00.777-05:00",
+            }
+        ),
+    )
+    cursor.execute(
+        "INSERT INTO logs (experiment, pioreactor_unit, timestamp, message, source, level, task) "
+        "VALUES (:experiment, :pioreactor_unit, :timestamp, :message, :source, :level, :task)",
+        row,
+    )
+    assert cursor.execute("SELECT timestamp FROM logs").fetchone() == ("2026-01-01T14:00:00.777Z",)
+
+
 def test_activity_triggers_merge_readings_without_rowid(
     streaming_database: tuple[sqlite3.Cursor, str],
 ) -> None:

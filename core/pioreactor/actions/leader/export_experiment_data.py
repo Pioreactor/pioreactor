@@ -87,8 +87,10 @@ def generate_timestamp_to_relative_time_clause(default_order_by: str) -> str:
     if not default_order_by:
         return ""
 
+    # unixepoch() drops fractional seconds. Round the Julian-day difference to
+    # the stored millisecond precision before converting it to hours.
     return (
-        f"round((unixepoch(T.{default_order_by}) - unixepoch(E.started_at))/3600.0, "
+        f"round(round((julianday(T.{default_order_by}) - julianday(E.started_at)) * 86400000) / 3600000.0, "
         f"{EXPORT_FLOAT_DECIMALS}) as hours_since_experiment_started"
     )
 

@@ -20,6 +20,7 @@ from pioreactor.web.app import HOSTNAME
 from pioreactor.web.config import huey
 from pioreactor.web.utils import decode_ui_descriptor
 from pytest import MonkeyPatch
+from tests.utils import FakeMQTTClient
 
 from .conftest import capture_requests
 from .test_unit_api import _build_valid_calibration_yaml
@@ -1132,6 +1133,44 @@ def test_unit_logs_filter_levels_and_use_ordered_index_ranges(client: FlaskClien
     details = "\n".join(row["detail"] for row in db.execute("EXPLAIN QUERY PLAN " + query))
     assert details.count("logs_exp_level_timestamp_ix (experiment=? AND level=?)") == 2
     assert "TEMP B-TREE" not in details
+
+
+def test_manual_logs_reject_naive_timestamps(client: FlaskClient, monkeypatch: MonkeyPatch) -> None:
+    mqtt = FakeMQTTClient()
+    monkeypatch.setattr("pioreactor.web.api.create_client", lambda: mqtt)
+    response = client.post(
+        "/api/workers/unit1/experiments/exp1/logs",
+        json={"level": "INFO", "source": "ui", "timestamp": "2026-01-01T09:00:00", "message": "note"},
+    )
+    assert response.status_code == 400
+    assert mqtt.published == []
+
+
+@pytest.mark.parametrize(
+    ("unit", "experiment", "targets"),
+    [("unit1", "$experiment", ["unit1"]), ("$broadcast", "exp1", ["unit1", "unit2"])],
+)
+def test_manual_logs_publish_utc_timestamps(
+    client: FlaskClient, monkeypatch: MonkeyPatch, unit: str, experiment: str, targets: list[str]
+) -> None:
+    mqtt = FakeMQTTClient()
+    monkeypatch.setattr("pioreactor.web.api.create_client", lambda: mqtt)
+    response = client.post(
+        f"/api/workers/{unit}/experiments/{experiment}/logs",
+        json={
+            "level": "INFO",
+            "source": "ui",
+            "timestamp": "2026-01-01T09:00:00.777-05:00",
+            "message": "note",
+        },
+    )
+    assert response.status_code == 202
+    assert sorted(t for t, _, _ in mqtt.published) == [
+        f"pioreactor/{u}/{experiment}/logs/ui/info" for u in targets
+    ]
+    for _, payload, _ in mqtt.published:
+        event = json.loads(payload)
+        assert event["timestamp"] == "2026-01-01T14:00:00.777Z"
 
 
 @pytest.mark.parametrize(
