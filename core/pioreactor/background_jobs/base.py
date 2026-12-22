@@ -32,6 +32,7 @@ from pioreactor.utils import append_signal_handlers
 from pioreactor.utils import get_running_pio_job_id
 from pioreactor.utils import is_pio_job_running
 from pioreactor.utils.job_manager import JobManager
+from pioreactor.utils.locks import local_file_lock
 from pioreactor.utils.timing import catchtime
 from pioreactor.utils.timing import RepeatedTimer
 from pioreactor.whoami import is_active
@@ -327,9 +328,14 @@ class _BackgroundJob(metaclass=PostInitCaller):
             pub_client=self.pub_client,
         )
 
-        self._check_for_duplicate_activity()
-
-        self.job_id = self._add_to_job_manager()
+        # Concurrent CLI starts must not both observe an unclaimed job name.
+        try:
+            with local_file_lock("background-job-registration.lock"):
+                self._check_for_duplicate_activity()
+                self.job_id = self._add_to_job_manager()
+        except JobPresentError as error:
+            self.logger.warning(str(error))
+            raise
 
         # if we no-op in the _check_for_duplicate_activity, we don't want to fire the LWT, so we delay subclient until after.
         self.sub_client = self._create_sub_client()
@@ -1088,7 +1094,6 @@ class _BackgroundJob(metaclass=PostInitCaller):
     def _check_for_duplicate_activity(self) -> None:
         maybe_job_id = get_running_pio_job_id(self.job_name)
         if maybe_job_id is not None:
-            self.logger.warning(f"{self.job_name} is already running (job_id={maybe_job_id}). Skipping.")
             raise JobPresentError(f"{self.job_name} is already running (job_id={maybe_job_id}). Skipping.")
 
     def __setattr__(self, name: str, value: t.Any) -> None:

@@ -2,7 +2,10 @@
 import logging
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from threading import Barrier
+from threading import BrokenBarrierError
 from unittest.mock import MagicMock
 
 import pytest
@@ -707,6 +710,41 @@ def test_duplicate_job_cannot_start_while_existing_instance_is_running() -> None
     with DuplicateJob(unit=unit, experiment=exp):
         with pytest.raises(JobPresentError):
             DuplicateJob(unit=unit, experiment=exp)
+
+
+def test_simultaneous_starts_claim_a_job_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    class ConcurrentJob(BackgroundJob):
+        job_name = "simultaneous_start"
+
+    # Give an unprotected second caller time to observe the same empty registry.
+    both_checked = Barrier(2)
+    lookup = JobManager.get_running_job_id
+
+    def slow_lookup(manager: JobManager, job_name: str) -> int | None:
+        found = lookup(manager, job_name)
+        if job_name == ConcurrentJob.job_name and found is None:
+            try:
+                both_checked.wait(timeout=0.5)
+            except BrokenBarrierError:
+                pass
+        return found
+
+    def start() -> ConcurrentJob | None:
+        try:
+            return ConcurrentJob(unit=get_unit_name(), experiment="test_simultaneous_starts")
+        except JobPresentError:
+            return None
+
+    monkeypatch.setattr(JobManager, "get_running_job_id", slow_lookup)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        starts = [pool.submit(start) for _ in range(2)]
+        jobs = [job for result in starts if (job := result.result()) is not None]
+    try:
+        assert len(jobs) == 1
+        assert is_pio_job_running(ConcurrentJob.job_name)
+    finally:
+        for job in jobs:
+            job.clean_up()
 
 
 def test_clean_up_still_disconnects_when_ready_to_disconnected_hook_errors() -> None:
