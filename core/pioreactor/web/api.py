@@ -3538,6 +3538,7 @@ def get_experiments() -> ResponseReturnValue:
 
 
 @api_bp.route("/experiments", methods=["POST"])
+@local_file_lock("experiment-assignments.lock", shared=True)
 def create_experiment() -> ResponseReturnValue:
     """
     Create a new experiment.

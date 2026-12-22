@@ -731,6 +731,62 @@ def test_concurrent_reassignment_publishes_the_committed_assignments_in_order(
 
 
 @pytest.mark.usefixtures("assignment_sync")
+def test_deleting_experiment_cannot_clear_the_next_retained_assignment(
+    app: Flask, monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from pioreactor.web import tasks
+
+    database = tmp_path / "handoff.sqlite"
+    with sqlite3.connect(database) as connection:
+        g._app_database.backup(connection)
+    monkeypatch.setattr("pioreactor.web.db.get_app_database_path", lambda: database)
+    monkeypatch.setenv("RUN_PIOREACTOR", str(tmp_path))
+    monkeypatch.setattr(tasks, "stop_experiment_jobs", Mock())
+    monkeypatch.setattr(tasks, "clear_experiment_caches", Mock())
+    monkeypatch.setattr(tasks, "delete_camera_stills_for_experiment", Mock())
+    cleanup = Event()
+    request_started = Event()
+    published = Event()
+    actions: list[str] = []
+
+    @app.before_request
+    def observe_assignment() -> None:
+        request_started.set()
+
+    def prune(topics: list[str]) -> None:
+        assert "pioreactor/unit2/$experiment/assignment" in topics
+        cleanup.set()
+        assert request_started.wait(3)
+        published.wait(0.2)
+        actions.append("pruned exp1")
+
+    def publish(topic: str, payload: bytes, **kwargs: object) -> None:
+        assert topic == "pioreactor/unit2/$experiment/assignment"
+        actions.append("published " + json.loads(payload)["experiment"])
+        published.set()
+
+    monkeypatch.setattr(tasks, "prune_retained_messages", prune)
+    monkeypatch.setattr("pioreactor.web.api.publish", publish)
+    monkeypatch.setattr("pioreactor.web.api.multicast_to_worker", Mock())
+
+    def assign() -> int:
+        with app.test_client() as client:
+            return client.put("/api/experiments/exp2/workers", json={"pioreactor_unit": "unit2"}).status_code
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        deletion = executor.submit(
+            tasks.delete_experiment_task.call_local, "exp1", "2023-10-01T12:00:00Z", []
+        )
+        assert cleanup.wait(3)
+        assert executor.submit(assign).result(timeout=5) == 200
+        assert deletion.result()["result"] is True
+    assert actions == ["pruned exp1", "published exp2"]
+
+
+@pytest.mark.usefixtures("assignment_sync")
 def test_reassign_worker_to_experiment_stops_jobs_from_previous_experiment(
     client: FlaskClient, monkeypatch: MonkeyPatch
 ) -> None:

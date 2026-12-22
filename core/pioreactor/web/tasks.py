@@ -1514,7 +1514,10 @@ def delete_local_experiment(
 @huey.task()
 @huey.lock_task("delete-experiment-lock")
 def delete_experiment_task(experiment: str, created_at: str, units: list[str]) -> dict[str, Any]:
-    database_space = delete_local_experiment(experiment, created_at, is_leader=True)
+    # Cleanup also clears the per-unit assignment topic after the DB commit.
+    # A new assignment must not be published until that cleanup has finished.
+    with local_file_lock("experiment-assignments.lock"):
+        database_space = delete_local_experiment(experiment, created_at, is_leader=True)
     if database_space is None:
         raise ValueError(f"Experiment {experiment} not found.")
 
