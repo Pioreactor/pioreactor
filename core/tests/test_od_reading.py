@@ -1422,7 +1422,7 @@ def test_calibration_multi_angle_active_calibrations() -> None:
         assert od.calibration_transformer.models["4"](voltage) == pytest.approx(voltage / 5)
 
 
-def test_calibration_simple_linear_calibration_positive_slope() -> None:
+def test_calibration_simple_linear_calibration_positive_slope(caplog: pytest.LogCaptureFixture) -> None:
     experiment = "test_calibration_simple_linear_calibration_positive_slope"
 
     cal = structs.OD600Calibration(
@@ -1454,16 +1454,16 @@ def test_calibration_simple_linear_calibration_positive_slope() -> None:
 
         voltage = 0.5
         assert od.calibration_transformer.models["2"](voltage) == (voltage - 0) / 2
-        with collect_all_logs_of_level("warning", unit=get_unit_name(), experiment=experiment) as bucket:
-            voltage = 10.0
+        voltage = 10.0
+        with caplog.at_level("WARNING", logger="od_reading"):
             assert od.calibration_transformer.models["2"](voltage) == max(cal.recorded_data["x"])
-            assert wait_for(
-                lambda: any("above the calibrated OD bound of 2" in log["message"] for log in bucket),
-                timeout=3.0,
-            )
+        assert any(
+            record.levelname == "WARNING" and "above the calibrated OD bound of 2" in record.getMessage()
+            for record in caplog.records
+        )
 
 
-def test_calibration_simple_linear_calibration_negative_slope() -> None:
+def test_calibration_simple_linear_calibration_negative_slope(caplog: pytest.LogCaptureFixture) -> None:
     experiment = "test_calibration_simple_linear_calibration_negative_slope"
     maximum_voltage = 2.0
     cal = structs.OD600Calibration(
@@ -1496,19 +1496,14 @@ def test_calibration_simple_linear_calibration_negative_slope() -> None:
         voltage = 0.5
         assert od.calibration_transformer.models["2"](voltage) == (voltage - 2) / (-0.1)
 
-        with collect_all_logs_of_level(
-            "warning",
-            unit=get_unit_name(),
-            experiment=experiment,
-        ) as bucket:
-            voltage = 12.0
-            assert voltage > maximum_voltage
-
+        voltage = 12.0
+        assert voltage > maximum_voltage
+        with caplog.at_level("WARNING", logger="od_reading"):
             assert od.calibration_transformer.models["2"](voltage) == 0.0
-            assert wait_for(
-                lambda: any("below the calibrated OD bound of 0" in log["message"] for log in bucket),
-                timeout=3.0,
-            )
+        assert any(
+            record.levelname == "WARNING" and "below the calibrated OD bound of 0" in record.getMessage()
+            for record in caplog.records
+        )
 
 
 def test_calibration_simple_quadratic_calibration() -> None:
