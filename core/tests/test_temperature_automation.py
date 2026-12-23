@@ -75,6 +75,59 @@ def test_heating_stops_when_max_temp_is_exceeded() -> None:
         assert t.heater_duty_cycle == 0
 
 
+@pytest.mark.parametrize(
+    "fault", ["volume", "sensor", "invalid_sample", "model", "invalid_estimate", "control"]
+)
+def test_failed_inference_discards_heater_request(fault: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pioreactor import bioreactor
+
+    def fail(*args: object) -> float:
+        raise ValueError("inference failed")
+
+    monkeypatch.setattr("pioreactor.background_jobs.temperature_automation.sleep", lambda _: None)
+    with TemperatureAutomationJob(unit=unit, experiment="failed-inference") as job:
+        job.update_heater(40)
+        writes: list[float] = []
+        change_duty_cycle = job.pwm.change_duty_cycle
+
+        def record_power(duty_cycle: float) -> None:
+            writes.append(duty_cycle)
+            change_duty_cycle(duty_cycle)
+
+        def fail_control() -> None:
+            job.update_heater(60)
+            raise ValueError("controller failed after requesting heat")
+
+        monkeypatch.setattr(job.pwm, "change_duty_cycle", record_power)
+        monkeypatch.setattr(job, "read_external_temperature", lambda: 25.0)
+        with monkeypatch.context() as patch:
+            if fault == "volume":
+                patch.setattr(bioreactor, "get_bioreactor_value", fail)
+            elif fault == "sensor":
+                patch.setattr(job, "read_external_temperature", fail)
+            elif fault == "invalid_sample":
+                patch.setattr(job, "read_external_temperature", lambda: float("nan"))
+            elif fault in ("model", "invalid_estimate"):
+                estimate = fail if fault == "model" else lambda _: float("inf")
+                patch.setattr(job, "approximate_temperature_20_1_0", estimate)
+                patch.setattr(job, "approximate_temperature_20_2_0", estimate)
+            else:
+                patch.setattr(job, "execute", fail_control)
+            job.infer_temperature()
+
+        job.set_state(job.SLEEPING)
+        job.set_state(job.READY)
+        assert writes and all(power == 0 for power in writes)
+        assert job.heater_duty_cycle == job.pwm.duty_cycle == 0
+
+        def request_heat() -> None:
+            job.update_heater(20)
+
+        monkeypatch.setattr(job, "execute", request_heat)
+        job.infer_temperature()
+        assert job.heater_duty_cycle == job.pwm.duty_cycle == 20
+
+
 def test_child_cant_update_heater_when_locked() -> None:
     experiment = "test_child_cant_update_heater_when_locked"
     with OnlyRecordTemperature(

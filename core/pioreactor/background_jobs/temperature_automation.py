@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 from contextlib import suppress
+from math import isfinite
 from threading import Event
 from threading import RLock
 from time import sleep
@@ -14,6 +15,7 @@ from pioreactor import hardware
 from pioreactor import structs
 from pioreactor import types as pt
 from pioreactor import whoami
+from pioreactor.automations import events
 from pioreactor.automations.base import AutomationJob
 from pioreactor.logging import create_logger
 from pioreactor.structs import Temperature
@@ -377,7 +379,7 @@ class TemperatureAutomationJob(AutomationJob):
         2. start recording temperatures from the sensor
         3. After collected M samples, pass to a model to approx temp
         4. assign temp to publish to ../temperature
-        5. turn the heater back on at the requested power (which safety checks or the automation may have changed)
+        5. apply the requested power only if inference and the automation succeeded
         """
 
         # this will pause heating for (N_sample_points * time_between_samples) seconds
@@ -386,45 +388,32 @@ class TemperatureAutomationJob(AutomationJob):
 
         features: dict[str, Any] = {}
 
-        # figure out a better way to estimate this... luckily inference is not too sensitive to this parameter.
-        # users can override this function with something more accurate later.
-        features["room_temp"] = self._get_room_temperature()
-
-        # the amount of liquid in the vial is a factor!
-        features["volume"] = bioreactor.get_bioreactor_value(self.experiment, "current_volume_ml")
-
-        # turn off active heating, and start recording decay
+        succeeded = False
         with self._heater_state_lock:
-            # add how much heat/energy we just applied
             features["previous_heater_dc"] = self.heater_duty_cycle
             self._inferring = True
             self._reduced_heating_this_inference = False
-            self._apply_heater()
-
-        time_series_of_temp = []
 
         try:
+            self._apply_heater()
+            features["room_temp"] = self._get_room_temperature()
+            features["volume"] = bioreactor.get_bioreactor_value(self.experiment, "current_volume_ml")
+            time_series_of_temp = []
             for i in range(N_sample_points):
-                time_series_of_temp.append(self.read_external_temperature())
+                sample = self.read_external_temperature()
+                if not isfinite(sample):
+                    raise ValueError("Invalid heating PCB temperature.")
+                time_series_of_temp.append(sample)
                 sleep(time_between_samples)
 
                 if self._exit_event.is_set():
                     # if our state changes in this loop, exit. Note that the finally block is still called.
                     return
 
-        finally:
-            # update heater first before publishing the temperature. Why? A downstream process
-            # might listen for the updating temperature, and update the heater (pid_thermostat),
-            # and if we update here too late, we may overwrite their changes.
-            with self._heater_state_lock:
-                self._inferring = False
-                self._apply_heater()
+            features["time_series_of_temp"] = time_series_of_temp
+            self.logger.debug(f"{features=}")
 
-        features["time_series_of_temp"] = time_series_of_temp
-        self.logger.debug(f"{features=}")
-
-        model = get_pioreactor_model()
-        try:
+            model = get_pioreactor_model()
             if model.model_name.startswith("pioreactor_20ml"):
                 if model.model_version == "1.0":
                     inferred_temperature = self.approximate_temperature_20_1_0(features)
@@ -438,15 +427,25 @@ class TemperatureAutomationJob(AutomationJob):
                 )
                 inferred_temperature = self.approximate_temperature_20_2_0(features)
 
+            if not isfinite(inferred_temperature):
+                raise ValueError("Invalid inferred temperature.")
             self.temperature = Temperature(
                 temperature=round(inferred_temperature, 2),
                 timestamp=current_utc_datetime(),
             )
-            self._set_latest_temperature(self.temperature)
+            event = self._set_latest_temperature(self.temperature)
+            succeeded = not isinstance(event, events.ErrorOccurred)
 
         except Exception as e:
             self.logger.debug(e, exc_info=True)
             self.logger.error(e)
+        finally:
+            with self._heater_state_lock:
+                if not succeeded:
+                    # Discard both the old request and any made by a failed control step.
+                    self._requested_heater_duty_cycle = 0.0
+                self._inferring = False
+                self._apply_heater()
 
     @staticmethod
     def approximate_temperature_20_1_0(features: dict[str, Any]) -> float:
@@ -604,19 +603,19 @@ class TemperatureAutomationJob(AutomationJob):
 
         return dot_product(coefs, X) + intercept
 
-    def _set_latest_temperature(self, temperature: structs.Temperature) -> None:
+    def _set_latest_temperature(self, temperature: structs.Temperature) -> structs.AutomationEvent | None:
         # Note: this doesn't use MQTT data (previously it use to)
         self.previous_temperature = self.latest_temperature
         self.latest_temperature = temperature.temperature
         self.latest_temperature_at = temperature.timestamp
 
         if self.state == self.READY or self.state == self.INIT:
-            self.run_once(
+            return self.run_once(
                 wait_for_ready=False,
                 allowed_states=(self.READY, self.INIT),
             )
 
-        return
+        return None
 
 
 class TemperatureAutomationJobContrib(TemperatureAutomationJob):
