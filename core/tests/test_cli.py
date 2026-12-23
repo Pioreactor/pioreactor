@@ -1255,6 +1255,19 @@ def test_plugin_is_available_to_run(monkeypatch: pytest.MonkeyPatch) -> None:
     assert result.output == "example plugin ran\n"
 
 
+def test_plugin_overriding_lazy_command_is_listed_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pioreactor.cli.run import run as run_command
+
+    override = click.Command("temperature_automation")
+    plugin = SimpleNamespace(module=SimpleNamespace(click_temperature_automation=override))
+    monkeypatch.setattr("pioreactor.plugin_management.get_plugins", lambda: {"probe": plugin})
+    monkeypatch.setattr(run_command, "_plugins_loaded", False)
+    monkeypatch.setattr(run_command, "commands", run_command.commands.copy())
+    ctx = click.Context(run_command)
+    assert run_command.list_commands(ctx).count("temperature_automation") == 1
+    assert run_command.get_command(ctx, "temperature_automation") is override
+
+
 def test_list_plugins() -> None:
     runner = CliRunner()
     result = runner.invoke(pio, ["plugins", "list"])

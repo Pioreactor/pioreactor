@@ -16,7 +16,7 @@ class LazyGroup(click.Group):
 
     def list_commands(self, ctx: click.Context) -> list[str]:
         base = super().list_commands(ctx)
-        lazy = sorted(self.lazy_subcommands.keys())
+        lazy = sorted(self.lazy_subcommands.keys() - self.commands.keys())
         return base + lazy
 
     def get_command(self, ctx: click.Context, cmd_name: str) -> click.Command | None:

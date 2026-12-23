@@ -354,7 +354,9 @@ def collect_capabilities() -> list[dict[str, Any]]:
             "published_settings": job.get("published_settings", {}),
             "cli_example": job.get("cli_example", ""),
         }
-        caps.append(entry)
+        # A plugin can replace a built-in automation with the same public interface.
+        if entry not in caps:
+            caps.append(entry)
 
     # also include any pio run actions that aren't background jobs (e.g. leader-only commands)
     job_names = {c["job_name"] for c in caps}

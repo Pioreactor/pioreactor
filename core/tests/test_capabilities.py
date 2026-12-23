@@ -5,6 +5,7 @@ Tests for capability introspection utilities.
 import json
 
 import click
+import pytest
 from pioreactor.utils.capabilities import _all_subclasses
 from pioreactor.utils.capabilities import _extract_additional_settings
 from pioreactor.utils.capabilities import collect_actions
@@ -129,6 +130,14 @@ def test_collect_actions_includes_invokable_group(monkeypatch) -> None:
     names = {a["name"] for a in actions}
     assert "grp" in names, "invokable group should be listed as an action"
     assert "grp sub" in names, "subcommands are still listed"
+
+
+def test_replacement_plugin_does_not_duplicate_capabilities(monkeypatch: pytest.MonkeyPatch) -> None:
+    job = {"job_name": "temperature_automation", "automation_name": "thermostat"}
+    other = dict(job, automation_name="only_record_temperature")
+    monkeypatch.setattr("pioreactor.utils.capabilities.collect_background_jobs", lambda: (job, other, job))
+    monkeypatch.setattr("pioreactor.utils.capabilities.collect_actions", lambda: [])
+    assert [c["automation_name"] for c in collect_capabilities()] == ["only_record_temperature", "thermostat"]
 
 
 def test_capabilities_includes_od_blank_group_action() -> None:
