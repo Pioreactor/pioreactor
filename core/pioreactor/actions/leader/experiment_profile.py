@@ -448,6 +448,16 @@ def common_wrapped_execute_action(
     return chain_functions(*actions_to_execute)
 
 
+def _evaluation_env(
+    env: Env, unit: pt.Unit, assignment: dict[str, Any], action_metrics: ActionMetrics
+) -> Env:
+    return env | {
+        "hours_elapsed": action_metrics.hours_elapsed(),
+        "action_count": action_metrics.count,
+        UNIT_ASSIGNMENTS: {unit: assignment},
+    }
+
+
 def _prepare_action_execution(
     unit: pt.Unit,
     experiment: pt.Experiment,
@@ -467,11 +477,7 @@ def _prepare_action_execution(
         )
         return None
 
-    return action_count, env | {
-        "hours_elapsed": action_metrics.hours_elapsed(),
-        "action_count": action_metrics.count,
-        UNIT_ASSIGNMENTS: {unit: assignment},
-    }
+    return action_count, _evaluation_env(env, unit, assignment, action_metrics)
 
 
 def _should_execute_action(if_: BoolExpression, env: Env, logger: CustomLogger) -> bool:
@@ -500,11 +506,7 @@ def when(
         if (assignment["experiment"] != experiment) and not is_testing_env():
             return
 
-        current_env = env | {
-            "hours_elapsed": action_metrics.hours_elapsed(),
-            "action_count": action_metrics.count,
-            UNIT_ASSIGNMENTS: {unit: assignment},
-        }
+        current_env = _evaluation_env(env, unit, assignment, action_metrics)
 
         try:
             if not _should_execute_action(when_action.if_, current_env, logger):
@@ -568,7 +570,6 @@ def repeat(
     # Current invariant: parsed profile structs are immutable definitions;
     # repeat progress belongs to each unit-specific execution callback.
     completed_loops = 0
-    is_first_loop = True
 
     def _callable() -> None:
         # first check if the Pioreactor is still part of the experiment.
@@ -579,15 +580,11 @@ def repeat(
             )
             return
 
-        nonlocal completed_loops, env, is_first_loop
-        env = env | {
-            "hours_elapsed": action_metrics.hours_elapsed(),
-            "action_count": action_metrics.count,
-            UNIT_ASSIGNMENTS: {unit: assignment},
-        }
+        nonlocal completed_loops
+        current_env = _evaluation_env(env, unit, assignment, action_metrics)
 
-        if (not is_first_loop or evaluate_bool_expression(if_, env)) and evaluate_bool_expression(
-            while_, env
+        if (completed_loops > 0 or evaluate_bool_expression(if_, current_env)) and evaluate_bool_expression(
+            while_, current_env
         ):
             for action in actions:
                 if time_to_seconds(coalesce(action.t, action.hours_elapsed)) > time_to_seconds(every):
@@ -603,7 +600,7 @@ def repeat(
                     action=wrapped_execute_action(
                         unit,
                         experiment,
-                        env,
+                        current_env,
                         job_name,
                         logger,
                         schedule,
@@ -614,7 +611,6 @@ def repeat(
                     ),
                 )
 
-            is_first_loop = False
             completed_loops += 1
             if (max_time is None) or (completed_loops * time_to_seconds(every) < time_to_seconds(max_time)):
                 schedule.enter(

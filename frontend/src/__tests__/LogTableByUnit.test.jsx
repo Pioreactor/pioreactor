@@ -438,11 +438,11 @@ describe("LogTableByUnit", () => {
     let failed = true;
     global.fetch.mockImplementation(async url => {
       if (!url.includes("/logs?")) return { ok: true, json: async () => [] };
-      if (url.includes("skip=50")) {
+      if (url.includes("skip=100")) {
         if (failed) throw new Error("Network error");
-        return { ok: true, json: async () => [{ ...log, message: "older event" }] };
+        return { ok: true, json: async () => Array.from({ length: 50 }, (_, i) => ({ ...log, message: "older event " + i })) };
       }
-      return { ok: true, json: async () => Array.from({ length: 50 }, (_, i) => ({ ...log, message: "row " + i })) };
+      return { ok: true, json: async () => Array.from({ length: 100 }, (_, i) => ({ ...log, message: "row " + i })) };
     });
     render(<MemoryRouter><PaginatedLogsTable experiment="exp1" logLevel="INFO" /></MemoryRouter>);
     await screen.findByText("row 0");
@@ -451,8 +451,9 @@ describe("LogTableByUnit", () => {
     expect(screen.getByText("row 0")).toBeInTheDocument();
     failed = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-    expect(await screen.findByText("older event")).toBeInTheDocument();
-    expect(screen.getByText("row 49")).toBeInTheDocument();
+    expect(await screen.findByText("older event 49")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Load older logs" })).toBeDisabled();
+    expect(screen.getByText("row 99")).toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 

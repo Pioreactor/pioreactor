@@ -9,6 +9,13 @@ export default function useLogSearch() {
   const query = searchParams.get("q") || "";
   const [input, setInput] = useState(query);
 
+  // Back/forward navigation supersedes an uncommitted edit.
+  const [previousQuery, setPreviousQuery] = useState(query);
+  if (query !== previousQuery) {
+    setPreviousQuery(query);
+    if (input.trim() !== query) setInput(query);
+  }
+
   useEffect(() => {
     const trimmed = input.trim();
     if (trimmed === query) return undefined;

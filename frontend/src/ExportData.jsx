@@ -357,14 +357,12 @@ function DatasetDetail({ dataset }) {
 function ExportDataContainer() {
   const location = useLocation();
   const [isRunning, setIsRunning] = React.useState(false)
-  const [errorMsg, setErrorMsg] = React.useState("")
-  const [successMsg, setSuccessMsg] = React.useState("")
-  const [snackbarOpen, setSnackbarOpen] = React.useState(false)
-  const [snackbarMsg, setSnackbarMsg] = React.useState("")
+  const [feedback, setFeedback] = React.useState(null);
+  const [snackbarMsg, setSnackbarMsg] = React.useState(null);
   const [datasets, setDatasets] = React.useState([])
   const [focusedName, setFocusedName] = React.useState(null)
   const [usbStatus, setUsbStatus] = React.useState(null)
-  const [exportDestination, setExportDestination] = React.useState("download")
+  const [destination, setDestination] = React.useState("download")
 
   const [state, setState] = React.useState(() => parseExportStateFromSearch(location.search));
 
@@ -394,7 +392,7 @@ function ExportDataContainer() {
       } catch (error) {
         console.error("Failed to fetch datasets:", error);
         setDatasets([]);
-        setErrorMsg(error.message || "Failed to fetch exportable datasets.");
+        setFeedback({ severity: "error", message: error.message || "Failed to fetch exportable datasets." });
       }
     }
     getDatasets()
@@ -428,11 +426,7 @@ function ExportDataContainer() {
 
   const hasWritableUsb = Boolean(usbStatus?.active_mount?.writable);
 
-  React.useEffect(() => {
-    if (!hasWritableUsb && exportDestination === "usb") {
-      setExportDestination("download");
-    }
-  }, [hasWritableUsb, exportDestination]);
+  const exportDestination = hasWritableUsb ? destination : "download";
 
   const onSubmit =  async (event) => {
     event.preventDefault();
@@ -442,7 +436,7 @@ function ExportDataContainer() {
     }
 
     if (state.selectedDatasets.length === 0) {
-      setErrorMsg("At least one dataset must be selected.");
+      setFeedback({ severity: "error", message: "At least one dataset must be selected." });
       return;
     }
 
@@ -451,14 +445,12 @@ function ExportDataContainer() {
       : state.experimentSelection;
 
     setIsRunning(true);
-    setSnackbarOpen(true);
     setSnackbarMsg(
       exportDestination === "usb"
         ? "Export started. Keep this page open; data will be saved to the mounted USB drive."
         : "Export started. Keep this page open; your download will begin automatically when it's ready."
     );
-    setErrorMsg("");
-    setSuccessMsg("");
+    setFeedback(null);
     try {
       const exportEndpoint = exportDestination === "usb"
         ? "/api/datasets/exportable/export-to-usb"
@@ -492,11 +484,9 @@ function ExportDataContainer() {
       }
 
       if (exportDestination === "usb") {
-        setSuccessMsg(`Export saved to USB as ${filename}.`);
-        return;
+        setFeedback({ severity: "success", message: `Export saved to USB as ${filename}.` });
       } else {
-        setSnackbarOpen(false);
-        var link = document.createElement("a");
+        const link = document.createElement("a");
         const encodedFilename = encodeURIComponent(filename)
         link.setAttribute('download', filename);
         link.href = "/exports/" + encodedFilename;
@@ -505,12 +495,11 @@ function ExportDataContainer() {
         link.remove();
       }
     } catch(e) {
-      setSuccessMsg("");
-      setErrorMsg(e.message || "Server error occurred. Check system logs.")
+      setFeedback({ severity: "error", message: e.message || "Server error occurred. Check system logs." });
       console.log(e)
     } finally {
       setIsRunning(false);
-      setSnackbarOpen(false);
+      setSnackbarMsg(null);
     }
   }
 
@@ -525,38 +514,6 @@ function ExportDataContainer() {
     }));
   };
 
-  function handleExperimentSelectionChange(experiment) {
-    setState(prevState => ({
-      ...prevState,
-      experimentSelection: experiment
-    }));
-  };
-
-  function handleTimeRangeChange(event) {
-    const useTimeFilter = event.target.value === "custom";
-    setState((prev) => ({ ...prev, useTimeFilter }));
-  }
-
-  function handlePartitionByChange(event) {
-    setState(prevState => ({
-      ...prevState,
-      partitionByUnitSelection: event.target.checked
-    }));
-  };
-
-  function handleSnackbarClose() {
-    setSnackbarOpen(false);
-  }
-
-  function handleExportDestinationChange(event) {
-    setExportDestination(event.target.value);
-  }
-
-  const feedback = errorMsg
-    ? <Alert severity="error" sx={{ mb: 2 }}>{errorMsg}</Alert>
-    : successMsg
-      ? <Alert onClose={() => setSuccessMsg("")} severity="success" sx={{ mb: 2 }}>{successMsg}</Alert>
-      : null;
   const selectedDatasetsCount = state.selectedDatasets.length;
   const hasExperimentSelection = Boolean(state.experimentSelection);
   const focusedDataset = datasets.find((dataset) => dataset.dataset_name === focusedName)
@@ -572,7 +529,7 @@ function ExportDataContainer() {
             {hasWritableUsb ? (
               <SelectButton
                 value={exportDestination}
-                onChange={handleExportDestinationChange}
+                onChange={(event) => setDestination(event.target.value)}
                 onClick={onSubmit}
                 endIcon={<DownloadIcon />}
                 loading={isRunning}
@@ -603,16 +560,24 @@ function ExportDataContainer() {
           </>
         )}
       />
-      {feedback}
+      {feedback && (
+        <Alert severity={feedback.severity} sx={{ mb: 2 }}
+          onClose={feedback.severity === "success" ? () => setFeedback(null) : undefined}>
+          {feedback.message}
+        </Alert>
+      )}
 
       <FilterToolbar>
-        <ExperimentSelect value={state.experimentSelection} onChange={handleExperimentSelectionChange} />
+        <ExperimentSelect
+          value={state.experimentSelection}
+          onChange={(experimentSelection) => setState({ ...state, experimentSelection })}
+        />
         <TextField
           select
           size="small"
           label="Time range"
           value={state.useTimeFilter ? "custom" : "all"}
-          onChange={handleTimeRangeChange}
+          onChange={(event) => setState({ ...state, useTimeFilter: event.target.value === "custom" })}
           sx={{ width: 180 }}
         >
           <MenuItem value="all">All time</MenuItem>
@@ -643,7 +608,13 @@ function ExportDataContainer() {
           </>
         )}
         <FormControlLabel
-          control={<Checkbox checked={state.partitionByUnitSelection} onChange={handlePartitionByChange} name="partition_by_unit" />}
+          control={
+            <Checkbox
+              checked={state.partitionByUnitSelection}
+              onChange={(event) => setState({ ...state, partitionByUnitSelection: event.target.checked })}
+              name="partition_by_unit"
+            />
+          }
           label="One CSV per Pioreactor"
         />
       </FilterToolbar>
@@ -676,8 +647,8 @@ function ExportDataContainer() {
         Learn more about <a href="https://docs.pioreactor.com/user-guide/export-data" target="_blank" rel="noopener noreferrer">data exporting</a>.
       </Typography>
       <Snackbar
-        open={snackbarOpen}
-        onClose={handleSnackbarClose}
+        open={snackbarMsg !== null}
+        onClose={() => setSnackbarMsg(null)}
         message={snackbarMsg}
         persist={isRunning}
         key="export-data-running-snackbar"

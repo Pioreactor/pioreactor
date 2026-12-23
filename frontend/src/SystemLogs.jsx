@@ -4,7 +4,7 @@ import { useState, useEffect } from 'react';
 import TextField from "@mui/material/TextField";
 import MenuItem from "@mui/material/MenuItem";
 import Button from "@mui/material/Button";
-import { Link, useNavigate, useParams, useLocation } from 'react-router';
+import { Link, useNavigate, useParams } from 'react-router';
 import DownloadIcon from '@mui/icons-material/Download';
 import PaginatedLogsTable from "./components/PaginatedLogsTable";
 import PageHeader from "./components/PageHeader";
@@ -17,7 +17,6 @@ import { byUnit, sortNatural } from "./utils/naturalSort";
 
 function SystemLogs(props) {
 
-  const location = useLocation();
   const search = useLogSearch();
   const {pioreactorUnit} = useParams();
   const [logLevel, setLogLevel] = useState(() => {
@@ -53,7 +52,7 @@ function SystemLogs(props) {
     };
 
       fetchUnits()
-  }, [location])
+  }, [])
 
   const searchSuffix = search.query ? `?q=${encodeURIComponent(search.query)}` : "";
   const onSelectionChange = (event) => {

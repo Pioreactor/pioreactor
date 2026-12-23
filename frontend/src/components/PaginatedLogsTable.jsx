@@ -40,6 +40,7 @@ const LEVELS = [
   "CRITICAL"
 ]
 // Live logs are prepended as they arrive; older rows remain reachable through "Load older logs".
+const PAGE_SIZE = 100;
 const MAX_LIVE_LOG_ROWS = 500;
 
 const getLiveLogTopics = (pioreactorUnit, experiment, logLevel) => {
@@ -109,6 +110,7 @@ function matchesSearch(log, search) {
 function PaginatedLogTable({pioreactorUnit, experiment, relabelMap, logLevel, includeOtherExperiments = false, search = "" }) {
   const [listOfLogs, setListOfLogs] = useState([]);
   const [skip, setSkip] = useState(0); // Tracks the number of logs already loaded
+  const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const request = useRef(null);
@@ -155,6 +157,7 @@ function PaginatedLogTable({pioreactorUnit, experiment, relabelMap, logLevel, in
       }));
       setListOfLogs(current => offset ? [...current, ...rows] : rows);
       setSkip(offset + rows.length);
+      setHasMore(rows.length === PAGE_SIZE);
     } catch {
       if (!controller.signal.aborted) {
         setError(offset ? "Could not load older logs." : "Could not load logs.");
@@ -167,6 +170,7 @@ function PaginatedLogTable({pioreactorUnit, experiment, relabelMap, logLevel, in
   useEffect(() => {
     setListOfLogs([]);
     setSkip(0);
+    setHasMore(false);
     loadLogs(0);
     return () => request.current?.abort();
   }, [loadLogs]);
@@ -273,7 +277,7 @@ function PaginatedLogTable({pioreactorUnit, experiment, relabelMap, logLevel, in
             </Alert>
           )}
           <Box sx={{ display: "flex", justifyContent: "center", mt: 2 }}>
-            <Button onClick={() => loadLogs(skip)} disabled={!!error || loading || (skip % 50 !== 0) || (skip === 0) }>
+            <Button onClick={() => loadLogs(skip)} disabled={!!error || loading || !hasMore }>
               {loading && skip > 0 ? "Loading..." : "Load older logs"}
             </Button>
           </Box>

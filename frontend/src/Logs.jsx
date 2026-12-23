@@ -8,7 +8,7 @@ import FormControlLabel from "@mui/material/FormControlLabel";
 import MenuItem from "@mui/material/MenuItem";
 import Button from "@mui/material/Button";
 import Divider from "@mui/material/Divider";
-import { Link, useNavigate, useParams, useLocation } from 'react-router';
+import { Link, useNavigate, useParams } from 'react-router';
 import DownloadIcon from '@mui/icons-material/Download';
 import PaginatedLogsTable from "./components/PaginatedLogsTable";
 import PageHeader from "./components/PageHeader";
@@ -26,7 +26,6 @@ import { textIcon } from "./theme";
 
 function Logs(props) {
 
-  const location = useLocation();
   const search = useLogSearch();
   const {pioreactorUnit} = useParams();
   const {experimentMetadata} = useExperiment()
@@ -65,7 +64,7 @@ function Logs(props) {
         getRelabelMap(setRelabelMap, experimentMetadata.experiment)
         fetchWorkers(experimentMetadata.experiment)
     }
-  }, [experimentMetadata, location])
+  }, [experimentMetadata.experiment])
 
   const searchSuffix = search.query ? `?q=${encodeURIComponent(search.query)}` : "";
   const onSelectionChange = (event) => {

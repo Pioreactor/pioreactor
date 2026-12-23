@@ -2,7 +2,6 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 const mockNavigate = jest.fn();
-const mockUseLocation = jest.fn();
 const mockUseParams = jest.fn();
 const mockUseExperiment = jest.fn();
 
@@ -10,7 +9,6 @@ jest.mock("react-router", () => {
   const actual = jest.requireActual("react-router");
   return {
     ...actual,
-    useLocation: () => mockUseLocation(),
     useNavigate: () => mockNavigate,
     useParams: () => mockUseParams(),
   };
@@ -30,7 +28,7 @@ jest.mock("../utils/config", () => ({
   getRelabelMap: jest.fn(),
 }));
 
-const { MemoryRouter } = require("react-router");
+const { Link, MemoryRouter } = require("react-router");
 const Logs = require("../Logs").default;
 
 function renderLogs() {
@@ -47,7 +45,6 @@ describe("Logs", () => {
   beforeEach(() => {
     currentExperimentMetadata = { experiment: "exp-1" };
     mockNavigate.mockReset();
-    mockUseLocation.mockReturnValue({ pathname: "/logs" });
     mockUseParams.mockReturnValue({});
     mockUseExperiment.mockImplementation(() => ({
       experimentMetadata: currentExperimentMetadata,
@@ -78,6 +75,22 @@ describe("Logs", () => {
     );
   });
 
+  test("navigation replaces a pending search without reloading worker metadata", async () => {
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter initialEntries={["/logs?q=pump"]}>
+        <Link to="/logs?q=heater">Saved search</Link>
+        <Logs title="Pioreactor ~ Logs" />
+      </MemoryRouter>,
+    );
+    const input = screen.getByRole("textbox", { name: "Search logs" });
+    await user.type(input, "s");
+    await user.click(screen.getByText("Saved search"));
+    expect(input).toHaveValue("heater");
+    expect(mockTableProps).toHaveBeenLastCalledWith(expect.objectContaining({ search: "heater" }));
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+  });
+
   test("records a new event against the current unit and experiment", async () => {
     const user = userEvent.setup();
     const { rerender } = renderLogs();
@@ -91,7 +104,6 @@ describe("Logs", () => {
     await user.click(screen.getByRole("button", { name: "Cancel" }));
 
     currentExperimentMetadata = { experiment: "exp-2" };
-    mockUseLocation.mockReturnValue({ pathname: "/logs/unit-2" });
     mockUseParams.mockReturnValue({ pioreactorUnit: "unit-2" });
     rerender(
       <MemoryRouter>
