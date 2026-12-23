@@ -1,29 +1,32 @@
 import { useEffect, useState } from "react";
-import { useSearchParams } from "react-router";
+import { useLocation, useNavigationType, useSearchParams } from "react-router";
 
 const SEARCH_DEBOUNCE_MS = 300;
 
-// The search box updates on every keystroke; the `q` URL parameter, and so the query, follows after a pause in typing.
+// The `q` URL parameter is the search. Text being typed is a draft on top of it, saved to the URL after a pause.
 export default function useLogSearch() {
+  const location = useLocation();
+  const navigationType = useNavigationType();
   const [searchParams, setSearchParams] = useSearchParams();
   const query = searchParams.get("q") || "";
-  const [input, setInput] = useState(query);
+  const [draft, setDraft] = useState(null);
+  const input = draft ?? query;
+  const pendingQuery = input.trim();
 
-  // Back/forward navigation supersedes an uncommitted edit.
-  const [previousQuery, setPreviousQuery] = useState(query);
-  if (query !== previousQuery) {
-    setPreviousQuery(query);
-    if (input.trim() !== query) setInput(query);
+  // Saving a draft replaces the history entry. Any other navigation, like back/forward, discards the draft.
+  const [locationKey, setLocationKey] = useState(location.key);
+  if (location.key !== locationKey) {
+    setLocationKey(location.key);
+    if (navigationType !== "REPLACE") setDraft(null);
   }
 
   useEffect(() => {
-    const trimmed = input.trim();
-    if (trimmed === query) return undefined;
+    if (draft === null || pendingQuery === query) return undefined;
     const timeout = setTimeout(() => {
       setSearchParams((params) => {
         const next = new URLSearchParams(params);
-        if (trimmed) {
-          next.set("q", trimmed);
+        if (pendingQuery) {
+          next.set("q", pendingQuery);
         } else {
           next.delete("q");
         }
@@ -31,7 +34,13 @@ export default function useLogSearch() {
       }, { replace: true });
     }, SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timeout);
-  }, [input, query, setSearchParams]);
+  }, [draft, pendingQuery, query, setSearchParams]);
 
-  return { input, setInput, query };
+  return {
+    input,
+    setInput: setDraft,
+    query,
+    // For links to the same logs of another Pioreactor. Includes text that isn't in the URL yet.
+    urlSuffix: pendingQuery ? `?q=${encodeURIComponent(pendingQuery)}` : "",
+  };
 }

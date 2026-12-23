@@ -54,15 +54,14 @@ function SystemLogs(props) {
       fetchUnits()
   }, [])
 
-  const searchSuffix = search.query ? `?q=${encodeURIComponent(search.query)}` : "";
   const onSelectionChange = (event) => {
     // go to the selected units /log/<unit> page
 
     if (event.target.value === "$broadcast"){
-      navigate(`/system-logs/${searchSuffix}`);
+      navigate(`/system-logs/${search.urlSuffix}`);
     }
     else{
-      navigate(`/system-logs/${event.target.value}${searchSuffix}`);
+      navigate(`/system-logs/${event.target.value}${search.urlSuffix}`);
     }
   }
 

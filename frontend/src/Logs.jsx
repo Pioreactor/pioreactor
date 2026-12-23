@@ -66,15 +66,14 @@ function Logs(props) {
     }
   }, [experimentMetadata.experiment])
 
-  const searchSuffix = search.query ? `?q=${encodeURIComponent(search.query)}` : "";
   const onSelectionChange = (event) => {
     // go to the selected units /log/<unit> page
 
     if (event.target.value === "$broadcast"){
-      navigate(`/logs/${searchSuffix}`);
+      navigate(`/logs/${search.urlSuffix}`);
     }
     else{
-      navigate(`/logs/${event.target.value}${searchSuffix}`);
+      navigate(`/logs/${event.target.value}${search.urlSuffix}`);
     }
   }
 
