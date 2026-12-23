@@ -1,3 +1,4 @@
+import { experimentPathSegment } from "./utils/url";
 import useDocumentTitle from "./hooks/useDocumentTitle";
 import { ZebraTableRow } from "./components/TableRows";
 import PageHeader from "./components/PageHeader";
@@ -222,7 +223,7 @@ function ExperimentsContainer(props) {
     setDialogError("");
 
     try {
-      const response = await fetch(`/api/experiments/${encodeURIComponent(updatedExperiment.experiment)}`, {
+      const response = await fetch(`/api/experiments/${experimentPathSegment(updatedExperiment.experiment)}`, {
         method: "PATCH",
         body: JSON.stringify({
           description: updatedExperiment.description,
@@ -267,7 +268,7 @@ function ExperimentsContainer(props) {
     setBusyExperimentName(experiment.experiment);
 
     try {
-      const response = await fetch(`/api/experiments/${encodeURIComponent(experiment.experiment)}/workers`, {
+      const response = await fetch(`/api/experiments/${experimentPathSegment(experiment.experiment)}/workers`, {
         method: "DELETE",
       });
       if (!response.ok) {
@@ -295,7 +296,7 @@ function ExperimentsContainer(props) {
     setBusyExperimentName(experiment.experiment);
 
     try {
-      await fetchTaskResult(`/api/experiments/${encodeURIComponent(experiment.experiment)}`, {
+      await fetchTaskResult(`/api/experiments/${experimentPathSegment(experiment.experiment)}`, {
         fetchOptions: { method: "DELETE" },
         maxRetries: 600,
         delayMs: 200,

@@ -1,3 +1,4 @@
+import { experimentPathSegment } from "../utils/url";
 import React from "react";
 
 import MenuItem from "@mui/material/MenuItem";
@@ -82,7 +83,7 @@ export default function ManageExperimentMenu({experiment}){
     setErrorMessage("");
 
     try {
-      const response = await fetch(`/api/experiments/${encodeURIComponent(updatedExperiment.experiment)}`, {
+      const response = await fetch(`/api/experiments/${experimentPathSegment(updatedExperiment.experiment)}`, {
         method: "PATCH",
         body: JSON.stringify({
           description: updatedExperiment.description,
@@ -121,7 +122,7 @@ export default function ManageExperimentMenu({experiment}){
 
       }).then(async ({ confirmed }) => {
         if (!confirmed) return;
-        await fetch(`/api/experiments/${encodeURIComponent(experiment)}/workers`, {method: "DELETE"});
+        await fetch(`/api/experiments/${experimentPathSegment(experiment)}/workers`, {method: "DELETE"});
         // DELETEing will also stop all activity.
         navigate(0);
       }).catch(() => {});
@@ -149,7 +150,7 @@ export default function ManageExperimentMenu({experiment}){
     handleClose();
     setIsDeleting(true);
     try {
-      await fetchTaskResult(`/api/experiments/${encodeURIComponent(experiment)}`, {
+      await fetchTaskResult(`/api/experiments/${experimentPathSegment(experiment)}`, {
         fetchOptions: {method: "DELETE"},
         maxRetries: 600,
         delayMs: 200,

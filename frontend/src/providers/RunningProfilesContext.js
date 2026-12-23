@@ -1,3 +1,4 @@
+import { experimentPathSegment } from "../utils/url";
 // RunningProfilesContext.js
 
 import React from 'react';
@@ -33,7 +34,7 @@ export function RunningProfilesProvider({ children, experiment }) {
     setLoading(true);
     try {
       const response = await fetch(
-        `/api/experiments/${encodeURIComponent(experiment)}/experiment_profiles/running`
+        `/api/experiments/${experimentPathSegment(experiment)}/experiment_profiles/running`
       );
       if (!response.ok) {
         throw new Error(`Failed to fetch running profiles: ${response.statusText}`);

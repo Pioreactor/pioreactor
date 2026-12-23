@@ -1,3 +1,4 @@
+import { experimentPathSegment } from "../utils/url";
 import React from "react";
 
 
@@ -44,7 +45,7 @@ export default function useExperimentChartPreferences({ chartPage, config, confi
     try {
       const [descriptorsResponse, preferencesResponse] = await Promise.all([
         fetch("/api/charts/descriptors", { signal }),
-        fetch(`/api/experiments/${encodeURIComponent(experiment)}/chart_preferences`, { signal }),
+        fetch(`/api/experiments/${experimentPathSegment(experiment)}/chart_preferences`, { signal }),
       ]);
       const [descriptors, preferences] = await Promise.all([
         getResponsePayload(descriptorsResponse, "Could not load the available charts."),
@@ -102,7 +103,7 @@ export default function useExperimentChartPreferences({ chartPage, config, confi
       body.overview_unit_colors = nextUnitColors;
     }
     const response = await fetch(
-      `/api/experiments/${encodeURIComponent(experiment)}/chart_preferences`,
+      `/api/experiments/${experimentPathSegment(experiment)}/chart_preferences`,
       {
         method: "PATCH",
         body: JSON.stringify(body),

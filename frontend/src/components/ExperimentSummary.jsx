@@ -1,3 +1,4 @@
+import { experimentPathSegment } from "../utils/url";
 import PageHeader from "./PageHeader";
 import React from 'react'
 import dayjs from "dayjs";
@@ -38,7 +39,7 @@ class EditableDescription extends React.Component {
       this.setState({recentChange: false})
       setTimeout(this.saveToDatabaseOrSkip, 150)
     } else {
-      fetch(`/api/experiments/${encodeURIComponent(this.props.experimentMetadata.experiment)}`, {
+      fetch(`/api/experiments/${experimentPathSegment(this.props.experimentMetadata.experiment)}`, {
           method: "PATCH",
           body: JSON.stringify({description: this.state.desc}),
           headers: {

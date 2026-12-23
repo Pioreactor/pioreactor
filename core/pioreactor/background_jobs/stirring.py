@@ -697,7 +697,7 @@ class Stirrer(BackgroundJobWithDodging):
             target_n_data_points = 10
             rps = self.target_rpm / 60.0
             # things can break if this function takes too long, but always get _some_ data.
-            return max(1.0, min(target_n_data_points / rps, 5.0))
+            return clamp(1.0, target_n_data_points / rps, 5.0)
         return 1.0
 
     @override

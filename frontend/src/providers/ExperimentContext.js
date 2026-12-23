@@ -1,3 +1,4 @@
+import { experimentPathSegment } from "../utils/url";
 import { createContext, useState, useContext, useEffect, useMemo, useCallback } from 'react';
 
 const ExperimentContext = createContext();
@@ -62,7 +63,7 @@ export const ExperimentProvider = ({ children }) => {
       // Cached metadata preserves the selection and first paint; always refresh it on load.
       // Determine the initial URL to fetch metadata
       const primaryUrl = maybeExperimentMetadata?.experiment
-        ? `/api/experiments/${encodeURIComponent(maybeExperimentMetadata.experiment)}`
+        ? `/api/experiments/${experimentPathSegment(maybeExperimentMetadata.experiment)}`
         : "/api/experiments/latest";
 
       try {

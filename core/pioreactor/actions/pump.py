@@ -24,6 +24,7 @@ from pioreactor.logging import CustomLogger
 from pioreactor.pubsub import Client
 from pioreactor.pubsub import QOS
 from pioreactor.types import PumpCalibrationDevices
+from pioreactor.utils import clamp
 from pioreactor.utils.pwm import PWM
 from pioreactor.utils.timing import current_utc_datetime
 from pioreactor.utils.timing import default_datetime_for_pioreactor
@@ -242,7 +243,7 @@ def estimated_volume(
     if completed and requested_ml is not None:
         return max(0.0, requested_ml)
     volume = max(0.0, calibration.duration_to_ml(elapsed))
-    return volume if requested_ml is None else max(0.0, min(requested_ml, volume))
+    return volume if requested_ml is None else clamp(0.0, requested_ml, volume)
 
 
 def _pump_action(

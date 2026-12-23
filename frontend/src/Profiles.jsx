@@ -1,3 +1,4 @@
+import { experimentPathSegment } from "./utils/url";
 import useDocumentTitle from "./hooks/useDocumentTitle";
 import PageHeader from "./components/PageHeader";
 import React from "react";
@@ -534,7 +535,7 @@ function Profiles(props) {
 
     setRecentLoading(true);
     setRecentError("");
-    fetch(`/api/experiments/${encodeURIComponent(experimentMetadata.experiment)}/experiment_profiles/recent`)
+    fetch(`/api/experiments/${experimentPathSegment(experimentMetadata.experiment)}/experiment_profiles/recent`)
       .then((res) => {
         if (!res.ok) {
           throw new Error("Failed to load recent runs");

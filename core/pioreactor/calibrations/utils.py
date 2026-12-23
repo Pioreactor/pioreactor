@@ -10,6 +10,7 @@ from pioreactor.calibrations.cli_helpers import green
 from pioreactor.calibrations.cli_helpers import info
 from pioreactor.calibrations.cli_helpers import red
 from pioreactor.states import JobState
+from pioreactor.utils import clamp
 from pioreactor.utils.polys import poly_eval
 from pioreactor.utils.polys import poly_fit
 from pioreactor.whoami import get_unit_name
@@ -201,7 +202,7 @@ def crunch_data_and_confirm_with_user(
             elif fit == "spline":
                 from pioreactor.utils.splines import spline_fit
 
-                knots = max(2, min(initial_knots, len(x)))
+                knots = int(clamp(2, initial_knots, len(x)))
                 if knots != initial_knots:
                     info(f"Knots count adjusted to {knots} for {len(x)} observed data points.")
                     initial_knots = knots
