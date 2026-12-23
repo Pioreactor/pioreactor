@@ -672,6 +672,22 @@ def test_health_gives_the_leader_address_only_on_other_units(client, monkeypatch
     assert client.get("/unit_api/health").get_json()["leader_address"] == "leader1.local"
 
 
+def test_health_says_whether_the_unit_is_free_to_join_a_cluster(client, monkeypatch) -> None:
+    monkeypatch.setattr(unit_api, "get_leader_hostname", lambda: HOSTNAME)
+    monkeypatch.setattr(unit_api, "get_all_workers", lambda: [HOSTNAME])
+    standalone = client.get("/unit_api/health").get_json()
+    assert (standalone["leader_hostname"], standalone["has_workers"]) == (HOSTNAME, False)
+
+    monkeypatch.setattr(unit_api, "get_all_workers", lambda: [HOSTNAME, "unit2"])
+    assert client.get("/unit_api/health").get_json()["has_workers"] is True
+
+    # A joined worker keeps its standalone inventory, but doesn't lead anyone.
+    monkeypatch.setattr(unit_api.whoami, "am_I_leader", lambda: False)
+    monkeypatch.setattr(unit_api, "get_leader_hostname", lambda: "leader1")
+    joined = client.get("/unit_api/health").get_json()
+    assert (joined["leader_hostname"], joined["has_workers"]) == ("leader1", False)
+
+
 def test_task_results_complete_is_preserved_across_polls(client: FlaskClient) -> None:
     unit = "archive_update"
     fanout = {unit: unit_api.tasks.fanout_success(unit, True)}

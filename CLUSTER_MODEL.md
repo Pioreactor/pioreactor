@@ -328,7 +328,9 @@ there.
   the worker's current setting over HTTP. A `when` can wait for the job to publish
   its first reading. [Profile expression semantics](core/pioreactor/experiment_profiles/profiles_spec.txt)
 - **Units already advertise themselves** over mDNS (`_pio-worker._tcp`), and the leader
-  lists unadded ones (`GET /api/workers/discover`).
+  lists unadded ones (`GET /api/workers/discover`). It asks each one's `/unit_api/health`
+  and skips units with a different `leader_hostname`, and leaders that have workers
+  (`has_workers`). Units that don't answer, or run older software, are still listed.
 - **The leader already publishes a retained assignment message per unit**
   (`pioreactor/<unit>/$experiment/assignment`, `publish_worker_experiment_assignment`
   in `web/api.py`).
@@ -419,7 +421,7 @@ connected on the leader's `$SYS/broker/connection/+/state` topics.
 | V7 | **Restore leader onto another unit;** workers re-find it by cluster id and re-point. | M | T3, T4, T5 |
 
 **Kiosk status (2026-10-14):** the screen already follows these roles on today's
-images. V4 is built except "units nearby" filtering (T5); V5 has the leader-unreachable
+images. V4 is built; V5 has the leader-unreachable
 banner, leave cluster, the version warning and update; `unit_config.ini` editing is not
 built. See `frontend/KIOSK.md`, "Roles".
 
@@ -452,12 +454,12 @@ standalone and back through the production APIs. The kiosk touchscreen was untes
 ### Suggested order
 
 **Discover and add Pioreactor4 from the leader's kiosk.**
-Today `GET /api/workers/discover` filters discovered hostnames against the leader's
-inventory. Membership in another cluster is invisible to that filter. Start with
-an unassigned standalone Pioreactor4. It should appear in **Add Pioreactors**, join
-without typing a hostname or IP, and move from the discovery list to a worker tile.
-Verify that a unit already joined to a different leader is excluded. This exercises
-the remaining V4 discovery gap without settling the assignment-only policy.
+`GET /api/workers/discover` skips units in the leader's inventory or in another
+cluster. This still needs a check on hardware. Start with an unassigned standalone
+Pioreactor4. It should appear in **Add Pioreactors**, join without typing a hostname
+or IP, and move from the discovery list to a worker tile.
+Verify that a unit already joined to a different leader is excluded. This closes
+the V4 discovery gap without settling the assignment-only policy.
 
 1. T3 covers recovery from a failed leader. V2 already covers temporary uplink
    outages within the bridge queue. T1 adds offline job starts using the saved assignment.

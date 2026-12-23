@@ -475,25 +475,45 @@ def test_missing_experiment_preserves_current_assignment(
     stop_jobs.assert_not_called()
 
 
-def test_discover_workers_endpoint(client, monkeypatch) -> None:
+def test_discover_workers_skips_units_in_a_cluster(client, monkeypatch) -> None:
+    from pioreactor.mureq import HTTPException
+    from pioreactor.mureq import Response
     from pioreactor.utils.networking import DiscoveredWorker
+    from pioreactor.web.app import HOSTNAME
 
-    # Mock network discovery to yield an existing and a new worker
+    health: dict[str, dict[str, object] | None] = {
+        "standalone": {"leader_hostname": "standalone", "has_workers": False},
+        "other_leader": {"leader_hostname": "other_leader", "has_workers": True},
+        "other_worker": {"leader_hostname": "other_leader", "has_workers": False},
+        "missing_from_inventory": {"leader_hostname": HOSTNAME, "has_workers": False},
+        "no_leader": {"leader_hostname": "", "has_workers": False},
+        "older_software": {},
+        "offline": None,
+    }
+
+    def fake_get_from(address: str, endpoint: str, timeout: float) -> Response:
+        assert endpoint == "/unit_api/health"
+        fields = health[address]  # "unit1" is already in the inventory, so it's never asked.
+        if fields is None:
+            raise HTTPException("offline")
+        return Response(address, 200, {}, json.dumps({"pioreactor_unit": address, **fields}).encode())
+
+    monkeypatch.setattr("pioreactor.web.api.get_from", fake_get_from)
     monkeypatch.setattr(
         "pioreactor.utils.networking.discover_workers_on_network",
-        lambda terminate: iter(
-            [
-                DiscoveredWorker(hostname="unit1", ipv4_address="192.168.1.10"),
-                DiscoveredWorker(hostname="new_unit", ipv4_address="192.168.1.11"),
-            ]
-        ),
+        lambda terminate: (DiscoveredWorker(hostname=u, ipv4_address=u) for u in ["unit1", *health]),
     )
+
     response = client.get("/api/workers/discover")
+
     assert response.status_code == 200
-    data = response.get_json()
-    units = [w["pioreactor_unit"] for w in data]
-    assert "new_unit" in units
-    assert "unit1" not in units
+    assert [worker["pioreactor_unit"] for worker in response.get_json()] == [
+        "standalone",
+        "missing_from_inventory",
+        "no_leader",
+        "older_software",
+        "offline",
+    ]
 
 
 def test_setup_worker_returns_a_task_to_poll(client: FlaskClient, monkeypatch: MonkeyPatch) -> None:

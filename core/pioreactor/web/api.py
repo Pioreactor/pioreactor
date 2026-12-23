@@ -10,6 +10,7 @@ import tempfile
 import typing as t
 import uuid
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import datetime
 from datetime import timedelta
@@ -55,6 +56,7 @@ from pioreactor.paths import get_run_pioreactor_path
 from pioreactor.pubsub import create_client
 from pioreactor.pubsub import create_webserver_path
 from pioreactor.pubsub import delete_from_unit
+from pioreactor.pubsub import get_from
 from pioreactor.pubsub import get_from_unit
 from pioreactor.pubsub import patch_into_unit
 from pioreactor.pubsub import post_into_unit
@@ -4560,14 +4562,29 @@ def get_list_of_workers() -> ResponseReturnValue:
 @api_bp.route("/workers/discover", methods=["GET"])
 def discover_available_workers() -> ResponseReturnValue:
     """
-    Discover available pioreactor workers on the network not already registered.
+    Discover pioreactor workers on the network that aren't registered here or in another cluster.
     """
     from pioreactor.utils.networking import discover_workers_on_network
 
-    discovered_hosts = [worker.hostname for worker in discover_workers_on_network(terminate=True)]
     existing = get_all_workers()
-    available = [h for h in discovered_hosts if h not in existing]
-    return jsonify([{"pioreactor_unit": h} for h in available])
+    discovered = [w for w in discover_workers_on_network(terminate=True) if w.hostname not in existing]
+    with ThreadPoolExecutor(max_workers=16) as executor:
+        is_free = list(executor.map(lambda w: is_free_to_join(w.ipv4_address), discovered))
+    return jsonify([{"pioreactor_unit": w.hostname} for w, free in zip(discovered, is_free) if free])
+
+
+def is_free_to_join(address: str) -> bool:
+    """False only if the unit says it's in another cluster. The unit checks again when it joins."""
+    try:
+        response = get_from(address, "/unit_api/health", timeout=2)
+        response.raise_for_status()
+        health = response.json()
+    except HTTPException:
+        return True
+
+    leader = health.get("leader_hostname")
+    in_another_cluster = leader and leader not in (HOSTNAME, health["pioreactor_unit"])
+    return not in_another_cluster and not health.get("has_workers")
 
 
 @api_bp.route("/workers/setup", methods=["POST"])

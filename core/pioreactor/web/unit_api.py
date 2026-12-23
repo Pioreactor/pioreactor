@@ -83,6 +83,7 @@ from pioreactor.utils.networking import get_ip
 from pioreactor.utils.timing import current_utc_timestamp
 from pioreactor.version import __version__
 from pioreactor.web import tasks
+from pioreactor.web.app import get_all_workers
 from pioreactor.web.app import HOSTNAME
 from pioreactor.web.app import logger
 from pioreactor.web.app import publish_to_error_log
@@ -191,6 +192,9 @@ def health_check() -> ResponseReturnValue:
         "utc_time": current_utc_timestamp(),
         # Only the leader serves /api, so other units' web UI redirects to this address.
         "leader_address": None if whoami.am_I_leader() else get_leader_address(),
+        # Discovery uses these to skip units that are already in another cluster.
+        "leader_hostname": get_leader_hostname(),
+        "has_workers": whoami.am_I_leader() and any(worker != HOSTNAME for worker in get_all_workers()),
     }
     return attach_cache_control(jsonify(payload), max_age=0)
 

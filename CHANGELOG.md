@@ -30,6 +30,8 @@
  - Stirring now warns when the supply voltage differs by more than 1 V from the voltage its stirring calibration was made at, for example a calibration made at 5 V on a unit now powered at 12 V. Recalibrate stirring when you see this.
  - Added **Add point** to the **Edit recorded data** dialog for saved calibrations. Enter both coordinates and save to refit the curve with the new point.
  - Reduced disk space used by the unit activity timeline on new installations. Custom queries against new `pioreactor_unit_activity_data` tables should use `(experiment, pioreactor_unit, timestamp)` in place of `rowid`. Existing databases keep their current layout.
+ - **Add Pioreactors** no longer lists units that already belong to another cluster on the same network. Units that are offline or on older software are still listed.
+   - `GET /unit_api/health` now also returns `leader_hostname`, and `has_workers`, which is `true` on a leader with other Pioreactors in its cluster.
  - Added local experiment history for leader-capable workers with the MQTT bridge enabled. They keep their last confirmed assignment through disconnections and reboots. After leaving the cluster with `pio cluster leave`, you can use **Export Data** on the standalone Pioreactor to download its own readings with elapsed experiment times.
 
 #### Bug fixes
