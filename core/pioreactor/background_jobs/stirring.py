@@ -142,6 +142,7 @@ class RpmCalculator:
 
         with suppress(AttributeError):
             self._edge_callback.cancel()
+        with suppress(AttributeError):
             lgpio.gpiochip_close(self._handle)
 
     def estimate(self, seconds_to_observe: float) -> float:
@@ -222,8 +223,8 @@ class Stirrer(BackgroundJobWithDodging):
 
     target_rpm: float
         Send message to "pioreactor/{unit}/{experiment}/stirring/target_rpm/set" to change the stirring speed.
-    rpm_calculator: RpmCalculator
-        See RpmCalculator and examples below.
+    rpm_calculator:
+        Pass a class for setup after job registration, or an already configured instance.
     hertz: float
         The PWM's frequency, measured in hz
 
@@ -273,14 +274,16 @@ class Stirrer(BackgroundJobWithDodging):
         target_rpm: float | None,
         unit: pt.Unit,
         experiment: pt.Experiment,
-        rpm_calculator: RpmCalculator | MockRpmCalculator | None = None,
+        rpm_calculator: (
+            RpmCalculator | MockRpmCalculator | type[RpmCalculator | MockRpmCalculator] | None
+        ) = None,
         calibration: bool | structs.SimpleStirringCalibration | None = True,
         enable_dodging_od: bool = False,
         duty_cycle: float | None = None,
         target_rpm_during_od_reading: float | None = None,
     ) -> None:
         super(Stirrer, self).__init__(unit=unit, experiment=experiment, enable_dodging_od=enable_dodging_od)
-        self.rpm_calculator = rpm_calculator
+        self.rpm_calculator = rpm_calculator() if isinstance(rpm_calculator, type) else rpm_calculator
 
         if not hardware.is_HAT_present():
             self.logger.error("Pioreactor HAT must be present.")
@@ -293,6 +296,9 @@ class Stirrer(BackgroundJobWithDodging):
             raise exc.HardwareNotFoundError("Heating PCB must be present to measure RPM.")
 
         if self.rpm_calculator is not None:
+            # Store the calculator before setup so constructor cleanup can release a partial GPIO claim.
+            if isinstance(rpm_calculator, type):
+                self.rpm_calculator.setup()
             self.logger.debug("Operating with RPM feedback loop.")
         else:
             self.logger.debug("Operating without RPM feedback loop.")
@@ -849,16 +855,11 @@ def start_stirring(
     unit = unit or get_unit_name()
     experiment = experiment or get_assigned_experiment_name(unit)
 
-    if use_rpm and not is_testing_env():
-        rpm_calculator = RpmFromFrequency()
-        rpm_calculator.setup()
-    elif use_rpm and is_testing_env():
-        rpm_calculator = MockRpmCalculator()  # type: ignore
-        rpm_calculator.setup()
-    else:
-        rpm_calculator = None
+    rpm_calculator = None
+    if use_rpm:
+        rpm_calculator = MockRpmCalculator if is_testing_env() else RpmFromFrequency
 
-    stirrer = Stirrer(
+    return Stirrer(
         target_rpm=target_rpm,
         unit=unit,
         experiment=experiment,
@@ -868,7 +869,6 @@ def start_stirring(
         duty_cycle=duty_cycle,
         target_rpm_during_od_reading=target_rpm_during_od_reading,
     )
-    return stirrer
 
 
 @click.command(name="stirring")
