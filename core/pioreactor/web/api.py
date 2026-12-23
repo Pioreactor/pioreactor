@@ -411,11 +411,12 @@ def _validate_experiment_name(raw_experiment_name: object) -> str:
             remediation="Shorten the experiment name to under 200 characters.",
         )
 
-    if raw_experiment_name.lower() == "current":  # too much API rework
+    name = raw_experiment_name.lower()
+    if name in ("current", "latest"):
         abort_with(
             400,
-            "Experiment name cannot be 'current'",
-            cause="'current' is a reserved experiment identifier.",
+            f"Experiment name cannot be '{name}'",
+            cause=f"'{name}' is a reserved experiment identifier.",
             remediation="Choose a different experiment name.",
         )
 
@@ -3107,6 +3108,13 @@ def preview_exportable_dataset(target_dataset: str) -> ResponseReturnValue:
     )
 
 
+def _export_filename(experiment: str) -> str:
+    # Requests can share a timestamp even when their export tasks run serially.
+    timestamp = current_utc_datetime().strftime("%Y%m%d%H%M%S")
+    name = secure_filename(experiment)[:199] or "experiment"
+    return f"export_{name}_{timestamp}_{uuid.uuid4().hex[:16]}.zip"
+
+
 @api_bp.route("/datasets/exportable/export", methods=["POST"])
 def export_exportable_datasets() -> ResponseReturnValue:
     """
@@ -3126,10 +3134,7 @@ def export_exportable_datasets() -> ResponseReturnValue:
     """
     body = decode_request_body(structs.ExportDatasetsRequest)
 
-    timestamp = current_utc_datetime().strftime("%Y%m%d%H%M%S")
-    filename = f"export_{secure_filename(body.experiment) or 'experiment'}_{timestamp}.zip"
-
-    filename_with_path = get_run_pioreactor_path() / "exports" / filename
+    filename_with_path = get_run_pioreactor_path() / "exports" / _export_filename(body.experiment)
     task = tasks.export_experiment_data_task(  # uses a lock so multiple exports can't happen simultaneously.
         body.experiment,
         body.datasets,
@@ -3164,13 +3169,10 @@ def export_exportable_datasets_to_usb() -> ResponseReturnValue:
     """
     body = decode_request_body(structs.ExportDatasetsRequest)
 
-    timestamp = current_utc_datetime().strftime("%Y%m%d%H%M%S")
-    filename = f"export_{secure_filename(body.experiment) or 'experiment'}_{timestamp}.zip"
-
     task = tasks.export_experiment_data_to_usb_task(
         body.experiment,
         body.datasets,
-        filename,
+        _export_filename(body.experiment),
         start_time=(
             to_iso_format(body.start_time.astimezone(timezone.utc)) if body.start_time is not None else None
         ),

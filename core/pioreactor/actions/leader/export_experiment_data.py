@@ -426,6 +426,10 @@ def export_experiment_data(
     time = datetime.now().strftime("%Y%m%d%H%M%S")
 
     available_datasets = load_exportable_datasets()
+    missing = [name for name in dataset_names if name not in available_datasets]
+    if missing:
+        raise ValueError(f"Unknown export datasets: {', '.join(missing)}")
+
     output_path = Path(output)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_output_path = output_path.with_name(f".{output_path.name}.tmp")
@@ -482,14 +486,7 @@ def export_experiment_data(
             for dataset_name in dataset_names:
                 _check_export_resources(tmp_output_path, database_path)
 
-                try:
-                    dataset = available_datasets[dataset_name]
-                except KeyError:
-                    logger.warning(
-                        f"Dataset `{dataset_name}` is not found as an available exportable dataset. A yaml file needs to be added to ~/.pioreactor/exportable_datasets. Skipping. Available datasets are {list(available_datasets.keys())}",
-                    )
-                    continue
-
+                dataset = available_datasets[dataset_name]
                 validate_dataset_information(dataset, cursor)
 
                 table_or_subquery = dataset.table or dataset.query

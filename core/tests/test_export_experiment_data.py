@@ -180,6 +180,15 @@ def test_datasets_share_one_snapshot_while_writes_continue(
 
 
 @pytest.mark.usefixtures("mock_load_exportable_datasets")
+@pytest.mark.parametrize("datasets", [["retired_plugin"], ["test_table", "retired_plugin"]])
+def test_unknown_dataset_fails_entire_export(tmp_path: Path, datasets: list[str]) -> None:
+    output = tmp_path / "export.zip"
+    with pytest.raises(ValueError, match="Unknown export datasets: retired_plugin"):
+        export_experiment_data("exp1", datasets, str(output))
+    assert not output.exists()
+
+
+@pytest.mark.usefixtures("mock_load_exportable_datasets")
 def test_export_experiment_data(temp_zipfile) -> None:
     # Set up a temporary SQLite database with sample data
     conn = sqlite3.connect(":memory:")

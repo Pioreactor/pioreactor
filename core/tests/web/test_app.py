@@ -2360,6 +2360,8 @@ def test_create_experiment_missing_fields(client) -> None:
     ("experiment_name", "expected_error"),
     [
         ("current", "Experiment name cannot be 'current'"),
+        ("latest", "Experiment name cannot be 'latest'"),
+        ("Latest", "Experiment name cannot be 'latest'"),
         ("_testing_exp", "Experiment name cannot start with '_testing'"),
         (
             "bad/name",
@@ -3896,10 +3898,18 @@ def test_export_datasets_returns_async_task_response(
     assert captured["dataset_names"] == ["od_readings"]
     output_path = Path(str(captured["output"]))
     assert output_path.parent == tmp_path / "exports"
-    assert output_path.name == "export_my-experiment-name_20260817144759.zip"
+    assert output_path.name.startswith("export_my-experiment-name_20260817144759_")
+    assert output_path.suffix == ".zip"
     assert captured["start_time"] == "2025-11-02T06:30:00.000Z"
     assert captured["end_time"] is None
     assert captured["partition_by_unit"] is True
+
+    second = client.post(
+        "/api/datasets/exportable/export",
+        json={"datasets": ["pwm_dcs"], "experiment": "my-experiment-name", "partition_by_unit": False},
+    )
+    assert second.status_code == 202
+    assert captured["output"] != str(output_path)
 
 
 def test_export_datasets_rejects_timezone_naive_bounds(client: FlaskClient) -> None:
@@ -3986,10 +3996,19 @@ def test_export_datasets_to_usb_returns_async_task_response(
     assert data["task_id"] == "usb-export-task"
     assert captured["experiment"] == "exp1"
     assert captured["dataset_names"] == ["od_readings"]
-    assert captured["filename"] == "export_exp1_20260817144759.zip"
+    filename = str(captured["filename"])
+    assert filename.startswith("export_exp1_20260817144759_")
+    assert filename.endswith(".zip")
     assert captured["start_time"] == "2026-01-01T00:00:00.000Z"
     assert captured["end_time"] is None
     assert captured["partition_by_unit"] is True
+
+    second = client.post(
+        "/api/datasets/exportable/export-to-usb",
+        json={"datasets": ["pwm_dcs"], "experiment": "exp1", "partition_by_unit": False},
+    )
+    assert second.status_code == 202
+    assert captured["filename"] != filename
 
 
 def test_install_plugin_from_leader_usb_targets_selected_unit(
