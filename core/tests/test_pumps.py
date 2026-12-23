@@ -23,6 +23,7 @@ from pioreactor.pubsub import publish
 from pioreactor.pubsub import QOS
 from pioreactor.pubsub import subscribe
 from pioreactor.pubsub import subscribe_and_callback
+from pioreactor.types import MQTTMessage
 from pioreactor.utils import is_pio_job_running
 from pioreactor.utils import local_intermittent_storage
 from pioreactor.utils import local_persistent_storage
@@ -737,25 +738,21 @@ def test_pumps_can_run_in_background() -> None:
 def test_published_mqtt_data_is_the_same_as_requested() -> None:
     exp = "test_published_mqtt_data_is_the_same_as_requested"
 
-    dosing_events = []
+    dosing_events: list[float] = []
 
-    def collect_dosing_events(msg):
-        dosing_events.append(json.loads(msg.payload.decode())["volume_change"])
+    def collect_dosing_events(msg: MQTTMessage) -> None:
+        dosing_events.append(json.loads(msg.payload)["volume_change"])
 
-    subscribe_and_callback(
+    # Keep the fractional volume and allow progress reports before the final event.
+    calibration = _linear_pump_calibration(slope=25.0)
+    vol = 5.12314
+    with subscribe_and_callback(
         collect_dosing_events, f"pioreactor/{unit}/{exp}/events/dosing", allow_retained=False
-    )
-
-    vol = 5.12314
-    assert add_media(unit=unit, experiment=exp, ml=vol) == vol
-    assert sum(dosing_events) == vol
-
-    # try remove waste too
-    dosing_events = []
-
-    vol = 5.12314
-    assert remove_waste(unit=unit, experiment=exp, ml=vol) == vol
-    assert sum(dosing_events) == vol
+    ):
+        for pump in (add_media, remove_waste):
+            dosing_events.clear()
+            assert pump(unit=unit, experiment=exp, ml=vol, calibration=calibration) == vol
+            assert wait_for(lambda: sum(dosing_events) == vol)
 
 
 def test_can_provide_mqtt_client() -> None:

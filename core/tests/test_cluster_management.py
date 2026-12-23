@@ -100,6 +100,9 @@ class _AddWorkerEvents:
         monkeypatch.setattr(cluster_management.whoami, "get_unit_name", lambda: "leader")
         monkeypatch.setattr(cluster_management.whoami, "is_testing_env", lambda: False)
         monkeypatch.setattr(cluster_management, "create_logger", lambda *_args, **_kwargs: Mock())
+        monkeypatch.setattr(
+            cluster_management.networking, "discover_workers_on_network", lambda terminate: iter(())
+        )
         monkeypatch.setattr(cluster_management, "put_into_leader", register)
         monkeypatch.setattr(
             cluster_management,

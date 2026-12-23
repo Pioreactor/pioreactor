@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 import logging
-import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -32,7 +31,9 @@ from pioreactor.utils.job_manager import JobManager
 from pioreactor.utils.timing import RepeatedTimer
 from pioreactor.whoami import get_unit_name
 
+from .utils import assert_no_retained_message
 from .utils import wait_for
+from .utils import wait_for_broker
 
 
 @contextmanager
@@ -47,11 +48,6 @@ def temporary_config_section(config_parser, section):
             config_parser.remove_section(section)
 
 
-def pause() -> None:
-    # to avoid race conditions
-    time.sleep(0.5)
-
-
 @pytest.mark.parametrize(
     "setting,value,settable",
     [("state", "ready", True), ("reading", 1.2, False), ("reading", 1.2, True)],
@@ -64,6 +60,9 @@ def test_setting_updates_do_not_wait_for_acknowledgement(
             raise AssertionError("waited for ack")
 
     with BackgroundJob(unit=get_unit_name(), experiment="test_nonblocking_settings") as job:
+        # Finish the initial connection callback, which may republish the ready state,
+        # before counting publishes made by the setter.
+        wait_for_broker(job.sub_client)
         if setting != "state":
             job.add_to_published_settings(setting, {"datatype": "float", "settable": settable})
         message = PendingMessageInfo(1)
@@ -87,6 +86,7 @@ def test_setting_updates_do_not_wait_for_acknowledgement(
 @pytest.mark.parametrize("rc", [MQTTErrorCode.MQTT_ERR_QUEUE_SIZE, MQTTErrorCode.MQTT_ERR_NO_CONN])
 def test_setting_publish_errors_are_visible(monkeypatch: pytest.MonkeyPatch, rc: MQTTErrorCode) -> None:
     with BackgroundJob(unit=get_unit_name(), experiment="test_setting_publish_errors") as job:
+        wait_for_broker(job.sub_client)
         message = MQTTMessageInfo(1)
         message.rc = rc
         with monkeypatch.context() as scoped:
@@ -120,6 +120,7 @@ def test_states() -> None:
 
     bj = BackgroundJob(unit=unit, experiment=exp)
     assert bj.state == "ready"
+    wait_for_broker(bj.sub_client)
 
     publish(f"pioreactor/{unit}/{exp}/background_job/$state/set", "sleeping")
     assert wait_for(lambda: bj.state == "sleeping", timeout=1.0)
@@ -198,6 +199,7 @@ def test_job_manager_cleanup_failure_does_not_prevent_mqtt_shutdown(
     assert job._is_cleaned_up
 
 
+@pytest.mark.timeout(15)
 def test_back_to_back_qos1_state_commands_retain_disconnected_after_cleanup() -> None:
     unit = get_unit_name()
     experiment = "test_back_to_back_qos1_state_commands_retain_disconnected_after_cleanup"
@@ -206,6 +208,9 @@ def test_back_to_back_qos1_state_commands_retain_disconnected_after_cleanup() ->
 
     try:
         with BackgroundJob(unit=unit, experiment=experiment) as job:
+            # The commands are not retained. Mosquitto must see the subscription
+            # before the separate control connection sends either command.
+            wait_for_broker(job.sub_client)
             sleeping = control_client.publish(
                 f"{state_topic}/set",
                 job.SLEEPING,
@@ -218,6 +223,7 @@ def test_back_to_back_qos1_state_commands_retain_disconnected_after_cleanup() ->
             )
             sleeping.wait_for_publish(timeout=5)
             disconnected.wait_for_publish(timeout=5)
+            assert sleeping.is_published() and disconnected.is_published()
             job.block_until_disconnected()
 
         retained_state = subscribe(
@@ -257,9 +263,14 @@ def test_general_passive_listeners_start_after_subclass_constructor_finishes() -
 
     class ConstructorDependentJob(BackgroundJob):
         job_name = "constructor_dependent_job"
+        constructor_value = "initializing"
 
         def __init__(self, unit: str, experiment: str) -> None:
             super().__init__(unit=unit, experiment=experiment)
+            # Force the initial connection callback to run while this constructor
+            # is incomplete. Only post-init may start the listeners in this case.
+            wait_for_broker(self.sub_client)
+            assert not values_seen_by_listener
             self.constructor_value = "ready"
 
         def _start_general_passive_listeners(self) -> None:
@@ -278,53 +289,42 @@ def test_general_passive_listeners_start_after_subclass_constructor_finishes() -
 
 
 def test_init_state_is_sent_to_mqtt() -> None:
-    # regression test
     exp = "test_init_state_is_sent_to_mqtt"
     unit = get_unit_name()
-    states = []
+    states: list[str] = []
+
+    class ConnectedJob(BackgroundJob):
+        def __init__(self) -> None:
+            super().__init__(unit=unit, experiment=exp)
+            # Measure a single startup. If the first connection callback arrives
+            # after post-init it also runs the reconnect path and republishes state.
+            wait_for_broker(self.sub_client)
 
     def update_state(msg: MQTTMessage) -> None:
         states.append(msg.payload.decode())
 
-    subscribe_and_callback(
+    with subscribe_and_callback(
         update_state, f"pioreactor/{unit}/{exp}/background_job/$state", allow_retained=False
-    )
+    ):
+        with ConnectedJob():
+            assert wait_for(lambda: "ready" in states)
+        assert wait_for(lambda: "disconnected" in states)
 
-    with BackgroundJob(unit=unit, experiment=exp):
-        pass
-
-    assert wait_for(lambda: len(states) == 3, timeout=1.0)
-    assert len(states) == 3
     assert states == ["init", "ready", "disconnected"]
 
 
-@pytest.mark.flakey(
-    reason="pio-e3fo: MQTT logger reconnect and subscriber delivery race during successive job lifecycles; synchronize broker delivery before asserting two records."
-)
 def test_jobs_connecting_and_disconnecting_will_still_log_to_mqtt() -> None:
     # see note in base.py about create_logger
     unit = get_unit_name()
     exp = "test_jobs_connecting_and_disconnecting_will_still_log_to_mqtt"
 
     with collect_all_logs_of_level("WARNING", unit, exp) as bucket:
-        with BackgroundJob(unit=unit, experiment=exp) as bj:
-            pause()
-            pause()
-            pause()
-            bj.logger.warning("test1")
-            pause()
-            pause()
-            pause()
+        for message in ("test1", "test2"):
+            with BackgroundJob(unit=unit, experiment=exp) as bj:
+                bj.logger.warning(message)
+                assert wait_for(lambda: any(log["message"] == message for log in bucket))
 
-        with BackgroundJob(unit=unit, experiment=exp) as bj:
-            pause()
-            pause()
-            bj.logger.warning("test2")
-            pause()
-            pause()
-
-    assert wait_for(lambda: len(bucket) >= 2, timeout=3.0)
-    assert len(bucket) == 2
+    assert [log["message"] for log in bucket] == ["test1", "test2"]
 
 
 def test_error_in_subscribe_and_callback_is_logged() -> None:
@@ -340,7 +340,8 @@ def test_error_in_subscribe_and_callback_is_logged() -> None:
     experiment = "test_error_in_subscribe_and_callback_is_logged"
 
     with collect_all_logs_of_level("ERROR", get_unit_name(), experiment) as error_logs:
-        with TestJob(unit=get_unit_name(), experiment=experiment):
+        with TestJob(unit=get_unit_name(), experiment=experiment) as job:
+            wait_for_broker(job.sub_client)
             publish("pioreactor/testing/subscription", "test", retain=False)
             assert wait_for(lambda: len(error_logs) > 0, timeout=1.0)
 
@@ -368,13 +369,12 @@ def test_what_happens_when_an_error_occurs_in_init_but_we_catch_and_disconnect()
     def update_state(msg: MQTTMessage) -> None:
         state.append(msg.payload.decode())
 
-    subscribe_and_callback(update_state, f"pioreactor/unit/{exp}/testjob/$state")
+    with subscribe_and_callback(update_state, f"pioreactor/unit/{exp}/testjob/$state"):
+        with pytest.raises(ZeroDivisionError):
+            with TestJob(unit="unit", experiment=exp):
+                pass
+        assert wait_for(lambda: bool(state) and state[-1] == "disconnected", timeout=1.0)
 
-    with pytest.raises(ZeroDivisionError):
-        with TestJob(unit="unit", experiment=exp):
-            pass
-
-    assert wait_for(lambda: bool(state) and state[-1] == "disconnected", timeout=1.0)
     assert not is_pio_job_running("testjob")
 
 
@@ -393,13 +393,12 @@ def test_what_happens_when_an_error_occurs_in_init_but_we_dont_catch() -> None:
     def update_state(msg: MQTTMessage) -> None:
         state.append(msg.payload.decode())
 
-    subscribe_and_callback(update_state, f"pioreactor/unit/{exp}/testjob/$state")
+    with subscribe_and_callback(update_state, f"pioreactor/unit/{exp}/testjob/$state"):
+        with pytest.raises(ZeroDivisionError):
+            with TestJob(unit="unit", experiment=exp):
+                pass
+        assert wait_for(lambda: bool(state) and state[-1] == "disconnected", timeout=1.0)
 
-    with pytest.raises(ZeroDivisionError):
-        with TestJob(unit="unit", experiment=exp):
-            pass
-
-    assert wait_for(lambda: bool(state) and state[-1] == "disconnected", timeout=1.0)
     assert not is_pio_job_running("testjob")
 
 
@@ -439,6 +438,7 @@ def test_state_transition_callbacks() -> None:
         assert tj.called_on_init
         assert tj.called_on_init_to_ready
         assert tj.called_on_ready
+        wait_for_broker(tj.sub_client)
         publish(f"pioreactor/{unit}/{exp}/{tj.job_name}/$state/set", tj.SLEEPING)
         assert wait_for(lambda: tj.called_on_ready_to_sleeping, timeout=1.0)
         assert wait_for(lambda: tj.called_on_sleeping, timeout=1.0)
@@ -549,9 +549,6 @@ def test_invalid_setter_payload_does_not_mutate_setting(
     job.logger.warning.assert_called_once()
 
 
-@pytest.mark.flakey(
-    reason="pio-e3fo: Readonly-setting warning depends on asynchronous MQTT subscription and log delivery; replace sleeps with subscription/delivery synchronization."
-)
 def test_editing_readonly_attr_via_mqtt() -> None:
     class TestJob(BackgroundJob):
         job_name = "job"
@@ -565,18 +562,10 @@ def test_editing_readonly_attr_via_mqtt() -> None:
     exp = "test_editing_readonly_attr_via_mqtt"
 
     with collect_all_logs_of_level("WARNING", get_unit_name(), exp) as logs:
-        with TestJob(unit=get_unit_name(), experiment=exp):
-            publish(
-                f"pioreactor/{get_unit_name()}/{exp}/job/readonly_attr/set",
-                1.0,
-            )
-            pause()
-            pause()
-            pause()
-
-    assert wait_for(lambda: len(logs) > 0, timeout=3.0)
-    assert len(logs) > 0
-    assert any(["readonly" in log["message"] for log in logs])
+        with TestJob(unit=get_unit_name(), experiment=exp) as job:
+            wait_for_broker(job.sub_client)
+            publish(f"pioreactor/{get_unit_name()}/{exp}/job/readonly_attr/set", 1.0)
+            assert wait_for(lambda: any("readonly" in log["message"] for log in logs), timeout=3.0)
 
 
 def test_persist_in_published_settings() -> None:
@@ -607,11 +596,7 @@ def test_persist_in_published_settings() -> None:
     assert msg is not None
     assert msg.payload.decode() == "persist_this"
 
-    msg = subscribe(
-        f"pioreactor/{get_unit_name()}/{exp}/test_job/dont_persist_this",
-        timeout=0.5,
-    )
-    assert msg is None
+    assert_no_retained_message(f"pioreactor/{get_unit_name()}/{exp}/test_job/dont_persist_this")
 
 
 def test_sys_exit_does_exit() -> None:
@@ -659,8 +644,7 @@ def test_cleans_up_mqtt() -> None:
         msg = subscribe(f"pioreactor/+/{exp}/job/$state", timeout=0.5)
         assert msg is not None
 
-    msg = subscribe(f"pioreactor/+/{exp}/job/readonly_attr", timeout=0.5)
-    assert msg is None
+    assert_no_retained_message(f"pioreactor/+/{exp}/job/readonly_attr")
 
     msg = subscribe(f"pioreactor/+/{exp}/job/$state", timeout=0.5)
     assert msg is not None
@@ -902,20 +886,14 @@ def test_dodging_persists_when_second_od_reader_start_fails() -> None:
                 def action_to_do_after_od_reading(self) -> None:
                     self.logger.notice("after reading")
 
-            def wait_for(predicate, timeout=6.0) -> None:
-                deadline = time.time() + timeout
-                while time.time() < deadline:
-                    if predicate():
-                        return
-                    time.sleep(0.2)
-                raise AssertionError("predicate did not become True in time")
-
             with KeepDodging() as dodger:
                 assert not dodger.currently_dodging_od
+                wait_for_broker(dodger.sub_client)
 
                 with start_od_reading({"1": "90"}, interval=3, unit=unit, experiment=exp, fake_data=True):
-                    wait_for(lambda: dodger.currently_dodging_od)
-                    assert dodger.currently_dodging_od
+                    assert wait_for(lambda: dodger.sneak_in_timer is not None)
+                    timer = dodger.sneak_in_timer
+                    assert timer is not None and dodger.currently_dodging_od
 
                     interval_topic = f"pioreactor/{unit}/{exp}/od_reading/interval"
                     interval_msg = subscribe(interval_topic, timeout=1)
@@ -924,8 +902,9 @@ def test_dodging_persists_when_second_od_reader_start_fails() -> None:
                     with pytest.raises(JobPresentError):
                         start_od_reading({"1": "90"}, interval=3, unit=unit, experiment=exp, fake_data=True)
 
-                    time.sleep(1)
+                    wait_for_broker(dodger.sub_client)
                     assert dodger.currently_dodging_od
+                    assert dodger.sneak_in_timer is timer and timer.is_alive()
                     interval_msg = subscribe(interval_topic, timeout=1)
                     assert interval_msg is not None
 
@@ -1124,151 +1103,101 @@ def test_dodging_order(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.slow
 def test_dodging_when_od_reading_stops_first() -> None:
-    with temporary_config_section(config, "just_pause.config"):
-        with temporary_config_changes(
-            config,
-            [
-                ("just_pause.config", "post_delay_duration", "0.75"),
-                ("just_pause.config", "pre_delay_duration", "0.25"),
-                ("just_pause.config", "enable_dodging_od", "1"),
-            ],
-        ):
+    unit = get_unit_name()
+    experiment = "test_dodging_when_od_reading_stops_first"
 
-            class JustPause(BackgroundJobWithDodging):
-                job_name = "just_pause"
+    class JustPause(BackgroundJobWithDodging):
+        job_name = "just_pause"
 
-                def __init__(self) -> None:
-                    super().__init__(
-                        unit=get_unit_name(), experiment="test_dodging_when_od_reading_stops_first"
-                    )
-
-                def action_to_do_before_od_reading(self) -> None:
-                    self.logger.notice(f"   Pausing at {time.time()} 🛑")
-
-                def action_to_do_after_od_reading(self) -> None:
-                    self.logger.notice(f"   Unpausing at {time.time()} 🟢")
-
-            st = start_od_reading(
-                {"1": "90"},
-                unit=get_unit_name(),
-                experiment="test_dodging_when_od_reading_stops_first",
-                fake_data=True,
-            )
-            time.sleep(5)
-
-            with collect_all_logs_of_level(
-                "ERROR", unit=get_unit_name(), experiment="test_dodging_when_od_reading_stops_first"
-            ) as bucket:
-                with JustPause():
-                    time.sleep(5)
-                    st.clean_up()
-                    time.sleep(5)
-
-                assert len(bucket) == 0
+    with (
+        temporary_config_section(config, "just_pause.config"),
+        start_od_reading({"1": "90"}, interval=5, unit=unit, experiment=experiment, fake_data=True) as od,
+        collect_all_logs_of_level("ERROR", unit=unit, experiment=experiment) as errors,
+        JustPause(unit, experiment, enable_dodging_od=True) as job,
+    ):
+        timer = job.sneak_in_timer
+        assert timer is not None and timer.is_alive()
+        wait_for_broker(job.sub_client)
+        od.clean_up()
+        assert wait_for(lambda: not job.currently_dodging_od and job.sneak_in_timer is None)
+        assert not timer.is_alive()
+        assert job.state == job.READY
+    assert not errors
 
 
-@pytest.mark.flakey(
-    reason="pio-e3fo: Exact seven-log count depends on OD timer scheduling and MQTT delivery; drive dodging transitions explicitly."
-)
-def test_disabling_dodging() -> None:
-    exp = "test_disabling_dodging"
+def test_disabling_dodging(monkeypatch: pytest.MonkeyPatch) -> None:
+    unit = get_unit_name()
+    experiment = "test_disabling_dodging"
+    transitions: list[str] = []
 
-    with temporary_config_section(config, "just_pause.config"):
-        with temporary_config_changes(
-            config,
-            [
-                ("just_pause.config", "post_delay_duration", "0.2"),
-                ("just_pause.config", "pre_delay_duration", "0.1"),
-                ("just_pause.config", "enable_dodging_od", "1"),
-            ],
-        ):
+    class JustPause(BackgroundJobWithDodging):
+        job_name = "just_pause"
+        published_settings = {"test": {"datatype": "float", "settable": True}}
 
-            class JustPause(BackgroundJobWithDodging):
-                job_name = "just_pause"
-                published_settings = {"test": {"datatype": "float", "settable": True}}
+        def action_to_do_before_od_reading(self) -> None:
+            self.test = False
+            transitions.append("pause")
 
-                def __init__(self, enable_dodging_od) -> None:
-                    super().__init__(
-                        unit=get_unit_name(), experiment=exp, enable_dodging_od=enable_dodging_od
-                    )
+        def action_to_do_after_od_reading(self) -> None:
+            self.test = True
+            transitions.append("resume")
 
-                def action_to_do_before_od_reading(self) -> None:
-                    self.test = False
-                    self.logger.notice(f"Pausing, {self.test=}")
+        def initialize_dodging_operation(self) -> None:
+            self.test = False
+            transitions.append("dodging")
 
-                def action_to_do_after_od_reading(self) -> None:
-                    self.test = True
-                    self.logger.notice(f"Unpausing, {self.test=}")
+        def initialize_continuous_operation(self) -> None:
+            self.test = True
+            transitions.append("continuous")
 
-                def initialize_dodging_operation(self):
-                    self.test = False
-                    self.logger.info(f"initialize_dodging_operation, {self.test=}")
+    with (
+        temporary_config_section(config, "just_pause.config"),
+        start_od_reading({"1": "90"}, interval=5, unit=unit, experiment=experiment, fake_data=True),
+        JustPause(unit, experiment, enable_dodging_od=True) as job,
+    ):
+        assert set(job.published_settings) == {"test", "state", "enable_dodging_od", "currently_dodging_od"}
+        timer = job.sneak_in_timer
+        assert timer is not None and timer.is_alive()
+        # Drive the same three cycles without waiting for the next reading.
+        monkeypatch.setattr(job._event_is_dodging_od, "wait", lambda seconds: False)
+        for _ in range(3):
+            timer.function()
+        assert transitions == ["dodging"] + ["resume", "pause"] * 3
+        transitions.clear()
 
-                def initialize_continuous_operation(self):
-                    self.test = True
-                    self.logger.info(f"initialize_continuous_operation, {self.test=}")
+        job.set_enable_dodging_od(False)
+        assert job.test
+        assert not timer.is_alive()
+        assert job.sneak_in_timer is None
+        timer.function()  # A late callback from the previous timer must do nothing.
+        assert transitions == ["continuous"]
 
-            with collect_all_logs_of_level("NOTICE", unit=get_unit_name(), experiment=exp) as bucket:
-                with start_od_reading(
-                    {"1": "90"},
-                    interval=5,  # needed
-                    unit=get_unit_name(),
-                    experiment=exp,
-                    fake_data=True,
-                ):
-                    time.sleep(2)
-                    with JustPause(
-                        enable_dodging_od=config.getboolean("just_pause.config", "enable_dodging_od"),
-                    ) as jp:
-                        assert set(jp.published_settings.keys()) == set(
-                            ["test", "state", "enable_dodging_od", "currently_dodging_od"]
-                        )
-                        time.sleep(20)
-
-                        assert wait_for(lambda: len(bucket) >= 7, timeout=6.0)
-                        assert len(bucket) == 7
-
-                        jp.set_enable_dodging_od(False)
-                        assert jp.test
-                        time.sleep(20)
-
-                        jp.set_enable_dodging_od(True)
-                        assert not jp.test
-                        time.sleep(3)
+        job.set_enable_dodging_od(True)
+        assert not job.test
+        assert job.sneak_in_timer is not None and job.sneak_in_timer.is_alive()
+        job.sneak_in_timer.function()
+        assert transitions == ["continuous", "dodging", "resume", "pause"]
 
 
-@pytest.mark.flakey(
-    reason="pio-e3fo: Initialization log can arrive after subscriber teardown; assert continuous-operation callback directly."
-)
 def test_disabled_dodging_will_start_continuous_operation() -> None:
-    exp = "test_disabled_dodging_will_start_action_to_do_after_od_reading"
-    with temporary_config_section(config, "just_pause.config"):
-        with temporary_config_changes(
-            config,
-            [
-                ("just_pause.config", "post_delay_duration", "0.2"),
-                ("just_pause.config", "pre_delay_duration", "0.1"),
-                ("just_pause.config", "enable_dodging_od", "0"),
-            ],
-        ):
+    transitions: list[str] = []
 
-            class JustPause(BackgroundJobWithDodging):
-                job_name = "just_pause"
+    class JustPause(BackgroundJobWithDodging):
+        job_name = "just_pause"
 
-                def __init__(self) -> None:
-                    super().__init__(unit=get_unit_name(), experiment=exp)
+        def initialize_dodging_operation(self) -> None:
+            transitions.append("dodging")
 
-                def initialize_dodging_operation(self) -> None:
-                    self.logger.notice("NOPE")
+        def initialize_continuous_operation(self) -> None:
+            transitions.append("continuous")
 
-                def initialize_continuous_operation(self) -> None:
-                    self.logger.notice("OK")
-
-            with collect_all_logs_of_level("NOTICE", unit=get_unit_name(), experiment=exp) as bucket:
-                with JustPause():
-                    time.sleep(5)
-                assert wait_for(lambda: any("OK" in b["message"] for b in bucket), timeout=5.0)
-            assert all("NOPE" not in b["message"] for b in bucket)
+    with (
+        temporary_config_section(config, "just_pause.config"),
+        JustPause(
+            get_unit_name(), "test_disabled_dodging_will_start_continuous_operation", enable_dodging_od=False
+        ),
+    ):
+        assert transitions == ["continuous"]
 
 
 def test_subclasses_provide_a_unique_job_name_for_contrib() -> None:

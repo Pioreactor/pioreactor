@@ -1,12 +1,15 @@
 # -*- coding: utf-8 -*-
 import contextlib
 import sqlite3
+from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlparse
 
 import pytest
+from flask import Flask
 from flask import g
+from flask.testing import FlaskClient
 from msgspec import Struct
 from msgspec import to_builtins
 from pioreactor.mureq import Response
@@ -17,34 +20,39 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 SHARED_ASSETS_DIR = REPO_ROOT / "packaging" / "shared-assets"
 
 
-@pytest.fixture()
-def app():
-    app = create_app()
-    app.config.update(
-        {
-            "TESTING": True,
-        }
-    )
+@pytest.fixture(scope="module")
+def routed_app() -> Flask:
+    # Register the blueprints once. Each test still owns its context, database and client.
+    return create_app()
 
-    with app.app_context():
-        table_statements = (SHARED_ASSETS_DIR / "sql" / "create_tables.sql").read_text()
 
-        db = getattr(g, "_app_database", None)
-        if db is None:
-            db = g._app_database = sqlite3.connect(":memory:")
-            db.row_factory = _make_dicts
-            db.executescript(table_statements)  # Set up schema
-            sql_path = Path(__file__).parent / "example_data.sql"
-            with sql_path.open("rb") as f:
-                db.executescript(f.read().decode("utf8"))
-
-            db.commit()
-
-        yield app
+def app_with_database(application: Flask) -> Iterator[Flask]:
+    application.testing = True
+    with application.app_context():
+        db = g._app_database = sqlite3.connect(":memory:")
+        db.row_factory = _make_dicts
+        for path in (
+            SHARED_ASSETS_DIR / "sql" / "create_tables.sql",
+            Path(__file__).with_name("example_data.sql"),
+        ):
+            db.executescript(path.read_text(encoding="utf-8"))
+        db.commit()
+        yield application
 
 
 @pytest.fixture
-def client(app):
+def app(routed_app: Flask) -> Iterator[Flask]:
+    yield from app_with_database(routed_app)
+
+
+@pytest.fixture
+def fresh_app() -> Iterator[Flask]:
+    """Tests that register their own request hooks need a new application."""
+    yield from app_with_database(create_app())
+
+
+@pytest.fixture
+def client(app: Flask) -> FlaskClient:
     return app.test_client()
 
 

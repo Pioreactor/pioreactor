@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import contextlib
+import logging
 import re
 import sqlite3
 from collections.abc import Generator
@@ -14,11 +15,14 @@ from msgspec.json import encode
 from pioreactor import pubsub
 from pioreactor import types as pt
 from pioreactor.config import config
+from pioreactor.logging import CustomLogger
 from pioreactor.mureq import Response
 from pioreactor.pubsub import publish
 from pioreactor.structs import ODReadings
 from pioreactor.structs import RawODReading
 from pioreactor.utils.timing import to_datetime
+
+from .utils import wait_for_broker
 
 
 def clear_retained_test_messages() -> None:
@@ -27,12 +31,6 @@ def clear_retained_test_messages() -> None:
     def collect(message: pt.MQTTMessage) -> None:
         if message.retain:
             topics.append(message.topic)
-
-    def wait_for_broker(client: pubsub.Client) -> None:
-        receipt = client.publish("pytest/sync", qos=1)
-        receipt.wait_for_publish(timeout=5)
-        if not receipt.is_published():
-            raise TimeoutError("Timed out waiting for Mosquitto during test cleanup")
 
     # Mosquitto queues QoS 0 retained messages before acknowledging the next
     # publish on this connection. Wait again so deletions finish before the next test.
@@ -60,6 +58,10 @@ def clear_test_caches(storage_key: str, names: tuple[str, ...], test_name: str |
 def _clear_test_artifacts(test_name: str) -> None:
     from pioreactor.utils.job_manager import JobManager
 
+    # LED actions can borrow a job's client, and a failed dosing startup creates
+    # its own logger. Both can leave handlers bound to the previous experiment.
+    for name in ("led_intensity", "dosing_automation"):
+        CustomLogger(logging.getLogger(name), {}).clean_up()
     clear_test_caches("temporary_cache", ("pwm_dc", "led_locks", "pwm_locks", "leds"))
     clear_test_caches(
         "persistent_cache",

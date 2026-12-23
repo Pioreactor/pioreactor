@@ -2,6 +2,10 @@
 # test_timing.py
 import datetime
 import time
+from itertools import pairwise
+from queue import Queue
+from statistics import fmean
+from statistics import pstdev
 from threading import Event
 
 import pytest
@@ -71,225 +75,163 @@ def test_repeated_timer_will_not_execute_if_killed_during_run_immediately_paused
     assert c.counter == 0
 
 
+def measure_intervals(interval: float, samples: int) -> list[float]:
+    timestamps: list[float] = []
+    done = Event()
+
+    def run() -> None:
+        timestamps.append(time.perf_counter())
+        if len(timestamps) == samples + 1:
+            done.set()
+
+    timer = RepeatedTimer(interval, run).start()
+    try:
+        assert done.wait((samples + 1) * interval + 2)
+    finally:
+        timer.cancel()
+
+    return [end - start for start, end in pairwise(timestamps)]
+
+
 @pytest.mark.slow
 def test_repeated_timer_has_low_variance() -> None:
-    import time
-    import numpy as np
-
-    interval = 0.01
-    data = []
-
-    def run():
-        data.append(time.perf_counter())
-
-    t = RepeatedTimer(interval, run).start()
-    time.sleep(5)
-    t.cancel()
-
-    delta = np.diff(np.array(data))
-    mean = np.mean(delta)
-    std = np.std(delta)
-
-    assert (mean - interval) < 1e-3
-    assert std < 0.005
-
-    # try a new interval, show it has similar std.
-    interval = 4 * interval
-    data2 = []
-
-    def run2():
-        data2.append(time.perf_counter())
-
-    t = RepeatedTimer(interval, run2).start()
-    time.sleep(4 * 5)  # scale to collect similar amounts of data points
-    t.cancel()
-
-    delta = np.diff(np.array(data2))
-    mean = np.mean(delta)
-    std = np.std(delta)
-
-    assert (mean - interval) < 1e-3
-    assert std < 0.005
+    for interval in (0.01, 0.04):
+        deltas = measure_intervals(interval, 100)
+        assert abs(fmean(deltas) - interval) < 1e-3
+        assert pstdev(deltas) < 0.005
 
 
-def test_repeated_timer_has_low_variance_even_for_noisy_process() -> None:
-    import time
-    import numpy as np
+@pytest.mark.timeout(5)
+def test_repeated_timer_has_low_variance_even_for_noisy_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The test above measures OS jitter. Here, vary callback work from 10 to 50 ms
+    # and check that the timer compensates for it on every 200 ms deadline.
+    now = 0.0
+    ticks: list[float] = []
 
-    interval = 0.2
-    data = []
+    def run() -> None:
+        nonlocal now
+        ticks.append(now)
+        now += (len(ticks) % 5 + 1) * 0.01
 
-    def run():
-        data.append(time.perf_counter())
-        time.sleep(0.05 * np.random.random())
+    def wait(delay: float) -> bool:
+        nonlocal now
+        now += delay
+        return len(ticks) == 25
 
-    t = RepeatedTimer(interval, run).start()
-    time.sleep(5)
-    t.cancel()
-
-    delta = np.diff(np.array(data))
-    mean = np.mean(delta)
-    std = np.std(delta)
-
-    assert (mean - interval) < 1e-3
-    assert std < 0.005
+    timer = RepeatedTimer(0.2, run)
+    monkeypatch.setattr("pioreactor.utils.timing.perf_counter", lambda: now)
+    monkeypatch.setattr(timer.event, "wait", wait)
+    timer._target()
+    assert ticks == pytest.approx([0.2 * i for i in range(1, 26)], abs=1e-6)
 
 
 @pytest.mark.slow
 def test_repeated_timer_run_immediately_works_as_intended() -> None:
-    class Counter:
-        counter = 0
-
-        def __init__(self, run_immediately) -> None:
-            self.thread = RepeatedTimer(
-                5,
-                self.run,
-                run_immediately=run_immediately,
-            ).start()
-
-        def run(self) -> None:
-            self.counter += 1
-
-    c = Counter(run_immediately=True)
-    time.sleep(6)
-    c.thread.join()
-    assert c.counter == 2
-
-    c = Counter(run_immediately=False)
-    time.sleep(6)
-    c.thread.join()
-    assert c.counter == 1
+    for immediate in (True, False):
+        ticks: Queue[float] = Queue()
+        interval = 0.2
+        timer = RepeatedTimer(
+            interval, lambda: ticks.put(time.perf_counter()), run_immediately=immediate
+        ).start()
+        try:
+            if immediate:
+                assert ticks.get(timeout=1) - timer.start_time < interval
+            assert ticks.get(timeout=1) - timer.start_time == pytest.approx(interval, abs=0.05)
+        finally:
+            timer.cancel()
 
 
 def test_repeated_timer_run_after_works_as_intended() -> None:
-    class Counter:
-        counter = 0
-
-        def __init__(self, run_after) -> None:
-            self.thread = RepeatedTimer(5, self.run, run_immediately=True, run_after=run_after).start()
-
-        def run(self) -> None:
-            self.counter += 1
-
-    c = Counter(run_after=0)
-    time.sleep(3)
-    c.thread.join()
-    assert c.counter == 1
-
-    c = Counter(run_after=5)
-    time.sleep(3)
-    c.thread.join()
-    assert c.counter == 0
+    for delay in (0.0, 0.2):
+        ticks: Queue[float] = Queue()
+        start = time.perf_counter()
+        timer = RepeatedTimer(
+            5, lambda: ticks.put(time.perf_counter()), run_immediately=True, run_after=delay
+        ).start()
+        try:
+            assert ticks.get(timeout=1) - start == pytest.approx(delay, abs=0.05)
+        finally:
+            timer.cancel()
 
 
 def test_repeated_timer_run_immediately() -> None:
     event = Event()
-
-    def sample_function():
-        event.set()
-
-    rt = RepeatedTimer(2, sample_function, run_immediately=True)
-    rt.start()
-    assert event.wait(1)
-    rt.cancel()
+    timer = RepeatedTimer(2, event.set, run_immediately=True).start()
+    try:
+        assert event.wait(1)
+    finally:
+        timer.cancel()
 
 
 def test_repeated_timer_pause_unpause() -> None:
-    counter = [0]
-
-    def sample_function():
-        counter[0] += 1
-
-    rt = RepeatedTimer(0.5, sample_function)
-    rt.start()
-    time.sleep(1)
-    rt.pause()
-    current_count = counter[0]
-    time.sleep(1)
-    assert counter[0] == current_count
-    rt.unpause()
-    time.sleep(1)
-    assert counter[0] > current_count
-    rt.cancel()
+    tick = Event()
+    timer = RepeatedTimer(0.05, tick.set).start()
+    try:
+        assert tick.wait(1)
+        timer.pause()
+        tick.clear()
+        assert not tick.wait(0.15)
+        timer.unpause()
+        assert tick.wait(1)
+    finally:
+        timer.cancel()
 
 
 def test_repeated_timer_args_kwargs() -> None:
-    event = Event()
+    calls: Queue[tuple[str, str]] = Queue()
 
-    def sample_function(arg1, kwarg1=None):
-        assert arg1 == "test_arg"
-        assert kwarg1 == "test_kwarg"
-        event.set()
+    def sample_function(arg1: str, *, kwarg1: str) -> None:
+        calls.put((arg1, kwarg1))
 
-    rt = RepeatedTimer(1, sample_function, args=("test_arg",), kwargs={"kwarg1": "test_kwarg"})
-    rt.start()
-    assert event.wait(2)
-    rt.cancel()
+    timer = RepeatedTimer(0.05, sample_function, args=("test_arg",), kwargs={"kwarg1": "test_kwarg"}).start()
+    try:
+        assert calls.get(timeout=1) == ("test_arg", "test_kwarg")
+    finally:
+        timer.cancel()
 
 
 def test_repeated_timer_cancel() -> None:
-    counter = [0]
-
-    def sample_function():
-        counter[0] += 1
-
-    rt = RepeatedTimer(0.5, sample_function)
-    rt.start()
-    time.sleep(1)
-    rt.cancel()
-    current_count = counter[0]
-    time.sleep(1)
-    assert counter[0] == current_count
+    tick = Event()
+    timer = RepeatedTimer(0.05, tick.set).start()
+    try:
+        assert tick.wait(1)
+    finally:
+        timer.cancel()
+    assert not timer.is_alive()
+    tick.clear()
+    assert not tick.wait(0.1)
 
 
 def test_repeated_timer_interval_accuracy_single_interval() -> None:
-    event = Event()
-
-    def sample_function():
-        event.set()
-
-    start_time = time.perf_counter()
-    interval = 1
-    rt = RepeatedTimer(interval, sample_function)
-    rt.start()
-    assert event.wait(2)
-    end_time = time.perf_counter()
-    rt.cancel()
-    assert pytest.approx(end_time - start_time, rel=0.1) == interval
+    tick = Event()
+    interval = 0.5
+    start = time.perf_counter()
+    timer = RepeatedTimer(interval, tick.set).start()
+    try:
+        assert tick.wait(2)
+        assert time.perf_counter() - start == pytest.approx(interval, rel=0.1)
+    finally:
+        timer.cancel()
 
 
 def test_repeated_timer_interval_accuracy_multiple_intervals() -> None:
-    counter = [0]
-
-    def sample_function():
-        counter[0] += 1
-
-    interval = 0.5
-    rt = RepeatedTimer(interval, sample_function)
-    rt.start()
-    time.sleep(2.1)  # Let the timer run for 2.1 seconds
-    rt.cancel()
-    # The timer should have run 4 times, but since there might be a delay in execution, we check for at least 3 times
-    assert counter[0] >= 3
+    interval = 0.05
+    deltas = measure_intervals(interval, 3)
+    assert sum(deltas) == pytest.approx(3 * interval, abs=0.04)
 
 
 def test_repeated_timer_interval_accuracy_with_pause_unpause() -> None:
-    counter = {"_": 0}
-
-    def sample_function():
-        counter["_"] += 1
-
-    interval = 1.0
-    rt = RepeatedTimer(interval, sample_function, run_after=0.0)
-    rt.start()
-    time.sleep(0.05)  # offset slightly avoid race conditions
-
-    time.sleep(1.0)
-    assert counter["_"] == 1
-    rt.pause()
-    time.sleep(2.0)
-    rt.unpause()
-    time.sleep(1.0)
-    rt.cancel()
-    # The timer should have run only 2 times since we paused for 2 seconds
-    assert counter["_"] == 2
+    ticks: Queue[float] = Queue()
+    interval = 0.2
+    timer = RepeatedTimer(interval, lambda: ticks.put(time.perf_counter())).start()
+    try:
+        first = ticks.get(timeout=1)
+        timer.pause()
+        # Resume halfway between ticks. The timer must keep its original phase.
+        time.sleep(2.5 * interval)
+        assert ticks.empty()
+        timer.unpause()
+        second = ticks.get(timeout=1)
+        assert second - first == pytest.approx(3 * interval, abs=0.05)
+    finally:
+        timer.cancel()

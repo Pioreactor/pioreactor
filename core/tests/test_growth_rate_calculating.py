@@ -2,8 +2,10 @@
 import json
 import subprocess
 import sys
-import time
 from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import timedelta
+from math import exp
 from threading import Thread
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -16,18 +18,16 @@ from pioreactor.background_jobs.growth_rate_calculating import GrowthRateCalcula
 from pioreactor.config import config
 from pioreactor.config import temporary_config_changes
 from pioreactor.pubsub import collect_all_logs_of_level
+from pioreactor.pubsub import create_client
 from pioreactor.pubsub import publish
 from pioreactor.utils import local_persistent_storage
 from pioreactor.utils.job_manager import JobManager
 from pioreactor.utils.timing import to_datetime
+from pioreactor.utils.timing import to_iso_format
 from pioreactor.whoami import get_unit_name
 
 from .utils import wait_for
-
-
-def pause() -> None:
-    # to avoid race conditions when updating state
-    time.sleep(0.5)
+from .utils import wait_for_broker
 
 
 def create_od_raw_batched(channels, voltages: list[float], angles, timestamp: str) -> structs.ODReadings:
@@ -57,23 +57,18 @@ def create_encoded_od_raw_batched(channels, voltages: list[float], angles, times
     return encode(create_od_raw_batched(channels, voltages, angles, timestamp))
 
 
-def block_until_disconnected_in_background(calc: GrowthRateCalculator) -> Thread:
-    def block_without_skipping_startup_observations() -> None:
-        with patch(
-            "pioreactor.background_jobs.growth_rate_calculating.INITIAL_OD_OBSERVATIONS_TO_SKIP",
-            0,
-        ):
-            calc.block_until_disconnected()
-
-    thread = Thread(target=block_without_skipping_startup_observations, daemon=True)
-    thread.start()
-    return thread
-
-
-def stop_background_processing(calc: GrowthRateCalculator, thread: Thread) -> None:
-    calc._blocking_event.set()
-    thread.join(timeout=2.0)
-    assert not thread.is_alive()
+@contextmanager
+def process_observations(calc: GrowthRateCalculator) -> Iterator[None]:
+    wait_for_broker(calc.sub_client)
+    with patch("pioreactor.background_jobs.growth_rate_calculating.INITIAL_OD_OBSERVATIONS_TO_SKIP", 0):
+        thread = Thread(target=calc.block_until_disconnected, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            calc._blocking_event.set()
+            thread.join(timeout=2.0)
+            assert not thread.is_alive()
 
 
 class TestGrowthRateCalculating:
@@ -92,12 +87,15 @@ class TestGrowthRateCalculating:
     def test_event_stream_ignores_cleared_od_payloads(
         self, use_fused_od: bool, initial_observations_to_skip: int
     ) -> None:
-        with patch(
-            "pioreactor.background_jobs.growth_rate_calculating._should_use_fused_od",
-            return_value=use_fused_od,
-        ), patch(
-            "pioreactor.background_jobs.growth_rate_calculating.INITIAL_OD_OBSERVATIONS_TO_SKIP",
-            initial_observations_to_skip,
+        with (
+            patch(
+                "pioreactor.background_jobs.growth_rate_calculating._should_use_fused_od",
+                return_value=use_fused_od,
+            ),
+            patch(
+                "pioreactor.background_jobs.growth_rate_calculating.INITIAL_OD_OBSERVATIONS_TO_SKIP",
+                initial_observations_to_skip,
+            ),
         ):
             with GrowthRateCalculator(
                 unit=get_unit_name(), experiment="test_event_stream_ignores_cleared_od_payloads"
@@ -195,9 +193,6 @@ import pioreactor.background_jobs.growth_rate_calculating
                     experiment="test_invalid_required_configuration_fails_before_startup",
                 )
 
-    @pytest.mark.flakey(
-        reason="pio-e3fo: Growth-rate restart relies on asynchronous MQTT observations reaching the processing thread before shutdown; synchronize each processed observation."
-    )
     def test_restart(self) -> None:
         unit = get_unit_name()
         experiment = "test_restart"
@@ -213,92 +208,35 @@ import pioreactor.background_jobs.growth_rate_calculating
             with local_persistent_storage("od_normalization_mean") as cache:
                 cache[experiment] = json.dumps({"1": 1.15, "2": 0.93})
 
-            with GrowthRateCalculator(unit=unit, experiment=experiment) as calc1:
-                processing_thread = block_until_disconnected_in_background(calc1)
-                pause()
+            def send_reading(second: int, voltages: list[float]) -> None:
+                publish(
+                    f"pioreactor/{unit}/{experiment}/od_reading/ods",
+                    create_encoded_od_raw_batched(
+                        ["1", "2"], voltages, ["90", "135"], f"2010-01-01T12:00:{second}.000Z"
+                    ),
+                )
 
-                publish(
-                    f"pioreactor/{unit}/{experiment}/od_reading/ods",
-                    create_encoded_od_raw_batched(
-                        ["1", "2"],
-                        [1.151, 0.931],
-                        ["90", "135"],
-                        timestamp="2010-01-01T12:00:20.000Z",
-                    ),
+            with GrowthRateCalculator(unit=unit, experiment=experiment) as calc1, process_observations(calc1):
+                send_reading(20, [1.151, 0.931])
+                assert wait_for(lambda: calc1.ekf is not None)
+                send_reading(25, [1.152, 0.932])
+                send_reading(30, [1.153, 0.933])
+                send_reading(35, [1.154, 0.934])
+                send_reading(40, [1.155, 0.935])
+                send_reading(45, [1.156, 0.936])
+                assert wait_for(
+                    lambda: calc1.growth_rate is not None
+                    and calc1.growth_rate.timestamp == to_datetime("2010-01-01T12:00:45.000Z")
                 )
-                assert wait_for(lambda: calc1.ekf is not None, timeout=5.0)
-                publish(
-                    f"pioreactor/{unit}/{experiment}/od_reading/ods",
-                    create_encoded_od_raw_batched(
-                        ["1", "2"],
-                        [1.152, 0.932],
-                        ["90", "135"],
-                        timestamp="2010-01-01T12:00:25.000Z",
-                    ),
-                )
-                publish(
-                    f"pioreactor/{unit}/{experiment}/od_reading/ods",
-                    create_encoded_od_raw_batched(
-                        ["1", "2"],
-                        [1.153, 0.933],
-                        ["90", "135"],
-                        timestamp="2010-01-01T12:00:30.000Z",
-                    ),
-                )
-                publish(
-                    f"pioreactor/{unit}/{experiment}/od_reading/ods",
-                    create_encoded_od_raw_batched(
-                        ["1", "2"],
-                        [1.154, 0.934],
-                        ["90", "135"],
-                        timestamp="2010-01-01T12:00:35.000Z",
-                    ),
-                )
-                publish(
-                    f"pioreactor/{unit}/{experiment}/od_reading/ods",
-                    create_encoded_od_raw_batched(
-                        ["1", "2"],
-                        [1.155, 0.935],
-                        ["90", "135"],
-                        timestamp="2010-01-01T12:00:35.000Z",
-                    ),
-                )
-                publish(
-                    f"pioreactor/{unit}/{experiment}/od_reading/ods",
-                    create_encoded_od_raw_batched(
-                        ["1", "2"],
-                        [1.156, 0.936],
-                        ["90", "135"],
-                        timestamp="2010-01-01T12:00:35.000Z",
-                    ),
-                )
-                assert wait_for(lambda: calc1.growth_rate is not None, timeout=10.0)
-                stop_background_processing(calc1, processing_thread)
 
-            with GrowthRateCalculator(unit=unit, experiment=experiment) as calc2:
-                processing_thread = block_until_disconnected_in_background(calc2)
-                pause()
-                publish(
-                    f"pioreactor/{unit}/{experiment}/od_reading/ods",
-                    create_encoded_od_raw_batched(
-                        ["1", "2"],
-                        [1.154, 0.934],
-                        ["90", "135"],
-                        timestamp="2010-01-01T12:00:35.000Z",
-                    ),
+            with GrowthRateCalculator(unit=unit, experiment=experiment) as calc2, process_observations(calc2):
+                send_reading(50, [1.154, 0.934])
+                assert wait_for(lambda: calc2.ekf is not None)
+                send_reading(55, [1.155, 0.935])
+                assert wait_for(
+                    lambda: calc2.growth_rate is not None
+                    and calc2.growth_rate.timestamp == to_datetime("2010-01-01T12:00:55.000Z")
                 )
-                assert wait_for(lambda: calc2.ekf is not None, timeout=5.0)
-                publish(
-                    f"pioreactor/{unit}/{experiment}/od_reading/ods",
-                    create_encoded_od_raw_batched(
-                        ["1", "2"],
-                        [1.155, 0.935],
-                        ["90", "135"],
-                        timestamp="2010-01-01T12:00:40.000Z",
-                    ),
-                )
-                assert wait_for(lambda: calc2.growth_rate is not None, timeout=3.0)
-                stop_background_processing(calc2, processing_thread)
 
     def test_scaling_works(self) -> None:
         experiment = "test_scaling_works"
@@ -328,100 +266,39 @@ import pioreactor.background_jobs.growth_rate_calculating
             with local_persistent_storage("od_normalization_mean") as cache:
                 cache[experiment] = json.dumps({"1": 0.5})
 
-            with GrowthRateCalculator(unit=unit, experiment=experiment) as calc:
-                processing_thread = block_until_disconnected_in_background(calc)
+            with GrowthRateCalculator(unit=unit, experiment=experiment) as calc, process_observations(calc):
+                topic = f"pioreactor/{unit}/{experiment}/od_reading/ods"
+                for second, voltage in [(40, 0.51), (45, 0.51), (50, 0.52), (55, 0.52)]:
+                    timestamp = f"2010-01-01T12:00:{second}.000Z"
+                    publish(topic, create_encoded_od_raw_batched(["1"], [voltage], ["90"], timestamp))
 
-                first_od_payload = create_encoded_od_raw_batched(
-                    ["1"],
-                    [0.51],
-                    ["90"],
-                    timestamp="2010-01-01T12:00:40.000Z",
+                assert wait_for(
+                    lambda: calc.growth_rate is not None
+                    and calc.growth_rate.timestamp == to_datetime(timestamp)
                 )
-
-                for _ in range(10):
-                    publish(
-                        f"pioreactor/{unit}/{experiment}/od_reading/ods",
-                        first_od_payload,
-                    )
-                    if wait_for(lambda: calc.ekf is not None, timeout=1.0):
-                        break
-
-                assert wait_for(lambda: calc.ekf is not None, timeout=5.0)
 
                 publish(
-                    f"pioreactor/{unit}/{experiment}/od_reading/ods",
-                    create_encoded_od_raw_batched(
-                        ["1"],
-                        [0.51],
-                        ["90"],
-                        timestamp="2010-01-01T12:00:45.000Z",
+                    f"pioreactor/{unit}/{experiment}/events/dosing",
+                    encode(
+                        structs.DosingEvent(
+                            volume_change=1.0,
+                            event="add_media",
+                            source_of_event="algo",
+                            timestamp=to_datetime("2010-01-01T12:01:55.000Z"),
+                        )
                     ),
                 )
-                pause()
+                assert wait_for(lambda: calc._post_dose_observations_remaining == 2)
 
-                publish(
-                    f"pioreactor/{unit}/{experiment}/od_reading/ods",
-                    create_encoded_od_raw_batched(
-                        ["1"],
-                        [0.52],
-                        ["90"],
-                        timestamp="2010-01-01T12:00:50.000Z",
-                    ),
-                )
-                pause()
-                publish(
-                    f"pioreactor/{unit}/{experiment}/od_reading/ods",
-                    create_encoded_od_raw_batched(
-                        ["1"],
-                        [0.52],
-                        ["90"],
-                        timestamp="2010-01-01T12:00:55.000Z",
-                    ),
-                )
-                pause()
-
-                dosing_event_payload = encode(
-                    structs.DosingEvent(
-                        volume_change=1.0,
-                        event="add_media",
-                        source_of_event="algo",
-                        timestamp=to_datetime("2010-01-01T12:01:55.000Z"),
-                    )
-                )
-
-                for _ in range(3):
-                    publish(
-                        f"pioreactor/{unit}/{experiment}/events/dosing",
-                        dosing_event_payload,
-                    )
-                    if wait_for(lambda: calc._post_dose_observations_remaining > 0, timeout=2.0):
-                        break
-
-                assert calc._post_dose_observations_remaining > 0
-
-                for i in range(10):
-                    post_dose_od_payload = create_encoded_od_raw_batched(
-                        ["1"],
-                        [0.40],
-                        ["90"],
-                        timestamp=f"2010-01-01T12:02:{i:02d}.000Z",
-                    )
-                    publish(
-                        f"pioreactor/{unit}/{experiment}/od_reading/ods",
-                        post_dose_od_payload,
-                    )
-                    if wait_for(lambda: calc._post_dose_observations_remaining == 0, timeout=5.0):
-                        break
-
-                assert calc._post_dose_observations_remaining == 0
-                stop_background_processing(calc, processing_thread)
+                # The first observation leaves one remaining. Waiting for zero here
+                # would spend the full timeout before sending the second observation.
+                for i in range(2):
+                    timestamp = f"2010-01-01T12:02:{i:02d}.000Z"
+                    publish(topic, create_encoded_od_raw_batched(["1"], [0.40], ["90"], timestamp))
+                    assert wait_for(lambda: calc._post_dose_observations_remaining == 1 - i)
 
     @pytest.mark.slow
     def test_90_angle(self) -> None:
-        import json
-        import numpy as np
-        from pioreactor.utils.timing import RepeatedTimer
-
         unit = get_unit_name()
         experiment = "test_90_angle"
         seconds_between_readings = 5.0
@@ -437,43 +314,28 @@ import pioreactor.background_jobs.growth_rate_calculating
             with local_persistent_storage("od_normalization_mean") as cache:
                 cache[experiment] = json.dumps({"1": 0.1})
 
-            class Mock90ODReadings:
-                growth_rate = 0.025
-                od_reading = 1.0
-
-                def __call__(self):
-                    self.od_reading *= np.exp(self.growth_rate / 60 / 60 * seconds_between_readings)
-
-                    voltage = 0.1 * self.od_reading
-                    payload = {
-                        "ods": {
-                            "1": {
-                                "od": voltage,
-                                "angle": "90",
-                                "timestamp": "2021-06-06T15:08:12.081153Z",
-                                "channel": "1",
-                                "calibrated": 0,
-                                "ir_led_intensity": 80,
-                            }
-                        },
-                        "timestamp": "2021-06-06T15:08:12.081153Z",
-                    }
-                    publish(
+            # Replay the same 1,400 samples without pacing them on a wall-clock timer.
+            with (
+                GrowthRateCalculator(unit=unit, experiment=experiment) as calc,
+                process_observations(calc),
+                create_client() as publisher,
+            ):
+                start = to_datetime("2021-06-06T15:08:12.081Z")
+                for sample in range(1, 1401):
+                    seconds = sample * seconds_between_readings
+                    timestamp = start + timedelta(seconds=seconds)
+                    voltage = 0.1 * exp(0.025 * seconds / 3600)
+                    publisher.publish(
                         f"pioreactor/{unit}/{experiment}/od_reading/ods",
-                        json.dumps(payload),
+                        create_encoded_od_raw_batched(["1"], [voltage], ["90"], to_iso_format(timestamp)),
                     )
 
-            thread = RepeatedTimer(0.025, Mock90ODReadings()).start()
-
-            with GrowthRateCalculator(unit=unit, experiment=experiment) as calc:
-                processing_thread = block_until_disconnected_in_background(calc)
-
-                time.sleep(35)
-
+                assert wait_for(
+                    lambda: calc.growth_rate is not None and calc.growth_rate.timestamp == timestamp,
+                    timeout=15,
+                )
+                assert calc.ekf is not None
                 assert calc.ekf.state_[1] > 0
-                stop_background_processing(calc, processing_thread)
-
-            thread.cancel()
 
     def test_observation_order_is_preserved_in_job(self) -> None:
         unit = get_unit_name()

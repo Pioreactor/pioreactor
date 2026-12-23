@@ -6,7 +6,6 @@ from datetime import timezone
 from queue import Queue
 from threading import Event
 from threading import RLock
-from threading import Timer
 from types import SimpleNamespace
 from typing import Any
 from typing import Callable
@@ -39,8 +38,11 @@ from pioreactor.utils import SummableDict
 from pioreactor.utils.timing import current_utc_datetime
 from pioreactor.utils.timing import RepeatedTimer
 from pioreactor.whoami import get_unit_name
+from tests.utils import assert_no_retained_message
 from tests.utils import dosing_events_to_bioreactor_projector
 from tests.utils import FakeMQTTClient
+from tests.utils import wait_for
+from tests.utils import wait_for_broker
 
 
 def close(x: float, y: float) -> bool:
@@ -50,21 +52,10 @@ def close(x: float, y: float) -> bool:
 unit = get_unit_name()
 
 
-def pause(n=1) -> None:
-    # to avoid race conditions when updating state
-    time.sleep(n * 0.5)
-
-
-def wait_for(predicate: Callable[[], bool], timeout: float = 5.0, check_interval: float = 0.01) -> bool:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            if predicate():
-                return True
-        except Exception:
-            pass
-        time.sleep(check_interval)
-    return False
+def wait_for_automation_idle(job: DosingAutomationJob) -> None:
+    # Let the MQTT callback finish scheduling any work before checking the runner.
+    wait_for_broker(job.sub_client)
+    assert wait_for(lambda: job._automation_runner is None)
 
 
 def cancel_run_thread(job: Any) -> None:
@@ -198,7 +189,7 @@ def test_waste_exchanging_automations_require_waste_pwm_channel() -> None:
 def test_silent_automation_updates_cached_readings_without_dosing() -> None:
     experiment = "test_silent_automation"
     with Silent(exchange_volume_ml=None, duration=60, unit=unit, experiment=experiment) as algo:
-        pause()
+        wait_for_broker(algo.sub_client)
         pubsub.publish(
             f"pioreactor/{unit}/{experiment}/od_reading/ods",
             encode(
@@ -224,7 +215,7 @@ def test_silent_automation_updates_cached_readings_without_dosing() -> None:
             f"pioreactor/{unit}/{experiment}/growth_rate_calculating/od_filtered",
             encode(structs.ODFiltered(od_filtered=1.0, timestamp=current_utc_datetime())),
         )
-        pause()
+        assert wait_for(lambda: algo.latest_normalized_od == 1.0)
         assert algo.run() is None
         assert algo.latest_normalized_od == 1.0
         assert algo.latest_growth_rate == 0.01
@@ -255,7 +246,7 @@ def test_silent_automation_updates_cached_readings_without_dosing() -> None:
             f"pioreactor/{unit}/{experiment}/growth_rate_calculating/od_filtered",
             encode(structs.ODFiltered(od_filtered=1.1, timestamp=current_utc_datetime())),
         )
-        pause()
+        assert wait_for(lambda: algo.latest_normalized_od == 1.1)
         assert algo.run() is None
         assert algo.latest_normalized_od == 1.1
         assert algo.previous_normalized_od == 1.0
@@ -268,7 +259,10 @@ def test_silent_automation_updates_cached_readings_without_dosing() -> None:
 
 
 @pytest.mark.slow
-def test_turbidostat_doses_when_normalized_od_reaches_or_exceeds_target(monkeypatch) -> None:
+@pytest.mark.usefixtures("fast_dosing_timers")
+def test_turbidostat_doses_when_normalized_od_reaches_or_exceeds_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     experiment = "test_turbidostat_automation"
     target_biomass = 1.0
     monkeypatch.setattr("pioreactor.automations.dosing.turbidostat.SETTLING_TIME_SECONDS", 0)
@@ -282,6 +276,7 @@ def test_turbidostat_doses_when_normalized_od_reaches_or_exceeds_target(monkeypa
         experiment=experiment,
         skip_first_run=True,
     ) as algo:
+        wait_for_broker(algo.sub_client)
         pubsub.publish(
             f"pioreactor/{unit}/{experiment}/od_reading/ods",
             encode(
@@ -307,8 +302,9 @@ def test_turbidostat_doses_when_normalized_od_reaches_or_exceeds_target(monkeypa
             f"pioreactor/{unit}/{experiment}/growth_rate_calculating/od_filtered",
             encode(structs.ODFiltered(od_filtered=0.98, timestamp=current_utc_datetime())),
         )
-        pause()
+        assert wait_for(lambda: algo.latest_normalized_od == 0.98)
 
+        previous_event = algo.latest_event
         pubsub.publish(
             f"pioreactor/{unit}/{experiment}/od_reading/ods",
             encode(
@@ -334,13 +330,13 @@ def test_turbidostat_doses_when_normalized_od_reaches_or_exceeds_target(monkeypa
             f"pioreactor/{unit}/{experiment}/growth_rate_calculating/od_filtered",
             encode(structs.ODFiltered(od_filtered=1.0, timestamp=current_utc_datetime())),
         )
-        previous_event = algo.latest_event
         assert wait_for(
             lambda: isinstance(algo.latest_event, events.DilutionEvent)
             and algo.latest_event is not previous_event,
             timeout=5.0,
         )
 
+        previous_event = algo.latest_event
         pubsub.publish(
             f"pioreactor/{unit}/{experiment}/od_reading/ods",
             encode(
@@ -366,7 +362,6 @@ def test_turbidostat_doses_when_normalized_od_reaches_or_exceeds_target(monkeypa
             f"pioreactor/{unit}/{experiment}/growth_rate_calculating/od_filtered",
             encode(structs.ODFiltered(od_filtered=1.01, timestamp=current_utc_datetime())),
         )
-        previous_event = algo.latest_event
         assert wait_for(
             lambda: isinstance(algo.latest_event, events.DilutionEvent)
             and algo.latest_event is not previous_event,
@@ -398,9 +393,7 @@ def test_turbidostat_doses_when_normalized_od_reaches_or_exceeds_target(monkeypa
             f"pioreactor/{unit}/{experiment}/growth_rate_calculating/od_filtered",
             encode(structs.ODFiltered(od_filtered=0.99, timestamp=current_utc_datetime())),
         )
-        previous_event = algo.latest_event
-        pause()
-        assert algo.latest_event is None
+        assert wait_for(lambda: algo.latest_normalized_od == 0.99 and algo.latest_event is None)
 
 
 @pytest.mark.parametrize(
@@ -433,6 +426,7 @@ def test_turbidostat_triggers_at_threshold_boundary_for_biomass_signal(
         experiment=experiment,
         skip_first_run=True,
     ) as algo:
+        wait_for_broker(algo.sub_client)
         monkeypatch.setattr(
             algo,
             "execute_io_action",
@@ -445,7 +439,7 @@ def test_turbidostat_triggers_at_threshold_boundary_for_biomass_signal(
             normalized_od=below_threshold,
             od_fused=below_threshold,
         )
-        pause()
+        assert wait_for(lambda: algo._latest_run_at is not None)
         assert not isinstance(algo.latest_event, events.DilutionEvent)
 
         publish_turbidostat_observations(
@@ -522,6 +516,7 @@ def test_turbidostat_ignores_unselected_biomass_signal_updates(monkeypatch) -> N
         unit=unit,
         experiment=experiment,
     ) as algo:
+        wait_for_broker(algo.sub_client)
         monkeypatch.setattr(
             algo,
             "execute_io_action",
@@ -551,7 +546,8 @@ def test_turbidostat_ignores_unselected_biomass_signal_updates(monkeypatch) -> N
             ),
         )
 
-        pause()
+        assert wait_for(lambda: algo.latest_od_fused == 2.0 and algo.latest_od == {"2": 2.0})
+        wait_for_automation_idle(algo)
         assert doses == []
         assert algo.latest_event is None
 
@@ -576,6 +572,7 @@ def test_turbidostat_switches_selected_biomass_signal_over_mqtt(monkeypatch) -> 
         unit=unit,
         experiment=experiment,
     ) as algo:
+        wait_for_broker(algo.sub_client)
         monkeypatch.setattr(
             algo,
             "execute_io_action",
@@ -590,7 +587,8 @@ def test_turbidostat_switches_selected_biomass_signal_over_mqtt(monkeypatch) -> 
             f"pioreactor/{unit}/{experiment}/growth_rate_calculating/od_filtered",
             encode(structs.ODFiltered(od_filtered=1.2, timestamp=current_utc_datetime())),
         )
-        pause()
+        assert wait_for(lambda: algo.latest_normalized_od == 1.2)
+        wait_for_automation_idle(algo)
         assert doses == []
 
         pubsub.publish(
@@ -618,6 +616,7 @@ def test_turbidostat_empty_selected_biomass_payload_does_not_trigger(monkeypatch
         unit=unit,
         experiment=experiment,
     ) as algo:
+        wait_for_broker(algo.sub_client)
         monkeypatch.setattr(
             algo,
             "execute_io_action",
@@ -629,10 +628,12 @@ def test_turbidostat_empty_selected_biomass_payload_does_not_trigger(monkeypatch
             f"pioreactor/{unit}/{experiment}/growth_rate_calculating/od_filtered",
             encode(structs.ODFiltered(od_filtered=0.9, timestamp=current_utc_datetime())),
         )
-        pause()
+        assert wait_for(lambda: algo._latest_run_at is not None)
+        first_run = algo._latest_run_at
 
-        pubsub.publish(f"pioreactor/{unit}/{experiment}/growth_rate_calculating/od_filtered", None)
-        pause()
+        pubsub.publish(f"pioreactor/{unit}/{experiment}/growth_rate_calculating/od_filtered", None, qos=1)
+        wait_for_automation_idle(algo)
+        assert algo._latest_run_at is first_run
         assert doses == []
         assert algo.latest_event is None
 
@@ -659,6 +660,7 @@ def test_turbidostat_coalesces_rapid_updates_while_dosing(monkeypatch) -> None:
         unit=unit,
         experiment=experiment,
     ) as algo:
+        wait_for_broker(algo.sub_client)
         monkeypatch.setattr(algo, "execute_io_action", fake_execute_io_action)
 
         pubsub.publish(
@@ -673,12 +675,14 @@ def test_turbidostat_coalesces_rapid_updates_while_dosing(monkeypatch) -> None:
                 encode(structs.ODFiltered(od_filtered=value, timestamp=current_utc_datetime())),
             )
 
-        pause()
-        assert len(doses) == 1
+        try:
+            assert wait_for(lambda: algo.latest_normalized_od == 1.4)
+            wait_for_broker(algo.sub_client)
+            assert len(doses) == 1
+        finally:
+            release_dose.set()
 
-        release_dose.set()
-        assert wait_for(lambda: len(doses) == 2, timeout=5.0)
-        pause()
+        wait_for_automation_idle(algo)
         assert len(doses) == 2
         assert isinstance(algo.latest_event, events.DilutionEvent)
 
@@ -699,6 +703,7 @@ def test_turbidostat_biomass_update_while_sleeping_does_not_dose_until_fresh_rea
         unit=unit,
         experiment=experiment,
     ) as algo:
+        wait_for_broker(algo.sub_client)
         monkeypatch.setattr(
             algo,
             "execute_io_action",
@@ -711,12 +716,13 @@ def test_turbidostat_biomass_update_while_sleeping_does_not_dose_until_fresh_rea
             f"pioreactor/{unit}/{experiment}/growth_rate_calculating/od_filtered",
             encode(structs.ODFiltered(od_filtered=1.1, timestamp=current_utc_datetime())),
         )
-        pause()
+        assert wait_for(lambda: algo.latest_normalized_od == 1.1)
+        wait_for_automation_idle(algo)
         assert doses == []
         assert algo.latest_event is None
 
         algo.set_state(algo.READY)
-        pause()
+        wait_for_automation_idle(algo)
         assert doses == []
 
         pubsub.publish(
@@ -741,6 +747,7 @@ def test_turbidostat_waits_for_settling_time_before_retriggering(monkeypatch) ->
         unit=unit,
         experiment=experiment,
     ) as algo:
+        wait_for_broker(algo.sub_client)
         monkeypatch.setattr(
             algo,
             "execute_io_action",
@@ -754,7 +761,8 @@ def test_turbidostat_waits_for_settling_time_before_retriggering(monkeypatch) ->
             normalized_od=1.1,
             od_fused=0.2,
         )
-        assert wait_for(lambda: len(doses) == 1, timeout=5.0)
+        assert wait_for(lambda: isinstance(algo.latest_event, events.DilutionEvent))
+        assert len(doses) == 1
 
         publish_turbidostat_observations(
             experiment=experiment,
@@ -762,7 +770,8 @@ def test_turbidostat_waits_for_settling_time_before_retriggering(monkeypatch) ->
             normalized_od=1.2,
             od_fused=0.21,
         )
-        pause()
+        assert wait_for(lambda: algo.latest_normalized_od == 1.2)
+        wait_for_automation_idle(algo)
         assert len(doses) == 1
 
         algo._settling_until = current_utc_datetime() - timedelta(seconds=1)
@@ -795,7 +804,8 @@ def test_turbidostat_ignores_retained_biomass_signal(monkeypatch) -> None:
         unit=unit,
         experiment=experiment,
     ) as algo:
-        pause()
+        assert wait_for(lambda: algo.latest_normalized_od == 1.1)
+        wait_for_automation_idle(algo)
         assert algo.latest_event is None
 
     pubsub.publish(topic, None, retain=True)
@@ -977,7 +987,8 @@ def test_turbidostat_allows_target_biomass_changes() -> None:
 
 
 @pytest.mark.slow
-def test_turbidostat_doses_when_raw_od_reaches_or_exceeds_target(monkeypatch) -> None:
+@pytest.mark.usefixtures("fast_dosing_timers")
+def test_turbidostat_doses_when_raw_od_reaches_or_exceeds_target(monkeypatch: pytest.MonkeyPatch) -> None:
     experiment = "test_turbidostat_targeting_od"
     monkeypatch.setattr("pioreactor.automations.dosing.turbidostat.SETTLING_TIME_SECONDS", 0)
 
@@ -991,6 +1002,7 @@ def test_turbidostat_doses_when_raw_od_reaches_or_exceeds_target(monkeypatch) ->
         experiment=experiment,
         skip_first_run=True,
     ) as algo:
+        wait_for_broker(algo.sub_client)
         assert algo.target_biomass == target_biomass
         pubsub.publish(
             f"pioreactor/{unit}/{experiment}/od_reading/ods",
@@ -1009,8 +1021,9 @@ def test_turbidostat_doses_when_raw_od_reaches_or_exceeds_target(monkeypatch) ->
                 )
             ),
         )
-        pause()
+        assert wait_for(lambda: algo.latest_od == {"2": 0.05})
 
+        previous_event = algo.latest_event
         pubsub.publish(
             f"pioreactor/{unit}/{experiment}/od_reading/ods",
             encode(
@@ -1028,13 +1041,13 @@ def test_turbidostat_doses_when_raw_od_reaches_or_exceeds_target(monkeypatch) ->
                 )
             ),
         )
-        previous_event = algo.latest_event
         assert wait_for(
             lambda: isinstance(algo.latest_event, events.DilutionEvent)
             and algo.latest_event is not previous_event,
             timeout=5.0,
         )
 
+        previous_event = algo.latest_event
         pubsub.publish(
             f"pioreactor/{unit}/{experiment}/od_reading/ods",
             encode(
@@ -1052,7 +1065,6 @@ def test_turbidostat_doses_when_raw_od_reaches_or_exceeds_target(monkeypatch) ->
                 )
             ),
         )
-        previous_event = algo.latest_event
         assert wait_for(
             lambda: isinstance(algo.latest_event, events.DilutionEvent)
             and algo.latest_event is not previous_event,
@@ -1076,12 +1088,11 @@ def test_turbidostat_doses_when_raw_od_reaches_or_exceeds_target(monkeypatch) ->
                 )
             ),
         )
-        previous_event = algo.latest_event
-        pause()
-        assert algo.latest_event is None
+        assert wait_for(lambda: algo.latest_od == {"2": 0.1} and algo.latest_event is None)
 
 
 @pytest.mark.slow
+@pytest.mark.usefixtures("fast_dosing_timers")
 def test_pid_morbidostat_adds_alt_media_when_od_is_near_target_and_growth_rate_is_low() -> None:
     experiment = "test_pid_morbidostat_automation"
     target_growth_rate = 0.09
@@ -1093,6 +1104,7 @@ def test_pid_morbidostat_adds_alt_media_when_od_is_near_target_and_growth_rate_i
         unit=unit,
         experiment=experiment,
     ) as algo:
+        wait_for_broker(algo.sub_client)
         pubsub.publish(
             f"pioreactor/{unit}/{experiment}/growth_rate_calculating/growth_rate",
             encode(structs.GrowthRate(growth_rate=0.08, timestamp=current_utc_datetime())),
@@ -1101,7 +1113,7 @@ def test_pid_morbidostat_adds_alt_media_when_od_is_near_target_and_growth_rate_i
             f"pioreactor/{unit}/{experiment}/growth_rate_calculating/od_filtered",
             encode(structs.ODFiltered(od_filtered=0.5, timestamp=current_utc_datetime())),
         )
-        pause()
+        assert wait_for(lambda: algo.latest_normalized_od == 0.5 and algo.latest_growth_rate == 0.08)
         assert isinstance(algo.run(), events.NoEvent)
         pubsub.publish(
             f"pioreactor/{unit}/{experiment}/growth_rate_calculating/growth_rate",
@@ -1111,7 +1123,7 @@ def test_pid_morbidostat_adds_alt_media_when_od_is_near_target_and_growth_rate_i
             f"pioreactor/{unit}/{experiment}/growth_rate_calculating/od_filtered",
             encode(structs.ODFiltered(od_filtered=0.95, timestamp=current_utc_datetime())),
         )
-        pause()
+        assert wait_for(lambda: algo.latest_normalized_od == 0.95 and algo.latest_growth_rate == 0.08)
         assert isinstance(algo.run(), events.AddAltMediaEvent)
         pubsub.publish(
             f"pioreactor/{unit}/{experiment}/growth_rate_calculating/growth_rate",
@@ -1121,7 +1133,7 @@ def test_pid_morbidostat_adds_alt_media_when_od_is_near_target_and_growth_rate_i
             f"pioreactor/{unit}/{experiment}/growth_rate_calculating/od_filtered",
             encode(structs.ODFiltered(od_filtered=0.95, timestamp=current_utc_datetime())),
         )
-        pause()
+        assert wait_for(lambda: algo.latest_normalized_od == 0.95 and algo.latest_growth_rate == 0.07)
         assert isinstance(algo.run(), events.AddAltMediaEvent)
         pubsub.publish(
             f"pioreactor/{unit}/{experiment}/growth_rate_calculating/growth_rate",
@@ -1131,7 +1143,7 @@ def test_pid_morbidostat_adds_alt_media_when_od_is_near_target_and_growth_rate_i
             f"pioreactor/{unit}/{experiment}/growth_rate_calculating/od_filtered",
             encode(structs.ODFiltered(od_filtered=0.95, timestamp=current_utc_datetime())),
         )
-        pause()
+        assert wait_for(lambda: algo.latest_normalized_od == 0.95 and algo.latest_growth_rate == 0.065)
         assert isinstance(algo.run(), events.AddAltMediaEvent)
 
 
@@ -1146,15 +1158,13 @@ def test_pid_morbidostat_updates_target_growth_rate_over_mqtt() -> None:
         experiment=experiment,
     )
     assert algo.target_growth_rate == target_growth_rate
-    pause()
+    wait_for_broker(algo.sub_client)
     new_target = 0.07
     pubsub.publish(
         f"pioreactor/{unit}/{experiment}/dosing_automation/target_growth_rate/set",
         new_target,
     )
-    pause()
-    assert algo.target_growth_rate == new_target
-    assert algo.pid.setpoint == new_target
+    assert wait_for(lambda: algo.target_growth_rate == new_target and algo.pid.setpoint == new_target)
     algo.clean_up()
 
 
@@ -1172,6 +1182,7 @@ def test_turbidostat_updates_exchange_volume_and_target_biomass_over_mqtt() -> N
         skip_first_run=True,
     )
     assert algo.exchange_volume_ml == og_volume
+    wait_for_broker(algo.sub_client)
 
     pubsub.publish(
         f"pioreactor/{unit}/{experiment}/growth_rate_calculating/growth_rate",
@@ -1181,11 +1192,11 @@ def test_turbidostat_updates_exchange_volume_and_target_biomass_over_mqtt() -> N
         f"pioreactor/{unit}/{experiment}/growth_rate_calculating/od_filtered",
         encode(structs.ODFiltered(od_filtered=1.0, timestamp=current_utc_datetime())),
     )
-    pause()
+    assert wait_for(lambda: algo.latest_normalized_od == 1.0 and algo.latest_growth_rate == 0.05)
     algo.run()
 
     pubsub.publish(f"pioreactor/{unit}/{experiment}/dosing_automation/exchange_volume_ml/set", 1.0)
-    pause()
+    assert wait_for(lambda: algo.exchange_volume_ml == 1.0)
 
     pubsub.publish(
         f"pioreactor/{unit}/{experiment}/growth_rate_calculating/growth_rate",
@@ -1204,14 +1215,10 @@ def test_turbidostat_updates_exchange_volume_and_target_biomass_over_mqtt() -> N
         f"pioreactor/{unit}/{experiment}/dosing_automation/target_biomass/set",
         new_target_biomass,
     )
-    pause()
-    assert algo.target_biomass == new_target_biomass
+    assert wait_for(lambda: algo.target_biomass == new_target_biomass)
     algo.clean_up()
 
 
-@pytest.mark.flakey(
-    reason="pio-e3fo: Unknown-setting warning races with MQTT listener startup and log delivery; invoke setting callback directly."
-)
 def test_changing_parameters_over_mqtt_with_unknown_parameter() -> None:
     experiment = "test_changing_parameters_over_mqtt_with_unknown_parameter"
     with pubsub.collect_all_logs_of_level("DEBUG", unit, experiment) as bucket:
@@ -1221,11 +1228,11 @@ def test_changing_parameters_over_mqtt_with_unknown_parameter() -> None:
             duration=60,
             unit=unit,
             experiment=experiment,
-        ):
-            pause(2)
+        ) as job:
+            wait_for_broker(job.sub_client)
             pubsub.publish(f"pioreactor/{unit}/{experiment}/dosing_automation/garbage/set", 0.07)
-            # there should be a log published with "Unable to set garbage in dosing_automation"
-            assert wait_for(lambda: any("garbage" in log["message"] for log in bucket), timeout=4.0)
+            assert wait_for(lambda: any("Unable to set `garbage`" in log["message"] for log in bucket))
+            assert not hasattr(job, "garbage")
 
 
 def test_run_returns_no_event_when_latest_required_reading_is_stale() -> None:
@@ -1331,45 +1338,41 @@ def test_missing_first_reading_becomes_error_event(monkeypatch) -> None:
 
 
 @pytest.mark.slow
+@pytest.mark.usefixtures("fast_dosing_timers")
 def test_execute_io_action_preserves_current_volume_for_balanced_transfers() -> None:
     experiment = "test_execute_io_action"
 
     with Silent(unit=unit, experiment=experiment, current_volume_ml=15.0, efflux_tube_volume_ml=15.0) as ca:
         ca.execute_io_action(media_ml=0.50, alt_media_ml=0.35, waste_ml=0.50 + 0.35)
-        pause()
         assert ca.current_volume_ml == 15.0
 
         ca.execute_io_action(media_ml=0.15, alt_media_ml=0.15, waste_ml=0.3)
-        pause()
         assert ca.current_volume_ml == 15.0
 
         ca.execute_io_action(media_ml=0.6, alt_media_ml=0, waste_ml=0.6)
-        pause()
         assert ca.current_volume_ml == 15.0
 
         ca.execute_io_action(media_ml=0.0, alt_media_ml=0.6, waste_ml=0.6)
-        pause()
         assert ca.current_volume_ml == 15.0
 
         ca.execute_io_action(media_ml=0.0, alt_media_ml=0.0, waste_ml=0.0)
-        pause()
         assert ca.current_volume_ml == 15.0
 
 
 @pytest.mark.slow
+@pytest.mark.usefixtures("fast_dosing_timers")
 def test_execute_io_action_updates_alt_media_fraction_from_dosing_results() -> None:
     experiment = "test_execute_io_action2"
 
     with dosing_events_to_bioreactor_projector(unit, experiment):
         with Silent(unit=unit, experiment=experiment, current_volume_ml=14.0) as ca:
             results = ca.execute_io_action(media_ml=1.25, alt_media_ml=0.01, waste_ml=1.26)
-            pause()
             assert results["media_ml"] == 1.25
             assert results["alt_media_ml"] == 0.01
             assert results["waste_ml"] == 1.26
-            assert ca.current_volume_ml == 14.0
             assert wait_for(
-                lambda: ca.alt_media_fraction == pytest.approx(0.0006688099108144436, abs=0.0001), timeout=5.0
+                lambda: ca.current_volume_ml == 14.0
+                and ca.alt_media_fraction == pytest.approx(0.0006688099108144436, abs=0.0001)
             )
 
 
@@ -1900,7 +1903,7 @@ def test_turbidostat_returns_error_event_when_required_readings_are_missing() ->
     with Turbidostat(
         target_biomass=0.1, duration=40 / 60, exchange_volume_ml=0.25, unit=unit, experiment=experiment
     ) as algo:
-        pause()
+        wait_for_broker(algo.sub_client)
         event = algo.run()
         assert isinstance(event, events.ErrorOccurred)
 
@@ -2016,7 +2019,7 @@ def test_subdosing_only_emits_top_level_dosing_events() -> None:
         ) as automation:
             automation.execute_io_action(waste_ml=2.0, media_ml=2.0)
             assert wait_for(lambda: len(received_events) >= 2, timeout=2.0)
-            pause()
+        wait_for_broker(client)
     finally:
         client.shutdown()
 
@@ -2106,9 +2109,9 @@ def test_chemostat_duration_starts_periodic_timer_without_immediate_dose_when_sk
         assert chemostat.run_thread.run_immediately is False
         assert chemostat.run_thread.run_after == 0.0
 
-        pause()
-        assert doses == []
+        assert wait_for(lambda: chemostat.run_thread.time_to_next_run > 0)
         cancel_run_thread(chemostat)
+        assert doses == []
 
 
 @pytest.mark.parametrize("duration", [0, -1, "0", "-0.1"])
@@ -2161,8 +2164,10 @@ def test_changing_duration_over_mqtt_rejects_non_positive_values() -> None:
         original_timer = chemostat.run_thread
         assert isinstance(original_timer, RepeatedTimer)
 
-        pubsub.publish(f"pioreactor/{unit}/{experiment}/dosing_automation/duration/set", 0)
-        pause()
+        wait_for_broker(chemostat.sub_client)
+        with pubsub.collect_all_logs_of_level("ERROR", unit, experiment) as errors:
+            pubsub.publish(f"pioreactor/{unit}/{experiment}/dosing_automation/duration/set", 0)
+            assert wait_for(lambda: any("duration must be greater than 0" in e["message"] for e in errors))
 
         assert chemostat.duration == 0.05
         assert chemostat.run_thread is original_timer
@@ -2255,6 +2260,8 @@ def test_chemostat_duration_change_before_first_run_reschedules_from_now(
         duration=10,
         skip_first_run=True,
     ) as chemostat:
+        original_timer = chemostat.run_thread
+        wait_for_broker(chemostat.sub_client)
         monkeypatch.setattr(chemostat, "run_once", lambda *args, **kwargs: run_once_calls.append(None))
 
         pubsub.publish(f"pioreactor/{unit}/{experiment}/dosing_automation/duration/set", 0.05)
@@ -2265,33 +2272,42 @@ def test_chemostat_duration_change_before_first_run_reschedules_from_now(
         assert chemostat.run_thread.run_immediately is True
         assert chemostat.run_thread.run_after == 0.0
         assert wait_for(lambda: len(run_once_calls) == 1, timeout=5.0)
-        pause()
-        assert len(run_once_calls) == 1
+        assert not original_timer.is_alive()
         cancel_run_thread(chemostat)
+        assert len(run_once_calls) == 1
 
 
 @pytest.mark.slow
+@pytest.mark.timeout(15)
+@pytest.mark.usefixtures("fast_dosing_timers")
 def test_chemostat_from_cli() -> None:
     from pioreactor.cli.pio import pio
 
-    t = Timer(
-        10.0,
-        pubsub.publish,
-        args=(
-            "pioreactor/localhost/_testing_experiment/dosing_automation/$state/set",
-            "disconnected",
-        ),
-    )
-    t.start()
+    root = f"pioreactor/{unit}/_testing_experiment"
+    results: list[dict] = []
 
-    with pubsub.collect_all_logs_of_level("ERROR", "localhost", "_testing_experiment") as errors:
-        runner = CliRunner()
-        result = runner.invoke(
+    def stop_after_first_run(message: MQTTMessage) -> None:
+        event = decode(message.payload)
+        if event["event_name"] in ("DosingStarted", "DosingStopped"):
+            return
+        results.append(event)
+        pubsub.publish(f"{root}/dosing_automation/$state/set", "disconnected")
+
+    with (
+        pubsub.collect_all_logs_of_level("ERROR", unit, "_testing_experiment") as errors,
+        pubsub.subscribe_and_callback(
+            stop_after_first_run, f"{root}/events/dosing_automation", allow_retained=False
+        ),
+    ):
+        result = CliRunner().invoke(
             pio, ["run", "dosing_automation", "--automation-name", "chemostat", "--exchange-volume-ml", "1.5"]
         )
 
-    assert result.exit_code == 0
-    assert len(errors) == 0
+    assert result.exit_code == 0, result.output
+    assert not errors
+    (run,) = results
+    assert run["event_name"] == "DilutionEvent"
+    assert run["data"]["exchange_volume_ml"] == 1.5
 
 
 @pytest.mark.slow
@@ -2525,9 +2541,6 @@ def test_execute_io_action_rejects_invalid_pump_arguments() -> None:
             ca.execute_io_action(waste_ml=1.0, salty_media_ml=1.0)
 
 
-@pytest.mark.flakey(
-    reason="pio-e3fo: Timeout log delivery races with job and subscriber teardown; capture logger calls synchronously."
-)
 @pytest.mark.usefixtures("fast_dosing_timers")
 def test_run_logs_timeout_when_called_while_sleeping() -> None:
     unit = get_unit_name()
@@ -2537,8 +2550,7 @@ def test_run_logs_timeout_when_called_while_sleeping() -> None:
         with Silent(unit=unit, experiment=experiment, duration=None) as ca:
             ca.set_state(ca.SLEEPING)
             ca.run(timeout=0.05)
-
-        assert wait_for(lambda: any("Timed out" in item["message"] for item in bucket), timeout=3.0)
+            assert wait_for(lambda: any("Timed out" in item["message"] for item in bucket), timeout=3.0)
 
 
 @pytest.mark.slow
@@ -2552,24 +2564,15 @@ def test_chemostat_pauses_when_current_volume_crosses_safety_threshold() -> None
         exchange_volume_ml=0.5,
         current_volume_ml=Chemostat.MAX_VIAL_VOLUME_TO_STOP - 0.05,
     ) as job:
-        while job.state == "ready":
-            pause()
-
-        assert job.state == "sleeping"
-        pause()
+        assert wait_for(lambda: job.state == job.SLEEPING, timeout=10)
 
         # job is paused. Let's remove some liquid.
         job.remove_waste_from_bioreactor(job.unit, job.experiment, ml=5.0, source_of_event="manual")
 
-        pause()
-        assert job.current_volume_ml < Chemostat.MAX_VIAL_VOLUME_TO_STOP
+        assert wait_for(lambda: job.current_volume_ml < Chemostat.MAX_VIAL_VOLUME_TO_STOP)
 
         job.set_state(job.READY)
-        assert job.state == "ready"
-
-        pause()
-        pause()
-        pause()
+        assert job.state == job.READY
 
 
 @pytest.mark.usefixtures("fast_dosing_timers")
@@ -2622,10 +2625,7 @@ def test_failed_automation_start_clears_retained_duration_setting_from_mqtt() ->
         ):
             pass
 
-    result = pubsub.subscribe(
-        f"pioreactor/{get_unit_name()}/{experiment}/dosing_automation/duration", timeout=2
-    )
-    assert result is None
+    assert_no_retained_message(f"pioreactor/{unit}/{experiment}/dosing_automation/duration")
 
 
 def test_custom_dosing_automation_without_duration_setting_does_not_publish_duration() -> None:
@@ -2651,8 +2651,7 @@ def test_custom_dosing_automation_without_duration_setting_does_not_publish_dura
         target_od=2.0,
         duration=10,
     ):
-        msg = pubsub.subscribe(f"pioreactor/{unit}/{experiment}/dosing_automation/duration", timeout=1)
-        assert msg is None
+        assert_no_retained_message(f"pioreactor/{unit}/{experiment}/dosing_automation/duration")
 
 
 @pytest.mark.usefixtures("fast_dosing_timers")
@@ -2767,7 +2766,7 @@ def test_pausing_mid_exchange_cancels_the_rest_without_blocking() -> None:
             assert job.state == job.SLEEPING
             # resuming does not finish the old exchange
             job.set_state(job.READY)
-            pause()
+            wait_for_automation_idle(job)
 
     assert elapsed < 2.0
     assert calls == [("media", 1.0)]

@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import math
 from collections.abc import Callable
 from contextlib import contextmanager
 from http.client import HTTPConnection
@@ -8,6 +9,7 @@ from pathlib import Path
 from sched import scheduler
 from threading import Event
 from threading import Thread
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
@@ -49,7 +51,31 @@ from pioreactor.mureq import Response
 from pioreactor.pubsub import post_into_unit
 from pioreactor.pubsub import publish
 from pioreactor.pubsub import subscribe_and_callback
+from pioreactor.types import MQTTMessage
 from tests.conftest import capture_requests
+from tests.utils import wait_for
+from tests.utils import wait_for_broker
+
+
+@pytest.fixture(autouse=True)
+def profile_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Advance profile waits without changing the clock for MQTT or HTTP threads."""
+    elapsed = 0.0
+
+    def now() -> float:
+        nonlocal elapsed
+        # sched.enter uses relative delays. Give successive zero-delay actions
+        # distinct deadlines so priority doesn't reorder them on a frozen clock.
+        elapsed = math.nextafter(elapsed, math.inf)
+        return elapsed
+
+    def advance(seconds: float) -> None:
+        nonlocal elapsed
+        elapsed += seconds
+
+    monkeypatch.setattr(experiment_profile_module, "scheduler", lambda: scheduler(now, advance))
+    monkeypatch.setattr(experiment_profile_module, "perf_counter", now)
+    monkeypatch.setattr(experiment_profile_module, "time", SimpleNamespace(sleep=advance))
 
 
 def test_hours_to_seconds() -> None:
@@ -343,7 +369,6 @@ def test_execute_experiment_profile_start_failure_is_logged(
             "pioreactor.pubsub.get_from",
             side_effect=fake_get_from,
         ),
-        patch("pioreactor.actions.leader.experiment_profile.time.sleep", lambda _: None),
     ):
         execute_experiment_profile("profile.yaml", experiment)
 
@@ -412,7 +437,6 @@ def test_execute_experiment_profile_start_logs_resolved_address_on_http_exceptio
             "pioreactor.mureq.HTTPConnection.connect",
             side_effect=ConnectionRefusedError("Connection refused"),
         ),
-        patch("pioreactor.actions.leader.experiment_profile.time.sleep", lambda _: None),
         caplog.at_level("ERROR"),
     ):
         execute_experiment_profile("profile.yaml", experiment)
@@ -1246,7 +1270,7 @@ def test_repeat_block(mock__load_experiment_profile) -> None:
         if_="1 > 0",
         repeat_every_hours=repeat_every_hours,
         max_hours=repeat_every_hours * repeat_num,
-        actions=[Update(hours_elapsed=0.0, options={"setting": "1"})],
+        actions=[Update(hours_elapsed=0.0, options={"setting": "1", "elapsed": "${{hours_elapsed}}"})],
     )
 
     profile = Profile(
@@ -1268,12 +1292,15 @@ def test_repeat_block(mock__load_experiment_profile) -> None:
     with capture_requests() as bucket:
         execute_experiment_profile("profile.yaml", "_testing_experiment")
 
-    r = [
-        b.json["settings"]["setting"]
+    updates = [
+        b.json["settings"]
         for b in bucket
         if b.path == "/api/workers/unit1/jobs/update/job_name/jobbing/experiments/_testing_experiment"
     ]
-    assert r == ["1"] * repeat_num
+    assert [update["setting"] for update in updates] == ["1"] * repeat_num
+    assert [update["elapsed"] for update in updates] == pytest.approx(
+        [i * repeat_every_hours for i in range(repeat_num)]
+    )
 
 
 @patch("pioreactor.actions.leader.experiment_profile._load_experiment_profile")
@@ -1733,8 +1760,38 @@ def test_when_asks_leader_for_each_units_assignment_once_per_check(profile_setti
         assert [call.args[0] for call in leader_request.call_args_list] == expected * 2
 
 
+def run_profile_and_collect_rpms(experiment: str) -> list[float]:
+    actions: list[float] = []
+
+    def collect_actions(msg: MQTTMessage) -> None:
+        if msg.payload:
+            actions.append(float(msg.payload))
+
+    def update_and_wait(endpoint: str, *, json: dict) -> Response:
+        # A simulated retry can run before the worker has received the previous update.
+        response = pubsub.patch_into_leader(endpoint, json=json)
+        if not wait_for(lambda: actions[-1] == json["settings"]["target_rpm"], timeout=3):
+            pytest.fail(f"Worker did not publish the update {json}. Received {actions}")
+        return response
+
+    with (
+        subscribe_and_callback(
+            collect_actions, f"pioreactor/unit1/{experiment}/stirring/target_rpm", allow_retained=False
+        ),
+        capture_requests(),
+        patch.object(experiment_profile_module, "patch_into_leader", update_and_wait),
+        start_stirring(target_rpm=500, unit="unit1", experiment=experiment, use_rpm=True) as worker,
+    ):
+        wait_for_broker(worker.sub_client)
+        assert wait_for(lambda: actions == [500])
+        execute_experiment_profile("profile.yaml", experiment)
+
+    return actions
+
+
 @pytest.mark.slow
 @patch("pioreactor.actions.leader.experiment_profile._load_experiment_profile")
+@pytest.mark.timeout(10)
 def test_execute_experiment_profile_when_action_condition_eventually_met(
     mock__load_experiment_profile,
     local_profile_worker: None,
@@ -1764,27 +1821,12 @@ def test_execute_experiment_profile_when_action_condition_eventually_met(
 
     mock__load_experiment_profile.return_value = profile
 
-    actions = []
-
-    def collect_actions(msg):
-        if msg.payload:
-            actions.append(float(msg.payload.decode()))
-
-    subscribe_and_callback(
-        collect_actions,
-        [f"pioreactor/unit1/{experiment}/stirring/target_rpm"],
-        allow_retained=False,
-    )
-
-    with capture_requests():
-        with start_stirring(target_rpm=500, unit="unit1", experiment=experiment, use_rpm=True):
-            execute_experiment_profile("profile.yaml", experiment)
-
-    assert actions == [500, 1000, 200]
+    assert run_profile_and_collect_rpms(experiment) == [500, 1000, 200]
 
 
 @pytest.mark.slow
 @patch("pioreactor.actions.leader.experiment_profile._load_experiment_profile")
+@pytest.mark.timeout(10)
 def test_execute_experiment_profile_when_action_nested(
     mock__load_experiment_profile,
     local_profile_worker: None,
@@ -1820,23 +1862,7 @@ def test_execute_experiment_profile_when_action_nested(
 
     mock__load_experiment_profile.return_value = profile
 
-    actions = []
-
-    def collect_actions(msg):
-        if msg.payload:
-            actions.append(float(msg.payload.decode()))
-
-    subscribe_and_callback(
-        collect_actions,
-        [f"pioreactor/unit1/{experiment}/stirring/target_rpm"],
-        allow_retained=False,
-    )
-
-    with capture_requests():
-        with start_stirring(target_rpm=500, unit="unit1", experiment=experiment, use_rpm=True):
-            execute_experiment_profile("profile.yaml", experiment)
-
-    assert actions == [500, 1000, 200, 400]
+    assert run_profile_and_collect_rpms(experiment) == [500, 1000, 200, 400]
 
 
 def test_verify_rejects_quoted_string_literals_in_if() -> None:

@@ -104,7 +104,7 @@ Available commands are listed in the `Makefile`.
 
 ## Testing
 
- - Use **pytest** for Python tests. Running all tests take in excess of 30 minutes, so don't run the entire test suite. Instead run specific files or tests using pytest options.
+ - Use **pytest** for Python tests. Instead run specific files or tests using pytest options.
 
   ```bash
   direnv exec . .venv/bin/pytest core/tests/test_cli.py

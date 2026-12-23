@@ -6,7 +6,6 @@ from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
 from pathlib import Path
-from time import sleep
 
 import pioreactor.background_jobs.leader.mqtt_to_db_streaming as m2db
 import pytest
@@ -14,7 +13,6 @@ from msgspec.json import encode
 from pioreactor import structs
 from pioreactor.automations import temperature  # noqa: F401
 from pioreactor.automations.base import AutomationJob
-from pioreactor.background_jobs.base import BackgroundJob
 from pioreactor.config import config
 from pioreactor.config import temporary_config_change
 from pioreactor.pubsub import collect_all_logs_of_level
@@ -25,6 +23,7 @@ from pioreactor.whoami import get_testing_experiment_name
 from pioreactor.whoami import get_unit_name
 from tests.utils import FakeMQTTClient
 from tests.utils import wait_for
+from tests.utils import wait_for_broker
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SHARED_SQL_DIR = REPO_ROOT / "packaging" / "shared-assets" / "sql"
@@ -140,41 +139,29 @@ def test_start_passive_listeners_resubscribes_to_database_topics(
     assert client.subscriptions == expected * 2
 
 
+def assert_streamer_filters_message(experiment: str, payload: bytes) -> None:
+    parsed: list[bytes] = []
+
+    def parse_setting(topic: str, value: bytes) -> None:
+        parsed.append(value)
+
+    parser = m2db.TopicToParserToTable("pioreactor/unit/+/test_job/some_key", parse_setting, "table_setting")
+    with (
+        collect_all_logs_of_level("ERROR", "unit", experiment) as errors,
+        m2db.MqttToDBStreamer("unit", experiment, [parser]) as job,
+    ):
+        wait_for_broker(job.sub_client)
+        # Send a valid message on the same connection to prove the filter had a chance
+        # to process the first message before we assert that it skipped the parser.
+        job.publish(f"pioreactor/unit/{experiment}/test_job/some_key", payload, retain=False)
+        job.publish("pioreactor/unit/control/test_job/some_key", b"control", retain=False)
+        assert wait_for(lambda: b"control" in parsed)
+    assert parsed == [b"control"]
+    assert not errors
+
+
 def test_testing_data_is_filtered() -> None:
-    unit = "unit"
-    exp = get_testing_experiment_name()  # contains _testing_ prefix
-
-    class TestJob(BackgroundJob):
-        job_name = "test_job"
-        published_settings = {
-            "some_key": {
-                "datatype": "json",
-                "settable": False,
-            },
-        }
-
-        def __init__(self, unit, experiment) -> None:
-            super(TestJob, self).__init__(unit=unit, experiment=experiment)
-            self.some_key = {"int": 4, "ts": 1}
-
-    def parse_setting(topic, payload) -> dict:
-        raise ValueError()  # never hit, since we exit early
-
-    parsers = [
-        m2db.TopicToParserToTable(
-            "pioreactor/+/+/test_job/some_key",
-            parse_setting,
-            "table_setting",
-        )
-    ]
-
-    with m2db.MqttToDBStreamer(unit, exp, parsers):
-        with collect_all_logs_of_level("ERROR", unit, exp) as bucket:
-            t = TestJob(unit=unit, experiment=exp)
-            t.clean_up()
-            sleep(1)
-
-        assert len(bucket) == 0
+    assert_streamer_filters_message(get_testing_experiment_name(), encode({"int": 4, "ts": 1}))
 
 
 def test_dosing_and_led_change_events_land_in_db(
@@ -188,8 +175,7 @@ def test_dosing_and_led_change_events_land_in_db(
 
     monkeypatch.setattr(m2db, "source_to_sinks", [])
     with m2db.start_mqtt_to_db_streaming() as job:
-
-        sleep(1)
+        wait_for_broker(job.sub_client)
         assert led_intensity({"A": 25.0}, unit=unit, experiment=exp, source_of_event="test_suite")
         add_media(
             unit,
@@ -197,7 +183,7 @@ def test_dosing_and_led_change_events_land_in_db(
             ml=1,
             calibration=structs.SimplePeristalticPumpCalibration(
                 calibration_name="test",
-                curve_data_=structs.PolyFitCoefficients(coefficients=[1.0, 0.0]),
+                curve_data_=structs.PolyFitCoefficients(coefficients=[10.0, 0.0]),
                 recorded_data={"x": [], "y": []},
                 dc=60,
                 hz=100,
@@ -297,8 +283,8 @@ def test_bioreactor_topics_land_in_db(streaming_database: tuple[sqlite3.Cursor, 
         ),
     ]
 
-    with m2db.MqttToDBStreamer(unit, exp, parsers):
-        sleep(1)
+    with m2db.MqttToDBStreamer(unit, exp, parsers) as job:
+        wait_for_broker(job.sub_client)
         publish(
             f"pioreactor/{unit}/{exp}/bioreactor/current_volume_ml",
             encode(structs.BioreactorValue(timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc), value=13.5)),
@@ -328,41 +314,7 @@ def test_bioreactor_topics_land_in_db(streaming_database: tuple[sqlite3.Cursor, 
 
 
 def test_empty_payload_is_filtered_early() -> None:
-    unit = "unit"
-    exp = "test_empty_payload_is_filtered_early"
-
-    class TestJob(BackgroundJob):
-        job_name = "test_job"
-        published_settings = {
-            "some_key": {
-                "datatype": "json",
-                "settable": False,
-            },
-        }
-
-        def __init__(self, unit, experiment) -> None:
-            super(TestJob, self).__init__(unit=unit, experiment=experiment)
-            self.some_key = None
-
-    def parse_setting(topic, payload) -> dict:
-        raise ValueError()  # never hit, since we exit early
-
-    # turn on our mqtt to db
-    parsers = [
-        m2db.TopicToParserToTable(
-            "pioreactor/+/+/test_job/some_key",
-            parse_setting,
-            "table_setting",
-        )
-    ]
-
-    with m2db.MqttToDBStreamer(unit, exp, parsers):
-        with collect_all_logs_of_level("ERROR", unit, exp) as bucket:
-            t = TestJob(unit=unit, experiment=exp)
-            t.clean_up()
-            sleep(1)
-
-        assert len(bucket) == 0
+    assert_streamer_filters_message("test_empty_payload_is_filtered_early", b"")
 
 
 def test_produce_metadata() -> None:
@@ -372,49 +324,32 @@ def test_produce_metadata() -> None:
     assert v.rest_of_topic == ["this", "is", "a", "test"]
 
 
-def test_table_does_not_exist_in_db_but_parser_exists_logs_write_error() -> None:
+def test_table_does_not_exist_in_db_but_parser_exists_logs_write_error(
+    streaming_database: tuple[sqlite3.Cursor, str],
+) -> None:
     unit = "unit"
-    exp = "test_table_does_not_exist_in_db_but_parser_exists"
+    _, exp = streaming_database
 
-    class TestJob(BackgroundJob):
-        job_name = "test_job"
-        published_settings = {
-            "some_key": {
-                "datatype": "string",
-                "settable": False,
-            },
-        }
-
-        def __init__(self, unit, experiment) -> None:
-            super(TestJob, self).__init__(unit=unit, experiment=experiment)
-            self.some_key = "where_am_i"
-
-    def parse_setting(topic, payload) -> dict:
+    def parse_setting(topic: str, payload: bytes) -> dict:
         return {"some_key": payload}
 
-    # turn on our mqtt to db
-    parsers = [
-        m2db.TopicToParserToTable(
-            "pioreactor/+/+/test_job/some_key",
-            parse_setting,
-            "table_setting",  # this table does not exist
-        )
-    ]
+    parser = m2db.TopicToParserToTable("pioreactor/+/+/test_job/some_key", parse_setting, "table_setting")
 
     with local_intermittent_storage("mqtt_to_db_streaming") as cache:
         cache.empty()
 
-    with m2db.MqttToDBStreamer(unit, exp, parsers) as job:
-        with collect_all_logs_of_level("ERROR", unit, exp) as bucket:
-            t = TestJob(unit=unit, experiment=exp)
-            assert wait_for(
-                lambda: any("Unable to persist MQTT data to SQLite" in log["message"] for log in bucket)
-            )
-            t.clean_up()
-
+    with (
+        collect_all_logs_of_level("ERROR", unit, exp) as bucket,
+        m2db.MqttToDBStreamer(unit, exp, [parser]) as job,
+    ):
+        # A job can republish its settings on reconnect. Send exactly one write.
+        wait_for_broker(job.sub_client)
+        publish(f"pioreactor/{unit}/{exp}/test_job/some_key", "where_am_i", qos=1, retain=False)
+        assert wait_for(lambda: bool(bucket))
         job.write_stats()
 
-    assert any("Unable to persist MQTT data to SQLite" in log["message"] for log in bucket)
+    (error,) = bucket
+    assert "Unable to persist MQTT data to SQLite" in error["message"]
 
     with local_intermittent_storage("mqtt_to_db_streaming") as cache:
         assert cache.get("database_write_errors_in_last_60s") == 1
@@ -513,12 +448,10 @@ def test_self_test_events_land_in_db(
         measurements={"measured_rpms": [120, 210]},
     )
 
-    def received() -> bool:
+    with m2db.start_mqtt_to_db_streaming() as job:
+        wait_for_broker(job.sub_client)
         publish(topic, encode(result), retain=False)
-        return cursor.execute("SELECT COUNT(*) FROM self_test_results").fetchone() == (1,)
-
-    with m2db.start_mqtt_to_db_streaming():
-        assert wait_for(received)
+        assert wait_for(lambda: cursor.execute("SELECT COUNT(*) FROM self_test_results").fetchone() == (1,))
         publish(topic, encode(result), retain=False)
         result.run_id = "second"
         publish(topic, encode(result), retain=False)

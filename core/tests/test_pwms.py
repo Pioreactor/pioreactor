@@ -6,7 +6,6 @@ import logging
 import signal
 import sys
 import threading
-import time
 import types
 import weakref
 from typing import Any
@@ -15,6 +14,7 @@ import pytest
 from pioreactor import pubsub
 from pioreactor.exc import NoWorkerFoundError
 from pioreactor.exc import PWMError
+from pioreactor.types import MQTTMessage
 from pioreactor.utils import local_intermittent_storage
 from pioreactor.utils import pwm as pwm_module
 from pioreactor.utils.pwm import PWM
@@ -22,10 +22,6 @@ from pioreactor.utils.pwm import SoftwarePWMOutputDevice
 from pioreactor.whoami import get_unit_name
 from tests.utils import FakeMQTTClient
 from tests.utils import wait_for
-
-
-def pause(n=1) -> None:
-    time.sleep(n * 0.25)
 
 
 def test_updates_cache() -> None:
@@ -141,63 +137,48 @@ def test_change_duty_cycle_is_noop_when_rounded_value_is_unchanged(
 def test_pwm_update_mqtt() -> None:
     exp = "test_pwm_update_mqtt"
     unit = get_unit_name()
+    updates: list[MQTTMessage] = []
 
-    mqtt_items = []
+    with pubsub.subscribe_and_callback(
+        updates.append, f"pioreactor/{unit}/{exp}/pwms/channel_dc", allow_retained=False
+    ):
+        with PWM(12, 10, experiment=exp, unit=unit) as pwm12:
+            pwm12.lock()
+            pwm12.start(50)
+            pwm12.change_duty_cycle(20)
+        assert wait_for(lambda: len(updates) == 3)
 
-    def collect(msg) -> None:
-        mqtt_items.append(msg.payload.decode())
-
-    pubsub.subscribe_and_callback(collect, f"pioreactor/{unit}/{exp}/pwms/channel_dc", allow_retained=False)
-
-    pwm12 = PWM(12, 10, experiment=exp, unit=unit)
-    pwm12.lock()
-    pwm12.start(50)
-    pwm12.change_duty_cycle(20)
-    pwm12.clean_up()
-    assert wait_for(lambda: len(mqtt_items) == 3)
-
-    assert len(mqtt_items) == 3
-    assert json.loads(mqtt_items[0])["channels"]["4"] == 50.0
-    assert json.loads(mqtt_items[1])["channels"]["4"] == 20.0
-    with pytest.raises(KeyError):
-        # we don't publish 0.0
-        assert json.loads(mqtt_items[2])["channels"]["4"] == 0.0
+    assert [json.loads(msg.payload)["channels"] for msg in updates] == [{"4": 50}, {"4": 20}, {}]
 
 
 def test_pwm_update_mqtt_multiple_at_one() -> None:
     exp = "test_pwm_update_mqtt_multiple_at_one"
     unit = get_unit_name()
+    updates: list[MQTTMessage] = []
 
-    mqtt_items = []
+    with pubsub.subscribe_and_callback(
+        updates.append, f"pioreactor/{unit}/{exp}/pwms/channel_dc", allow_retained=False
+    ):
+        # The pins have independent MQTT connections. Observe delivery before
+        # switching publishers so the final empty update cannot overtake pin 17.
+        with PWM(12, 10, experiment=exp, unit=unit) as pwm12:
+            pwm12.lock()
+            pwm12.start(50)
+            assert wait_for(lambda: len(updates) == 1)
+            with PWM(17, 10, experiment=exp, unit=unit) as pwm17:
+                pwm17.lock()
+                pwm17.start(34)
+                pwm17.change_duty_cycle(20)
+            assert wait_for(lambda: len(updates) == 4)
+        assert wait_for(lambda: len(updates) == 5)
 
-    def collect(msg) -> None:
-        mqtt_items.append(msg.payload.decode())
-
-    pubsub.subscribe_and_callback(collect, f"pioreactor/{unit}/{exp}/pwms/channel_dc", allow_retained=False)
-
-    pwm12 = PWM(12, 10, experiment=exp, unit=unit)
-    pwm12.lock()
-    pwm12.start(50)
-
-    pwm17 = PWM(17, 10, experiment=exp, unit=unit)
-    pwm17.lock()
-    pwm17.start(34)
-    pwm17.change_duty_cycle(20)
-
-    pwm17.clean_up()
-    pwm12.clean_up()
-
-    pause()
-
-    assert len(mqtt_items) == 5
-    assert json.loads(mqtt_items[0])["channels"]["4"] == 50.0
-    assert json.loads(mqtt_items[0])["channels"].get("1", 0.0) == 0.0
-
-    assert json.loads(mqtt_items[1])["channels"].get("1", 0.0) == 34.0
-    assert json.loads(mqtt_items[1])["channels"].get("4", 0.0) == 50.0
-
-    assert json.loads(mqtt_items[-1])["channels"].get("1", 0.0) == 0.0
-    assert json.loads(mqtt_items[-1])["channels"].get("4", 0.0) == 0.0
+    assert [json.loads(msg.payload)["channels"] for msg in updates] == [
+        {"4": 50},
+        {"4": 50, "1": 34},
+        {"4": 50, "1": 20},
+        {"4": 50},
+        {},
+    ]
 
 
 def _install_fake_lgpio(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:

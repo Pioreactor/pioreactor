@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 import json
-import time
+from contextlib import ExitStack
 from threading import RLock
 
 import pioreactor.background_jobs.stirring as stirring_mod
@@ -16,6 +16,7 @@ from pioreactor.pubsub import subscribe
 from pioreactor.pubsub import subscribe_and_callback
 from pioreactor.states import JobState as job_state
 from pioreactor.structs import SimpleStirringCalibration
+from pioreactor.types import MQTTMessage
 from pioreactor.utils import is_pio_job_running
 from pioreactor.utils import local_intermittent_storage
 from pioreactor.utils.mock import MockRpmCalculator as RpmCalculator
@@ -23,15 +24,12 @@ from pioreactor.utils.timing import catchtime
 from pioreactor.utils.timing import current_utc_datetime
 from pioreactor.whoami import get_unit_name
 
+from .utils import assert_no_retained_message
 from .utils import wait_for
+from .utils import wait_for_broker
 
 
 unit = get_unit_name()
-
-
-def pause(n=1) -> None:
-    # to avoid race conditions
-    time.sleep(n * 0.5)
 
 
 def test_rpm_calculator_uses_gpio_event_timestamps() -> None:
@@ -309,7 +307,6 @@ def test_publish_measured_rpm() -> None:
     exp = "test_publish_measured_rpm"
 
     publish(f"pioreactor/{unit}/{exp}/stirring/measured_rpm", None, retain=True)
-    pause()
 
     target_rpm = 500
     rpm_calculator = RpmCalculator()
@@ -318,7 +315,10 @@ def test_publish_measured_rpm() -> None:
         st.start_stirring()
         assert st.target_rpm == target_rpm
 
-        pause(22)
+        timer = st.rpm_check_repeated_timer
+        assert timer is not None and timer.is_alive() and timer.run_immediately
+        timer.function(*timer.args, **timer.kwargs)
+        wait_for_broker(st.pub_client)
 
         message = subscribe(f"pioreactor/{unit}/{exp}/stirring/measured_rpm", timeout=3)
         assert message is not None
@@ -330,7 +330,6 @@ def test_rpm_isnt_updated_if_there_is_no_rpm_measurement() -> None:
     exp = "test_rpm_isnt_updated_if_there_is_no_rpm_measurement"
 
     publish(f"pioreactor/{unit}/{exp}/stirring/measured_rpm", None, retain=True)
-    pause()
 
     target_rpm = 500
 
@@ -338,10 +337,12 @@ def test_rpm_isnt_updated_if_there_is_no_rpm_measurement() -> None:
         st.start_stirring()
         assert st.target_rpm is None
 
-        pause(22)
+        timer = st.rpm_check_repeated_timer
+        assert timer is not None and timer.is_alive() and timer.run_immediately
+        timer.function(*timer.args, **timer.kwargs)
+        wait_for_broker(st.pub_client)
 
-        message = subscribe(f"pioreactor/{unit}/{exp}/stirring/measured_rpm", timeout=1)
-        assert message is None
+        assert_no_retained_message(f"pioreactor/{unit}/{exp}/stirring/measured_rpm")
 
 
 def test_publish_measured_rpm_in_measure_rpm_only_mode() -> None:
@@ -373,38 +374,50 @@ def test_stirring_with_calibration() -> None:
 
 
 @pytest.mark.slow
-def test_stirring_wont_fire_last_100dc_on_od_reading_end() -> None:
-    # regression test for BackgroundJobWithDodging, but first observed in stirring job
-
+def test_stirring_wont_fire_last_100dc_on_od_reading_end(monkeypatch: pytest.MonkeyPatch) -> None:
     exp = "test_stirring_wont_fire_last_100dc_on_od_reading_end"
+    updates: list[dict[str, float]] = []
 
-    bucket = []
+    def collect(msg: MQTTMessage) -> None:
+        if msg.payload:
+            updates.append(json.loads(msg.payload)["channels"])
 
-    def collect(msg):
-        payload = msg.payload.decode()
-        if payload and json.loads(payload)["channels"]:
-            bucket.append(json.loads(payload)["channels"])
+    monkeypatch.setattr(stirring_mod, "SECONDS_TO_REACH_TARGET_RPM", 0.01)
+    with ExitStack() as listeners:
+        with start_stirring(
+            target_rpm=500,
+            unit=unit,
+            experiment=exp,
+            use_rpm=True,
+            enable_dodging_od=True,
+            target_rpm_during_od_reading=500,
+        ) as st:
+            wait_for_broker(st.sub_client)
+            with start_od_reading(
+                {"1": "90"}, interval=10.0, unit=unit, experiment=exp, fake_data=True, calibration=False
+            ):
+                # The OD state arrives asynchronously. Resume stirring between readings
+                # before stopping OD, so switching back to continuous mode needs no kick.
+                assert wait_for(lambda: st.sneak_in_timer is not None)
+                assert st.currently_dodging_od and st.enable_dodging_od
+                assert st._estimate_duty_cycle > 0
+                st.action_to_do_after_od_reading()
+                assert st.duty_cycle > 0
+                wait_for_broker(st.pub_client)
+                listeners.enter_context(
+                    subscribe_and_callback(
+                        collect, f"pioreactor/{unit}/{exp}/pwms/channel_dc", allow_retained=False
+                    )
+                )
 
-    with start_stirring(
-        target_rpm=500,
-        unit=unit,
-        experiment=exp,
-        use_rpm=True,
-        enable_dodging_od=True,
-        target_rpm_during_od_reading=500,
-    ) as st:
-        with start_od_reading(
-            {"1": "90"}, interval=10.0, unit=unit, experiment=exp, fake_data=True, calibration=False
-        ):
-            assert st._estimate_duty_cycle > 0
-            assert st.currently_dodging_od
-            assert st.enable_dodging_od
-            time.sleep(15)
-            subscribe_and_callback(collect, f"pioreactor/{unit}/{exp}/pwms/channel_dc", allow_retained=False)
+            assert wait_for(lambda: "target_rpm_during_od_reading" not in st.published_settings)
+            assert not st.currently_dodging_od
+            assert st.rpm_check_repeated_timer is not None
+            assert st.duty_cycle > 0
 
-        time.sleep(2)
-    time.sleep(1)
-    assert bucket == []
+        # The final empty PWM update also tells us all earlier updates have arrived.
+        assert wait_for(lambda: {} in updates)
+        assert updates == [{}]
 
 
 def test_stirring_will_try_to_restart_and_dodge_od_reading() -> None:
@@ -675,8 +688,8 @@ def test_block_until_rpm_is_close_to_target_will_timeout() -> None:
         2 * RpmCalculator.ALWAYS_RETURN_RPM, unit, exp, rpm_calculator=rpm_calculator  # type: ignore
     ) as st:
         with catchtime() as delta:
-            st.block_until_rpm_is_close_to_target(timeout=10)
-        assert delta() < 12
+            assert not st.block_until_rpm_is_close_to_target(timeout=0.3)
+        assert 0.3 <= delta() < 2
 
 
 def test_block_until_rpm_is_close_will_exit() -> None:

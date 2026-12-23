@@ -92,7 +92,23 @@ class FakeMQTTClient:
         self.shutdown_called = True
 
 
-def wait_for(predicate: Callable[[], bool], timeout: float = 5.0, check_interval: float = 0.05) -> bool:
+def wait_for_broker(client: pubsub.Client) -> None:
+    """Wait until Mosquitto has processed earlier packets on this connection."""
+    receipt = client.publish("pytest/sync", qos=1)
+    receipt.wait_for_publish(timeout=5)
+    if not receipt.is_published():
+        raise TimeoutError("Timed out waiting for Mosquitto to acknowledge the test client")
+
+
+def assert_no_retained_message(topic: str) -> None:
+    # Mosquitto queues retained messages at QoS 0 before the next publish acknowledgement.
+    payloads: list[bytes] = []
+    with pubsub.subscribe_and_callback(lambda msg: payloads.append(msg.payload), topic, qos=0) as client:
+        wait_for_broker(client)
+    assert not payloads, (topic, payloads)
+
+
+def wait_for(predicate: Callable[[], bool], timeout: float = 5.0, check_interval: float = 0.01) -> bool:
     """
     Poll `predicate` until it returns True or timeout expires.
     """

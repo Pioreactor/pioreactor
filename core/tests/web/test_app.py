@@ -186,6 +186,9 @@ def test_failed_worker_setup_rolls_back_only_its_own_registration(
     identity = Mock(wraps=cluster_management.whoami)
     identity.is_testing_env.return_value = False
     monkeypatch.setattr(cluster_management, "whoami", identity)
+    monkeypatch.setattr(
+        cluster_management.networking, "discover_workers_on_network", lambda terminate: iter(())
+    )
     monkeypatch.setattr(cluster_management, "_find_reachable_worker_add_address", lambda *_: "10.0.0.5")
     monkeypatch.setattr(cluster_management, "_set_up_ssh_to_worker", Mock())
     reboot = Mock()
@@ -699,7 +702,7 @@ def test_assignment_retry_republishes_after_broker_failure_without_repeating_rea
 
 @pytest.mark.usefixtures("assignment_sync")
 def test_concurrent_reassignment_publishes_the_committed_assignments_in_order(
-    app: Flask, monkeypatch: MonkeyPatch, tmp_path: Path
+    fresh_app: Flask, monkeypatch: MonkeyPatch, tmp_path: Path
 ) -> None:
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
@@ -718,7 +721,7 @@ def test_concurrent_reassignment_publishes_the_committed_assignments_in_order(
     stop = Mock()
     monkeypatch.setattr("pioreactor.web.api.multicast_to_worker", stop)
 
-    @app.before_request
+    @fresh_app.before_request
     def observe_second_request() -> None:
         if request.path == "/api/experiments/exp3/workers":
             second_request.set()
@@ -736,7 +739,7 @@ def test_concurrent_reassignment_publishes_the_committed_assignments_in_order(
     monkeypatch.setattr("pioreactor.web.api.publish", publish)
 
     def assign(experiment: str) -> int:
-        with app.test_client() as client:
+        with fresh_app.test_client() as client:
             return client.put(
                 f"/api/experiments/{experiment}/workers", json={"pioreactor_unit": "unit2"}
             ).status_code
@@ -752,7 +755,7 @@ def test_concurrent_reassignment_publishes_the_committed_assignments_in_order(
 
 @pytest.mark.usefixtures("assignment_sync")
 def test_deleting_experiment_cannot_clear_the_next_retained_assignment(
-    app: Flask, monkeypatch: MonkeyPatch, tmp_path: Path
+    fresh_app: Flask, monkeypatch: MonkeyPatch, tmp_path: Path
 ) -> None:
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
@@ -772,7 +775,7 @@ def test_deleting_experiment_cannot_clear_the_next_retained_assignment(
     published = Event()
     actions: list[str] = []
 
-    @app.before_request
+    @fresh_app.before_request
     def observe_assignment() -> None:
         request_started.set()
 
@@ -793,7 +796,7 @@ def test_deleting_experiment_cannot_clear_the_next_retained_assignment(
     monkeypatch.setattr("pioreactor.web.api.multicast_to_worker", Mock())
 
     def assign() -> int:
-        with app.test_client() as client:
+        with fresh_app.test_client() as client:
             return client.put("/api/experiments/exp2/workers", json={"pioreactor_unit": "unit2"}).status_code
 
     with ThreadPoolExecutor(max_workers=2) as executor:

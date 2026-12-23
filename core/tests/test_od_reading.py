@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 # test_od_reading.py
 import signal as signal_module
-import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from queue import Queue
@@ -62,10 +61,6 @@ def make_channels(channel1: str | None, channel2: str | None) -> dict[str, str |
     if channel2 is not None:
         channels["2"] = channel2
     return channels
-
-
-def pause(n=1) -> None:
-    time.sleep(n * 0.25)
 
 
 def _poly_curve(coefficients: list[float]) -> structs.PolyFitCoefficients:
@@ -208,31 +203,21 @@ def test_sin_regression_preserves_phase_quadrant() -> None:
 
 def test_sin_regression_estimator_is_consistent() -> None:
     freq = 60
-
-    N = 40_000
     C = 0.1
     A = 0.01
     phi = 1.0
-
-    x = [i / N for i in range(N)]
-    y = [C + A * np.sin(freq * 2 * np.pi * _x + phi) + 0.1 * np.random.randn() for _x in x]
-
+    rng = np.random.default_rng(0)
     adc_reader = ADCReader(channels=[])
 
-    (C_, A_, phi_), _ = adc_reader._sin_regression_with_known_freq(x, y, freq)
-    assert C_ == pytest.approx(C, rel=5e-2, abs=1e-3)
-    assert A_ == pytest.approx(A, rel=5e-2, abs=1e-2)
-    assert phi_ == pytest.approx(phi, rel=5e-2, abs=0.2)
-
-    N = N * 4
-
-    x = [i / N for i in range(N)]
-    y = [C + A * np.sin(freq * 2 * np.pi * _x + phi) + 0.1 * np.random.randn() for _x in x]
-
-    (C_, A_, phi_), _ = adc_reader._sin_regression_with_known_freq(x, y, freq)
-    assert C_ == pytest.approx(C, rel=2.5e-2, abs=5e-4)
-    assert A_ == pytest.approx(A, rel=2.5e-2, abs=5e-3)
-    assert phi_ == pytest.approx(phi, rel=2.5e-2, abs=0.1)
+    # Quadrupling the sample size halves the error bounds. Use reproducible noise
+    # so a different random phase error cannot fail an otherwise identical run.
+    for n, scale in ((40_000, 1.0), (160_000, 0.5)):
+        x = np.arange(n) / n
+        y = C + A * np.sin(freq * 2 * np.pi * x + phi) + rng.normal(0, 0.1, n)
+        (C_, A_, phi_), _ = adc_reader._sin_regression_with_known_freq(x.tolist(), y.tolist(), freq)
+        assert C_ == pytest.approx(C, rel=5e-2 * scale, abs=1e-3 * scale)
+        assert A_ == pytest.approx(A, rel=5e-2 * scale, abs=1e-2 * scale)
+        assert phi_ == pytest.approx(phi, rel=5e-2 * scale, abs=0.2 * scale)
 
 
 def test_fused_od_updates_with_estimator() -> None:
@@ -957,18 +942,16 @@ def test_sin_regression_all_negative() -> None:
 
 @pytest.mark.slow
 def test_simple_API() -> None:
-    od_job = start_od_reading(make_channels("90", "REF"), interval=100_000, fake_data=True, calibration=False)
-
-    for led_int in range(5, 70, 15):
-        time.sleep(2)
-        od_job.ir_led_intensity = led_int
-        od_job.start_ir_led()
-        assert od_job.ir_led_intensity == led_int
-        results = od_job.record_from_adc()
-        assert results is not None
-        assert list(results.ods.keys()) == ["1"]
-
-    od_job.clean_up()
+    with start_od_reading(
+        make_channels("90", "REF"), interval=None, fake_data=True, calibration=False
+    ) as od_job:
+        for led_int in range(5, 70, 15):
+            od_job.ir_led_intensity = led_int
+            od_job.start_ir_led()
+            assert od_job.ir_led_intensity == led_int
+            results = od_job.record_from_adc()
+            assert results is not None
+            assert list(results.ods.keys()) == ["1"]
 
 
 def test_ability_to_be_iterated() -> None:
@@ -1009,28 +992,26 @@ def test_add_pre_read_callback() -> None:
 
 
 @pytest.mark.slow
-def test_add_post_read_callback() -> None:
-    def cb(self, batched_readings, *args):
+def test_add_post_read_callback(monkeypatch: pytest.MonkeyPatch) -> None:
+    def cb(self: ODReader, batched_readings: structs.ODReadings, *args: object) -> None:
         self.logger.critical(f"{batched_readings=}")
 
+    monkeypatch.setattr(ODReader, "_post_read", [])
     ODReader.add_post_read_callback(cb)
 
-    with collect_all_logs_of_level(
-        "CRITICAL", experiment="test_add_post_read_callback", unit="test"
-    ) as bucket:
-        od = start_od_reading(
+    with (
+        collect_all_logs_of_level(
+            "CRITICAL", experiment="test_add_post_read_callback", unit="test"
+        ) as bucket,
+        start_od_reading(
             make_channels("45", "REF"),
             interval=1,
             fake_data=True,
             experiment="test_add_post_read_callback",
             unit="test",
-        )
-        pause(25)
-        od.clean_up()
-        assert len(bucket) > 0
-
-    # clear it again.
-    ODReader._post_read.clear()
+        ),
+    ):
+        assert wait_for(lambda: any("batched_readings=" in log["message"] for log in bucket))
 
 
 def test_outliers_are_removed_in_sin_regression() -> None:
@@ -1983,6 +1964,7 @@ def test_dark_offset_turns_off_all_leds(mocker) -> None:
 
 
 @pytest.mark.slow
+@pytest.mark.timeout(10)
 def test_ODReader_with_multiple_angles_and_a_ref() -> None:
     """
     Technically not possible, since there are only two PD channels.
@@ -2001,7 +1983,7 @@ def test_ODReader_with_multiple_angles_and_a_ref() -> None:
 
     with ODReader(
         channel_angle_map,  # type: ignore
-        interval=3,
+        interval=0.05,
         unit=get_unit_name(),
         experiment=experiment,
         adc_reader=ADCReader(channels=channels, fake_data=True, dynamic_gain=False),  # type: ignore
@@ -2009,7 +1991,7 @@ def test_ODReader_with_multiple_angles_and_a_ref() -> None:
         calibration_transformer=NullCalibrationTransformer(),
     ) as odr:
         for i, signal in enumerate(odr):
-            print(signal)
+            assert set(signal.ods) == {"1", "2"}
             if i == 3:
                 break
 
@@ -2492,31 +2474,20 @@ def test_setting_interval_while_sleeping_preserves_pause(monkeypatch: pytest.Mon
 
 
 @pytest.mark.slow
+@pytest.mark.timeout(10)
 def test_setting_interval_after_starting() -> None:
-    initial_interval = 2
+    initial_interval = 0.2
     with start_od_reading(
         make_channels("90", "REF"), interval=initial_interval, fake_data=True, calibration=False
     ) as od:
-        next(od)
-        with catchtime() as c:
-            next(od)
-            assert abs(c() - initial_interval) < 0.1
-
-        with catchtime() as c:
-            next(od)
-            assert abs(c() - initial_interval) < 0.1
-
-        new_interval = 4
-        od.set_interval(new_interval)
-        next(od)  # call it once, since it's possible
-
-        with catchtime() as c:
-            next(od)
-            assert abs(c() - new_interval) < 0.1
-
-        with catchtime() as c:
-            next(od)
-            assert abs(c() - new_interval) < 0.1
+        for interval in (initial_interval, 0.4):
+            if interval != initial_interval:
+                od.set_interval(interval)
+            next(od)  # Each timer takes an immediate reading.
+            for _ in range(2):
+                with catchtime() as elapsed:
+                    next(od)
+                assert elapsed() == pytest.approx(interval, abs=0.075)
 
         od.set_interval(None)
         assert od.interval is None

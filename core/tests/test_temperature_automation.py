@@ -8,14 +8,22 @@ from pioreactor.background_jobs.temperature_automation import TemperatureAutomat
 from pioreactor.whoami import get_unit_name
 
 from .utils import wait_for
+from .utils import wait_for_broker
 
 unit = get_unit_name()
+
+
+@pytest.fixture(autouse=True)
+def skip_sensor_delays(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Keep every sample and inference step. The fake sensor needs no settling time.
+    monkeypatch.setattr("pioreactor.background_jobs.temperature_automation.sleep", lambda _: None)
 
 
 @pytest.mark.slow
 def test_thermostat_automation() -> None:
     experiment = "test_thermostat_automation"
     with Thermostat(target_temperature=50, unit=unit, experiment=experiment) as automation_job:
+        wait_for_broker(automation_job.sub_client)
         # 85 is too high - clamps to MAX_TARGET_TEMP
         pubsub.publish(
             f"pioreactor/{unit}/{experiment}/temperature_automation/target_temperature/set",
@@ -84,7 +92,6 @@ def test_failed_inference_discards_heater_request(fault: str, monkeypatch: pytes
     def fail(*args: object) -> float:
         raise ValueError("inference failed")
 
-    monkeypatch.setattr("pioreactor.background_jobs.temperature_automation.sleep", lambda _: None)
     with TemperatureAutomationJob(unit=unit, experiment="failed-inference") as job:
         job.update_heater(40)
         writes: list[float] = []
@@ -270,7 +277,6 @@ def test_setting_heat_is_turned_off_when_paused() -> None:
 
 def test_inference_leaves_heater_off_when_temperature_automation_sleeps(monkeypatch) -> None:
     experiment = "test_inference_leaves_heater_off_when_temperature_automation_sleeps"
-    monkeypatch.setattr("pioreactor.background_jobs.temperature_automation.sleep", lambda _: None)
 
     with TemperatureAutomationJob(unit=unit, experiment=experiment) as t:
         t._update_heater(30)
@@ -289,7 +295,6 @@ def test_inference_leaves_heater_off_when_temperature_automation_sleeps(monkeypa
 
 def test_inference_restores_heater_while_temperature_automation_is_ready(monkeypatch) -> None:
     experiment = "test_inference_restores_heater_while_temperature_automation_is_ready"
-    monkeypatch.setattr("pioreactor.background_jobs.temperature_automation.sleep", lambda _: None)
 
     with TemperatureAutomationJob(unit=unit, experiment=experiment) as t:
         t._update_heater(30)
@@ -301,9 +306,8 @@ def test_inference_restores_heater_while_temperature_automation_is_ready(monkeyp
         assert t.heater_duty_cycle == 30
 
 
-def test_heating_disabled_during_inference_stays_off_after_inference(monkeypatch) -> None:
+def test_heating_disabled_during_inference_stays_off_after_inference() -> None:
     experiment = "test_heating_disabled_during_inference_stays_off_after_inference"
-    monkeypatch.setattr("pioreactor.background_jobs.temperature_automation.sleep", lambda _: None)
 
     with TemperatureAutomationJob(unit=unit, experiment=experiment) as t:
         t._update_heater(30)
@@ -319,9 +323,8 @@ def test_heating_disabled_during_inference_stays_off_after_inference(monkeypatch
         assert t.heater_duty_cycle == 0
 
 
-def test_heating_reduced_during_inference_stays_reduced_after_inference(monkeypatch) -> None:
+def test_heating_reduced_during_inference_stays_reduced_after_inference() -> None:
     experiment = "test_heating_reduced_during_inference_stays_reduced_after_inference"
-    monkeypatch.setattr("pioreactor.background_jobs.temperature_automation.sleep", lambda _: None)
 
     with TemperatureAutomationJob(unit=unit, experiment=experiment) as t:
         t._update_heater(30)
@@ -340,7 +343,6 @@ def test_heating_reduced_during_inference_stays_reduced_after_inference(monkeypa
 
 def test_heater_update_during_inference_is_applied_after_inference(monkeypatch) -> None:
     experiment = "test_heater_update_during_inference_is_applied_after_inference"
-    monkeypatch.setattr("pioreactor.background_jobs.temperature_automation.sleep", lambda _: None)
 
     with TemperatureAutomationJob(unit=unit, experiment=experiment) as t:
         t._update_heater(30)

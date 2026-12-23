@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
-import time
 from datetime import timedelta
+from threading import Timer
+from types import SimpleNamespace
 from typing import Any
 from typing import Callable
 
@@ -11,6 +12,7 @@ from pioreactor import structs
 from pioreactor.actions.led_intensity import lock_leds_temporarily
 from pioreactor.automations import events
 from pioreactor.automations.led import LEDSilent as Silent
+from pioreactor.automations.led import light_dark_cycle as cycle_module
 from pioreactor.automations.led.light_dark_cycle import LightDarkCycle
 from pioreactor.utils import local_intermittent_storage
 from pioreactor.utils.timing import current_utc_datetime
@@ -77,7 +79,9 @@ def test_we_respect_any_locks_on_leds_we_want_to_modify(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     experiment = "test_we_respect_any_locks_on_leds_we_want_to_modify"
-    monkeypatch.setattr("pioreactor.background_jobs.led_automation.time.sleep", lambda _: None)
+    monkeypatch.setattr(
+        "pioreactor.background_jobs.led_automation.time", SimpleNamespace(sleep=lambda _: None)
+    )
 
     with local_intermittent_storage("led_locks") as cache:
         for c in cache.iterkeys():
@@ -314,30 +318,37 @@ def test_light_dark_cycle_supports_sub_minute_phase_schedule() -> None:
 
 
 @pytest.mark.slow
-def test_light_dark_cycle_alternates_every_six_seconds_for_tenth_minute_phases() -> None:
-    experiment = "test_light_dark_cycle_alternates_every_six_seconds_for_tenth_minute_phases"
+def test_light_dark_cycle_alternates_every_six_seconds_for_tenth_minute_phases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = current_utc_datetime()
+    scheduled: list[Timer] = []
+
+    class ManualTimer(Timer):
+        def start(self) -> None:
+            scheduled.append(self)
+
+    monkeypatch.setattr(cycle_module, "current_utc_datetime", lambda: now)
+    monkeypatch.setattr(cycle_module, "Timer", ManualTimer)
+
     with LightDarkCycle(
         light_intensity=50,
         light_duration_minutes=0.1,
         dark_duration_minutes=0.1,
         unit=get_unit_name(),
-        experiment=experiment,
+        experiment="test_light_dark_cycle_alternates_every_six_seconds_for_tenth_minute_phases",
     ) as lc:
-        transitions: list[tuple[bool, float]] = []
-
-        assert wait_for(lambda: lc.light_active)
-        transitions.append((lc.light_active, time.monotonic()))
-
-        for expected_light_active in [False, True, False, True, False]:
-            assert wait_for(lambda: lc.light_active is expected_light_active, timeout=8.0)
-            transitions.append((lc.light_active, time.monotonic()))
-
-    assert [state for state, _ in transitions] == [True, False, True, False, True, False]
-    phase_durations = [
-        current_timestamp - previous_timestamp
-        for (_, previous_timestamp), (_, current_timestamp) in zip(transitions, transitions[1:])
-    ]
-    assert phase_durations == pytest.approx([6.0] * 5, abs=1.0)
+        assert lc.light_active
+        for phase, light_active in enumerate([False, True, False, True, False], start=1):
+            (timer,) = scheduled
+            scheduled.clear()
+            assert not timer.finished.is_set()
+            now += timedelta(seconds=timer.interval)
+            assert (now - lc._cycle_started_at).total_seconds() == pytest.approx(6 * phase, abs=0.01)
+            # Simulate a callback just past the boundary, including rounding at fractional minutes.
+            now += timedelta(milliseconds=1)
+            timer.function()
+            assert lc.light_active is light_active
 
 
 @pytest.fixture
