@@ -44,6 +44,17 @@ def test_patch_rc_uses_same_series_floor() -> None:
     assert create_rc.get_minimum_required_version_for_rc("26.5.3rc1") == "26.5.0"
 
 
+def test_rc_tags_do_not_count_as_releases() -> None:
+    create_rc = load_create_rc_module()
+
+    with (
+        patch.object(create_rc, "read_version_value", return_value="26.13.1.dev0"),
+        patch.object(create_rc, "get_existing_tag_versions", return_value=["26.13.0", "26.14.0rc0"]),
+        patch.object(create_rc, "get_existing_release_branch_versions", return_value=["26.14.0rc0"]),
+    ):
+        assert create_rc.compute_rc_version(None, "26.14") == ("26.14.0", "26.14.0rc1")
+
+
 def test_ensure_pre_update_script_uses_previous_series_floor(tmp_path: Path) -> None:
     create_rc = load_create_rc_module()
     create_rc.UPDATE_SCRIPTS_DIR = tmp_path

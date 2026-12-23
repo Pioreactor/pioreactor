@@ -282,7 +282,7 @@ def test_replay_after_rejoin_and_stale_notification(
     assert local_experiment("unit2") == "exp1"
 
 
-def test_collision_preserves_metadata_and_rollback(
+def test_collision_preserves_metadata_and_keeps_assignment(
     worker: sqlite3.Connection, client: FlaskClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     data = client.get("/api/workers/unit2/experiment_history").data
@@ -307,8 +307,8 @@ def test_collision_preserves_metadata_and_rollback(
     warning.assert_called_once()
     debug.assert_called_once_with(*warning.call_args.args)
     assert worker.execute("SELECT created_at FROM experiments").fetchall() == [("2022",)]
-    with pytest.raises(NotAssignedAnExperimentError):
-        local_experiment("unit2")
+    assert local_experiment("unit2") == "exp1"
+    assert worker.execute("SELECT count(*) FROM experiment_worker_assignments_history").fetchone() == (1,)
 
 
 def test_departure_preserves_assignment_and_rejects_late_refresh(

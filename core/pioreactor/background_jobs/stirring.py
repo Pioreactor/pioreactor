@@ -40,9 +40,9 @@ MAX_TARGET_RPM = 2_000.0
 START_KICK_SECONDS = 0.5
 # longer, and at 100%, to recover a stalled (decoupled) stir bar.
 STALL_KICK_SECONDS = 0.75
-# average volts at the fan during a kick: ~70% duty cycle at 5 V, ~29% at 12 V.
-# A 100% kick on a 12 V supply throws the stir bar instead of starting it.
-KICK_VOLTS = 3.5
+# A 5 V fan can stall on a partial kick. Full power at 12 V can throw the stir bar.
+FULL_KICK_MAX_VOLTS = 6.0
+HIGH_SUPPLY_KICK_VOLTS = 3.5
 # while dodging, wait this long after restarting for the stir bar to get back to speed before polling the RPM.
 # Polling sooner reads low, and the PID then raises the duty cycle until the RPM settles well above target.
 SECONDS_TO_REACH_TARGET_RPM = 3.0
@@ -571,11 +571,15 @@ class Stirrer(BackgroundJobWithDodging):
         return self._supply_voltage
 
     def kick_duty_cycle(self, duty_cycle: float) -> float:
-        """Duty cycle that puts ~KICK_VOLTS on the fan, and never less than `duty_cycle`."""
+        """Ramp from full duty at 6 V to 29% at 12 V, never below the running duty."""
         voltage = self.supply_voltage()
-        if voltage <= KICK_VOLTS:
+        if voltage <= FULL_KICK_MAX_VOLTS:
             return 100.0
-        return clamp(duty_cycle, 100.0 * KICK_VOLTS / voltage, 100.0)
+        if voltage >= 12.0:
+            return max(duty_cycle, 100.0 * HIGH_SUPPLY_KICK_VOLTS / voltage)
+        fraction = (voltage - FULL_KICK_MAX_VOLTS) / (12.0 - FULL_KICK_MAX_VOLTS)
+        kick_at_12v = 100.0 * HIGH_SUPPLY_KICK_VOLTS / 12.0
+        return max(duty_cycle, 100.0 - fraction * (100.0 - kick_at_12v))
 
     def spin_up(self, duty_cycle: float, kick_seconds: float, kick_duty_cycle: float | None = None) -> None:
         """Briefly kick to get the stir bar moving, then settle at `duty_cycle`."""

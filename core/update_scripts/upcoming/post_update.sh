@@ -4,6 +4,8 @@ set -xeu
 
 export LC_ALL=C
 
+bash "$(dirname "$0")/enable_local_bridge.sh"
+
 # This release renames MQTT topics these services subscribe to, so load the new code now.
 # Skip stopped services: `pio repair` starts the ones this unit needs.
 systemctl try-restart pioreactor_startup_run@monitor.service || :

@@ -39,6 +39,16 @@ def test_hotfix_release_uses_same_series_floor() -> None:
     assert create_release.get_minimum_required_version_for_release("26.4.1") == "26.4.0"
 
 
+def test_rc_tags_do_not_count_as_releases() -> None:
+    create_release = load_create_release_module()
+
+    with patch.object(create_release, "get_existing_tag_versions", return_value=["26.13.0", "26.14.0rc0"]):
+        assert create_release.determine_release_base("26.14", "26.13.1.dev0") == "26.14.0"
+
+    with patch.object(create_release, "get_existing_tag_versions", return_value=["26.14.0rc0", "26.14.0"]):
+        assert create_release.determine_release_base("26.14", "26.13.1.dev0") == "26.14.1"
+
+
 def test_ensure_pre_update_script_uses_previous_series_floor_for_first_release(tmp_path: Path) -> None:
     create_release = load_create_release_module()
     create_release.UPDATE_SCRIPTS_DIR = tmp_path

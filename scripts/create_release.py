@@ -261,8 +261,9 @@ def determine_release_base(series: str, current_version: str) -> str:
 
     for version in get_existing_tag_versions():
         if get_version_series(version) == series:
-            _, _, release, _ = parse_version(version)
-            highest_release = max(highest_release, release)
+            _, _, release, suffix = parse_version(version)
+            if not suffix:  # rc tags aren't releases
+                highest_release = max(highest_release, release)
 
     if current_series == series:
         _, _, current_release, suffix = parse_version(current_version)

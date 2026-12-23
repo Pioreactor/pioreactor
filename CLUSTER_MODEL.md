@@ -383,7 +383,10 @@ The main UI already has T7's warning (`Inventory.jsx`), so T7 covers the kiosk o
 `[mqtt] local_bridge=true` in the shared `config.ini`. Set `local_bridge=false` in
 a worker's `unit_config.ini` to opt that unit out. Reboot the affected worker after
 changing the setting. Its `[storage] database` must already exist or the bridge
-fails to start. The leader, including a leader that also runs jobs, uses its
+fails to start. The next release turns the bridge on for existing clusters. Its
+`enable_local_bridge.sh` starts each worker's broker, and sets
+`local_bridge=false` in the `unit_config.ini` of a worker whose broker doesn't
+start or rejects the configured MQTT login. The leader, including a leader that also runs jobs, uses its
 existing broker and cluster writer.
 
 - **Worker to leader.** Jobs connect to `127.0.0.1:1883`. Mosquitto forwards matching
@@ -697,13 +700,13 @@ A missing or mismatched local experiment leaves the unit's files and caches
 intact. Successful cleanup lets a reused name start with fresh local state.
 
 Delivery is best effort. A worker that misses deletion keeps its local data
-and may reject a reused name. Periodic refresh never infers deletion from an
+and its old creation time if the name is reused. Periodic refresh never infers deletion from an
 absent experiment. [Offline deletion reconciliation](https://github.com/Pioreactor/pioreactor-tickets/blob/main/pio-r5nm.md)
 is deferred.
 
 **Name collisions ([pio-2fpi](https://github.com/Pioreactor/pioreactor-tickets/blob/main/pio-2fpi.md)).**
 If a local experiment has the same name but a different `created_at`, the worker
-preserves local metadata and skips the conflicting assignment. It logs a
+preserves local metadata and still applies the assignment. It logs a
 warning on assignment notifications and a debug message on periodic refresh.
 Creation time is only a heuristic.
 Readings still use the name, so an export can mix runs and use the wrong time

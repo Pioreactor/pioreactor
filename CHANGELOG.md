@@ -24,7 +24,9 @@
  - Added `workers_at_first_assignment` to `manifest.json` in experiment exports. It lists each Pioreactor’s model, model version, and software version as known to the leader when first assigned. Missing values and versions for assignments made before this update appear as `null`.
  - Performance improvements.
  - Added `events/<family>_automation` for subscribers that need each new automation event. To read the current result when connecting, subscribe to the retained `<family>_automation/latest_event` setting.
- - Added a local MQTT bridge so workers can keep recording readings in their own database while disconnected from the leader and forward queued readings on reconnect. Set `local_bridge=true` under `[mqtt]` in the shared `config.ini` or an individual worker’s `unit_config.ini`, then reboot the affected workers. Each needs an existing local database.
+ - Added a local MQTT bridge so workers can keep recording readings in their own database while disconnected from the leader and forward queued readings on reconnect. It is on by default: this update sets `local_bridge=true` under `[mqtt]` in `config.ini`, unless you already set it, and starts it on each worker without a reboot.
+   - Workers flashed with a worker-only image, or in clusters with a custom MQTT password, can’t use it. The update sets `local_bridge=false` in their `unit_config.ini`, and they keep connecting to the leader.
+   - To turn it off, set `local_bridge=false` in the shared `config.ini` or in a worker’s `unit_config.ini`, then reboot the affected workers.
  - New installs default to `target_rpm_during_od_reading=400`, so with OD dodging the stir bar slows to 400 RPM during OD readings instead of stopping.
  - The stirring calibration now covers 10-70% duty cycle by default, so it includes the low RPMs used while dodging. Recalibrate stirring to benefit.
  - Stirring now warns when the supply voltage differs by more than 1 V from the voltage its stirring calibration was made at, for example a calibration made at 5 V on a unit now powered at 12 V. Recalibrate stirring when you see this.
@@ -39,7 +41,7 @@
  - Fixed duplicate automation history entries when a job reconnected to MQTT.
  - Raised `events/led_change` to MQTT QoS 1 so a bridged worker can queue LED changes while disconnected and forward them when the leader returns.
  - Fixed stirring settling ~30% above its target RPM when dodging OD readings. Thanks to felpeg for reporting!
- - Fixed the stir bar being thrown off at start-up on 12 V supplies (like the 40 ml XR with external power). The kick that gets the stirring fan going was always 100% duty cycle. It's now scaled to the supply voltage: about 70% at 5 V and about 30% at 12 V. This also applies when resuming stirring, after each OD reading when dodging, and during stirring calibration. The kick to recover a stalled stir bar is still 100%. Thanks to Teo for the measurements!
+ - Fixed the stir bar being thrown off at start-up on 12 V supplies (like the 40 ml XR with external power). The kick that gets the stirring fan going was always 100% duty cycle. The kick stays at 100% through 6 V and decreases linearly to about 29% at 12 V, always at least the running duty cycle. This also applies when resuming stirring, after each OD reading when dodging, and during stirring calibration. The kick to recover a stalled stir bar is still 100%. Thanks to Teo for the measurements!
  - Fixed stirring failing to start, or to change its target RPM, when the active stirring calibration has no duty cycle for the target RPM. It now warns and uses its learned duty cycle instead.
  - Fixed a new experiment inheriting cached values and retained MQTT messages when you reused a deleted experiment’s name.
 

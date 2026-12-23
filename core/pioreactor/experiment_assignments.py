@@ -52,11 +52,13 @@ def apply_history(history: WorkerHistory) -> set[str]:
         db.execute("PRAGMA foreign_keys = ON")
         db.execute("BEGIN IMMEDIATE")
         conflicts = save_experiments(db, history.assignments)
-        active = current[0] if current and current[0].experiment not in conflicts else None
+        # Readings are stored by experiment name, so a name clash keeps the assignment too. Every unit
+        # starts with its own "Demo experiment", for example.
+        active = current[0] if current else None
         # Changing the current row fires the history triggers. Apply the leader's
         # exact timestamps and versions afterwards, in the same transaction.
         update_current_assignment(db, history.pioreactor_unit, active)
-        save_assignment_history(db, history, conflicts)
+        save_assignment_history(db, history)
     return conflicts
 
 
@@ -94,7 +96,7 @@ def update_current_assignment(db: sqlite3.Connection, unit: str, active: Assignm
         )
 
 
-def save_assignment_history(db: sqlite3.Connection, history: WorkerHistory, conflicts: set[str]) -> None:
+def save_assignment_history(db: sqlite3.Connection, history: WorkerHistory) -> None:
     db.executemany(
         """INSERT INTO experiment_worker_assignments_history
            (pioreactor_unit, experiment, assigned_at, unassigned_at, model_name, model_version, software_version)
@@ -104,9 +106,5 @@ def save_assignment_history(db: sqlite3.Connection, history: WorkerHistory, conf
              model_version = excluded.model_version, software_version = excluded.software_version
            WHERE (unassigned_at, model_name, model_version, software_version) IS NOT
                  (excluded.unassigned_at, excluded.model_name, excluded.model_version, excluded.software_version)""",
-        (
-            {"unit": history.pioreactor_unit, **asdict(a)}
-            for a in history.assignments
-            if a.experiment not in conflicts
-        ),
+        ({"unit": history.pioreactor_unit, **asdict(a)} for a in history.assignments),
     )

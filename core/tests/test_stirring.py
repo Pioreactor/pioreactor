@@ -140,7 +140,7 @@ def test_initial_startup_publishes_kick_to_pwm(monkeypatch) -> None:
 
     with start_stirring(target_rpm=500, unit=unit, experiment=exp, use_rpm=False):
         assert wait_for(
-            lambda: any(70.0 in payload.values() for payload in observed_dc_payloads),
+            lambda: any(100.0 in payload.values() for payload in observed_dc_payloads),
             timeout=3.0,
         )
 
@@ -894,9 +894,15 @@ def test_dodging_only_corrects_the_duty_cycle_once_the_stir_bar_is_back_to_speed
 @pytest.mark.parametrize(
     ("voltage", "duty_cycle", "expected_kick"),
     [
-        (5.0, 30.0, 70.0),
+        (5.0, 30.0, 100.0),
+        (5.2, 30.0, 100.0),
+        (5.9, 30.0, 100.0),
+        (6.0, 30.0, 100.0),
+        (9.0, 30.0, 64.583333),
+        (9.0, 75.0, 75.0),
         (12.0, 15.0, 100 * 3.5 / 12),
         (12.0, 40.0, 40.0),  # never kick below the working duty cycle
+        (14.0, 15.0, 25.0),
         (3.3, 30.0, 100.0),
     ],
 )

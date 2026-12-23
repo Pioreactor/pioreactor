@@ -84,9 +84,9 @@ packaged listener on port 9001 is no longer available.
 
 ## Worker MQTT bridge
 
-Set `local_bridge=true` under `[mqtt]` in the individual worker configuration,
-and reboot the idle worker. To switch back, set it to `false` and
-reboot. The Raspberry Pi image and release update install the systemd units.
+The bridge is on by default (`local_bridge=true` under `[mqtt]` in the shared
+configuration). To turn it off for one worker, set it to `false` in that worker's
+`unit_config.ini` and reboot the idle worker. The Raspberry Pi image and release update install the systemd units.
 The leader keeps its usual broker and cluster-wide database writer.
 
 On a bridged worker, jobs connect to `127.0.0.1:1883`, the local `/mqtt`
