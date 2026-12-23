@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+import math
 import typing as t
 from datetime import datetime
 from time import monotonic
@@ -99,10 +100,15 @@ def validate_bioreactor_value(
 ) -> float:
     metadata = _get_bioreactor_variable_definition(variable_name)
 
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid value for bioreactor variable `{variable_name}`.")
     try:
         parsed = _coerce_to_float(value)
-    except (TypeError, ValueError) as e:
+    except (TypeError, ValueError, OverflowError) as e:
         raise ValueError(f"Invalid value for bioreactor variable `{variable_name}`.") from e
+    # NaN passes range checks but becomes NULL in SQLite and JSON.
+    if not math.isfinite(parsed):
+        raise ValueError(f"Value for bioreactor variable `{variable_name}` must be finite.")
 
     minimum = metadata.minimum
     maximum = metadata.maximum
@@ -133,10 +139,26 @@ def get_bioreactor_value(experiment: pt.Experiment, variable_name: str) -> float
 
 
 def get_all_bioreactor_values(experiment: pt.Experiment) -> dict[str, float]:
-    return {
-        variable_name: get_bioreactor_value(experiment, variable_name)
-        for variable_name in _BIOREACTOR_VARIABLES
-    }
+    with local_persistent_storage("bioreactor") as cache, cache.transaction():
+        return {name: _read_bioreactor_value(cache, experiment, name) for name in _BIOREACTOR_VARIABLES}
+
+
+def set_bioreactor_values(
+    experiment: pt.Experiment, values: dict[str, object]
+) -> dict[str, tuple[float | None, float]]:
+    """Commit one edit before publishing any of it. Return old and new values for the log."""
+    updates = {name: validate_bioreactor_value(name, value) for name, value in values.items()}
+    changes: dict[str, tuple[float | None, float]] = {}
+    with local_persistent_storage("bioreactor") as cache, cache.transaction():
+        for name, value in updates.items():
+            try:
+                previous = _read_bioreactor_value(cache, experiment, name)
+            except ValueError:
+                # An explicit correction can replace an invalid value saved by an older version.
+                previous = None
+            cache[(experiment, name)] = value
+            changes[name] = previous, value
+    return changes
 
 
 def set_bioreactor_value(experiment: pt.Experiment, variable_name: str, value: object) -> float:

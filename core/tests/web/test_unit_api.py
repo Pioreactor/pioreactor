@@ -29,6 +29,7 @@ from pioreactor.utils import local_persistent_storage
 from pioreactor.utils.sqlite_cache import cache as SqliteCache
 from pioreactor.web import unit_api
 from pioreactor.web.app import HOSTNAME
+from tests.utils import FakeMQTTClient
 
 
 class FakeTaskResult:
@@ -1227,13 +1228,11 @@ def test_get_bioreactor_values_endpoint_returns_persisted_values(client) -> None
     assert data["values"]["alt_media_fraction"] == pytest.approx(0.3)
 
 
-def test_update_bioreactor_values_endpoint_persists_and_publishes(client, monkeypatch) -> None:
-    captured: list[tuple[str, str, str, object]] = []
+def test_update_bioreactor_values_endpoint_persists_and_publishes(
+    client: FlaskClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mqtt = FakeMQTTClient()
     logged: list[str] = []
-
-    def fake_set_and_publish_bioreactor_value(mqtt_client, unit, experiment, variable_name, value) -> float:
-        captured.append((unit, experiment, variable_name, value))
-        return float(value)
 
     class FakeLogger:
         def info(self, message: str) -> None:
@@ -1242,10 +1241,7 @@ def test_update_bioreactor_values_endpoint_persists_and_publishes(client, monkey
         def clean_up(self) -> None:
             pass
 
-    monkeypatch.setattr(
-        "pioreactor.web.unit_api.set_and_publish_bioreactor_value",
-        fake_set_and_publish_bioreactor_value,
-    )
+    monkeypatch.setattr(unit_api, "create_client", lambda: mqtt)
     monkeypatch.setattr("pioreactor.web.unit_api.create_logger", lambda *args, **kwargs: FakeLogger())
 
     resp = client.patch(
@@ -1255,9 +1251,12 @@ def test_update_bioreactor_values_endpoint_persists_and_publishes(client, monkey
 
     assert resp.status_code == 200
     assert resp.get_json() == {"status": "success"}
-    assert captured == [
-        ("localhost", "exp1", "current_volume_ml", 11.2),
-        ("localhost", "exp1", "alt_media_fraction", 0.3),
+    values = client.get("/unit_api/bioreactor/experiments/exp1").get_json()["values"]
+    assert values["current_volume_ml"] == 11.2
+    assert values["alt_media_fraction"] == 0.3
+    assert [topic for topic, _, retain in mqtt.published if retain] == [
+        f"pioreactor/{HOSTNAME}/exp1/bioreactor/current_volume_ml",
+        f"pioreactor/{HOSTNAME}/exp1/bioreactor/alt_media_fraction",
     ]
     assert logged == [
         "Updated current_volume_ml from 14.0 mL to 11.2 mL.",
@@ -1265,22 +1264,38 @@ def test_update_bioreactor_values_endpoint_persists_and_publishes(client, monkey
     ]
 
 
-def test_update_bioreactor_values_endpoint_rejects_out_of_range_values(client, monkeypatch) -> None:
-    def fake_set_and_publish_bioreactor_value(_mqtt_client, _unit, experiment, variable_name, value) -> float:
-        return set_bioreactor_value(experiment, variable_name, value)
+@pytest.mark.parametrize("invalid", [100.0, -1, "nan", True, None])
+def test_invalid_bioreactor_patch_neither_persists_nor_publishes(
+    client: FlaskClient, monkeypatch: pytest.MonkeyPatch, invalid: object
+) -> None:
+    mqtt = FakeMQTTClient()
+    monkeypatch.setattr(unit_api, "create_client", lambda: mqtt)
+    monkeypatch.setattr(unit_api, "create_logger", lambda *args, **kwargs: Mock())
+    path = "/unit_api/bioreactor/experiments/exp1"
+    before = client.get(path).get_json()
 
-    monkeypatch.setattr(
-        "pioreactor.web.unit_api.set_and_publish_bioreactor_value",
-        fake_set_and_publish_bioreactor_value,
-    )
-
-    resp = client.patch(
-        "/unit_api/bioreactor/experiments/exp1",
-        json={"values": {"efflux_tube_volume_ml": 100.0}},
-    )
+    resp = client.patch(path, json={"values": {"current_volume_ml": 10, "efflux_tube_volume_ml": invalid}})
 
     assert resp.status_code == 400
     assert "efflux_tube_volume_ml" in resp.get_json()["error"]
+    assert not mqtt.published
+    assert client.get(path).get_json() == before
+
+
+def test_valid_patch_replaces_volume_previously_stored_as_null(
+    client: FlaskClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mqtt = FakeMQTTClient()
+    monkeypatch.setattr(unit_api, "create_client", lambda: mqtt)
+    monkeypatch.setattr(unit_api, "create_logger", lambda *args, **kwargs: Mock())
+    path = "/unit_api/bioreactor/experiments/exp1"
+    with local_persistent_storage("bioreactor") as cache:
+        cache[("exp1", "current_volume_ml")] = None  # SQLite stored NaN as NULL.
+
+    assert client.get(path).status_code == 409
+    assert client.patch(path, json={"values": {"current_volume_ml": "12.5"}}).status_code == 200
+    assert client.get(path).get_json()["values"]["current_volume_ml"] == 12.5
+    assert len(mqtt.published) == 1
 
 
 def test_run_job_rejects_manual_add_media_that_reaches_safety_threshold(client, monkeypatch) -> None:

@@ -5,7 +5,6 @@ import json
 import os
 import shutil
 import zipfile
-from copy import copy
 from functools import wraps
 from io import BytesIO
 from pathlib import Path
@@ -35,7 +34,8 @@ from pioreactor.actions.led_intensity import read_led_intensities
 from pioreactor.background_jobs.base import format_with_optional_units
 from pioreactor.bioreactor import get_all_bioreactor_values
 from pioreactor.bioreactor import get_bioreactor_value
-from pioreactor.bioreactor import set_and_publish_bioreactor_value
+from pioreactor.bioreactor import publish_bioreactor_value
+from pioreactor.bioreactor import set_bioreactor_values
 from pioreactor.calibrations import CALIBRATION_PATH
 from pioreactor.calibrations.registry import get_calibration_protocols as get_calibration_protocols_registry
 from pioreactor.camera import camera_auto_capture_is_enabled
@@ -1550,7 +1550,10 @@ def get_pwm_duty_cycle_setting() -> ResponseReturnValue:
 
 @unit_api_bp.route("/bioreactor/experiments/<experiment>", methods=["GET"])
 def get_bioreactor_values(experiment: str) -> ResponseReturnValue:
-    return jsonify({"values": get_all_bioreactor_values(experiment)})
+    try:
+        return jsonify({"values": get_all_bioreactor_values(experiment)})
+    except ValueError as e:
+        abort_with(409, str(e), remediation="Correct the invalid value with a PATCH to this endpoint.")
 
 
 @unit_api_bp.route("/bioreactor/experiments/<experiment>", methods=["PATCH"])
@@ -1584,20 +1587,17 @@ def update_bioreactor_values(experiment: str) -> ResponseReturnValue:
                 pub_client=mqtt_client,
             )
             try:
-                for variable_name, value in values.items():
-                    previous_value = copy(get_bioreactor_value(experiment, variable_name))
-                    updated_value = set_and_publish_bioreactor_value(
-                        mqtt_client,
-                        HOSTNAME,
-                        experiment,
-                        variable_name,
-                        value,
-                    )
+                changes = set_bioreactor_values(experiment, values)
+                for variable_name, (previous_value, updated_value) in changes.items():
+                    publish_bioreactor_value(mqtt_client, HOSTNAME, experiment, variable_name, updated_value)
                     units = BIOREACTOR_VARIABLE_UNITS.get(variable_name)
+                    previous = (
+                        format_with_optional_units(previous_value, units)
+                        if previous_value is not None
+                        else "an invalid value"
+                    )
                     logger.info(
-                        f"Updated {variable_name} from "
-                        f"{format_with_optional_units(previous_value, units)} to "
-                        f"{format_with_optional_units(updated_value, units)}."
+                        f"Updated {variable_name} from {previous} to {format_with_optional_units(updated_value, units)}."
                     )
             finally:
                 logger.clean_up()

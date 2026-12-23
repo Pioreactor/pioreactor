@@ -31,6 +31,18 @@ def test_set_bioreactor_value_persists() -> None:
     assert bioreactor.get_all_bioreactor_values(experiment)["current_volume_ml"] == pytest.approx(12.5)
 
 
+@pytest.mark.parametrize("value", [float("nan"), "NaN", "inf", "-inf", "1e400", True, False])
+def test_invalid_numbers_cannot_replace_a_bioreactor_value(value: object) -> None:
+    experiment = "invalid_bioreactor_number"
+    variable = "cumulative_waste_removed_ml"
+    bioreactor.set_bioreactor_value(experiment, variable, 12.0)
+
+    with pytest.raises(ValueError, match=variable):
+        bioreactor.set_bioreactor_value(experiment, variable, value)
+
+    assert bioreactor.get_bioreactor_value(experiment, variable) == 12.0
+
+
 @pytest.mark.parametrize(
     ("variable_name", "value"),
     [
