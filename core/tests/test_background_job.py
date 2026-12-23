@@ -524,6 +524,9 @@ def test_dynamically_added_settable_setting_requires_supported_datatype() -> Non
     ("setting", "datatype", "payload", "previous_value"),
     [
         ("float_setting", "float", b"invalid", 1.5),
+        ("float_setting", "float", b"nan", 1.5),
+        ("float_setting", "float", b"-inf", 1.5),
+        ("float_setting", "float", b"1e999", 1.5),
         ("integer_setting", "integer", b"1.5", 2),
         ("boolean_setting", "boolean", b"invalid", True),
         ("json_setting", "json", b"{", {"value": 1}),

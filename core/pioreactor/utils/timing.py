@@ -5,9 +5,9 @@ from contextlib import suppress
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
-from math import isfinite
 from threading import Event
 from threading import Thread
+from threading import TIMEOUT_MAX
 from time import perf_counter
 
 
@@ -67,6 +67,12 @@ def to_datetime(timestamp: str) -> datetime:
     return dt.replace(tzinfo=timezone.utc)
 
 
+def validate_timer_interval(interval: float) -> None:
+    """Reject unusable timeouts before starting a thread or replacing a running timer."""
+    if not 0 < interval <= TIMEOUT_MAX:
+        raise ValueError("interval must be finite and positive and fit within the system timer limit.")
+
+
 class RepeatedTimer:
     """
     A class for repeating a function in the background exactly every N seconds.
@@ -114,8 +120,7 @@ class RepeatedTimer:
     ) -> None:
         from pioreactor.logging import create_logger
 
-        if not isfinite(interval) or interval <= 0:
-            raise ValueError("interval must be finite and positive.")
+        validate_timer_interval(interval)
 
         self.interval = interval
         self.function = function

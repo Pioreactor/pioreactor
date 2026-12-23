@@ -1443,8 +1443,8 @@ class ODReader(BackgroundJob):
         )
 
     def set_interval(self, interval: float | None) -> None:
-        if (interval is not None) and interval <= 0:
-            raise ValueError("interval must be positive or None")
+        if interval is not None:
+            timing.validate_timer_interval(interval)
 
         self.interval = interval
         self.ir_led_reference_transformer.set_interval(interval)
@@ -1797,8 +1797,8 @@ def start_od_reading(
     if maybe_job_id is not None:
         raise exc.JobPresentError(f"od_reading is already running (job_id={maybe_job_id}). Skipping.")
 
-    if interval is not None and interval <= 0:
-        raise ValueError("interval must be positive.")
+    if interval is not None:
+        timing.validate_timer_interval(interval)
 
     if not channels:
         raise ValueError("Need to supply at least one photodiode channel.")
@@ -1996,6 +1996,11 @@ def click_od_reading(
             f"Invalid [od_reading.config] seconds_between_readings={default_interval}. Expected a value > 0."
         )
     run_interval = interval if interval is not None else (None if snapshot else default_interval)
+    if run_interval is not None:
+        try:
+            timing.validate_timer_interval(run_interval)
+        except ValueError as e:
+            raise click.BadParameter(str(e), param_hint="--interval") from e
     penalizer = (
         config.getfloat("od_reading.config", "smoothing_penalizer", fallback=3.0) / run_interval
         if (run_interval is not None)

@@ -4,6 +4,7 @@ import signal
 import threading
 import typing as t
 from copy import copy
+from math import isfinite
 from os import environ
 from os import getpid
 from time import sleep
@@ -56,7 +57,10 @@ def cast_bytes_to_type(value: bytes, type_: str) -> t.Any:
     if type_ == "string":
         return value.decode()
     elif type_ == "float":
-        return float(value)
+        number = float(value)
+        if not isfinite(number):
+            raise ValueError("Expected a finite number.")
+        return number
     elif type_ == "integer":
         return int(value)
     elif type_ == "boolean":

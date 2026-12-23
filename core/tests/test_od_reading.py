@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 import pioreactor.background_jobs.od_reading as od_reading_module
 import pytest
+from click.testing import CliRunner
 from msgspec.json import decode
 from pioreactor import exc
 from pioreactor import structs
@@ -2123,6 +2124,13 @@ def test_only_one_ref_channel_allowed() -> None:
             pass
 
 
+@pytest.mark.parametrize("interval", ["0", "-1", "nan", "inf", "1e30"])
+def test_click_od_reading_rejects_invalid_interval(interval: str) -> None:
+    result = CliRunner().invoke(click_od_reading, ["--interval", interval, "--fake-data", "--snapshot"])
+    assert result.exit_code == 2
+    assert "--interval" in result.output
+
+
 def test_click_od_reading_errors_cleanly_when_seconds_between_readings_is_zero() -> None:
     with temporary_config_change(config, "od_reading.config", "seconds_between_readings", "0"):
         with pytest.raises(ValueError, match=r"seconds_between_readings=0\.0.*> 0"):
@@ -2443,6 +2451,25 @@ def test_mandys_calibration() -> None:
         ]
     )
     assert 0.0 < mcal.y_to_x(0.002, enforce_bounds=True) < 1.0
+
+
+def test_invalid_interval_preserves_running_reader(monkeypatch: pytest.MonkeyPatch) -> None:
+    with start_od_reading(
+        make_channels("90", "REF"), interval=None, fake_data=True, calibration=False, estimator=False
+    ) as od:
+        sampled = Event()
+        monkeypatch.setattr(od, "record_from_adc", sampled.set)
+        od.set_interval(0.05)
+        timer = od.record_from_adc_timer
+        assert sampled.wait(1.0)
+        for invalid in (0, -1, float("nan"), float("inf"), 1e30):
+            with pytest.raises(ValueError):
+                od.set_interval(invalid)
+            assert od.interval == 0.05
+            assert od.record_from_adc_timer is timer
+            assert not timer.event.is_set()
+        sampled.clear()
+        assert sampled.wait(1.0)
 
 
 @pytest.mark.slow
