@@ -12,6 +12,13 @@ from pioreactor.unit_model import report_model_to_leader
 from pioreactor.unit_model import save_local_model
 
 
+def _echo_model_assignment(model_name: str | None, model_version: str | None, json_output: bool) -> None:
+    if json_output:
+        click.echo(json.dumps({"model_name": model_name, "model_version": model_version}))
+    else:
+        click.echo(format_model_assignment(model_name, model_version))
+
+
 def format_model_assignment(model_name: str | None, model_version: str | None) -> str:
     if model_name is None or model_version is None:
         return "No model assigned."
@@ -28,10 +35,7 @@ def model() -> None:
 @click.option("--json", "json_output", is_flag=True, help="output as json")
 def get_model(json_output: bool) -> None:
     model_name, model_version = get_local_model() or (None, None)
-    if json_output:
-        click.echo(json.dumps({"model_name": model_name, "model_version": model_version}))
-    else:
-        click.echo(format_model_assignment(model_name, model_version))
+    _echo_model_assignment(model_name, model_version, json_output)
 
 
 @model.command(name="set", short_help="save and print this unit's model")
@@ -50,10 +54,7 @@ def set_model(model_name: str, model_version: str, json_output: bool) -> None:
     from pioreactor.config import leader_address
 
     report_model_to_leader(leader_address, model_name, model_version)
-    if json_output:
-        click.echo(json.dumps({"model_name": model_name, "model_version": model_version}))
-    else:
-        click.echo(format_model_assignment(model_name, model_version))
+    _echo_model_assignment(model_name, model_version, json_output)
 
 
 @model.command(name="adopt", hidden=True, short_help="save the leader's record of this model, if unset")
@@ -69,7 +70,4 @@ def adopt_model(json_output: bool) -> None:
         model_name, model_version = adopt_leader_model() or (None, None)
     except (UnknownModelAssignedError, HTTPException) as error:
         raise click.ClickException(str(error)) from error
-    if json_output:
-        click.echo(json.dumps({"model_name": model_name, "model_version": model_version}))
-    else:
-        click.echo(format_model_assignment(model_name, model_version))
+    _echo_model_assignment(model_name, model_version, json_output)

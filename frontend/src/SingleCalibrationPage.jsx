@@ -1,3 +1,4 @@
+import { downloadBlob } from "./utils/download";
 import useDocumentTitle from "./hooks/useDocumentTitle";
 import PageHeader from "./components/PageHeader";
 import { useEffect, useState, useCallback } from "react";
@@ -238,14 +239,7 @@ function DownloadCalibrationYaml({ pioreactorUnit, calibrationName, calibration,
     try {
       const yamlText = calibrationToYaml(calibration, pioreactorUnit, calibrationName);
       const blob = new Blob([yamlText], { type: "application/x-yaml" });
-      const url = window.URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.setAttribute("download", `${calibrationName}.yaml`);
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      window.URL.revokeObjectURL(url);
+      downloadBlob(blob, `${calibrationName}.yaml`);
     } catch (error) {
       console.error("Download failed:", error);
       onError?.("Unable to download calibration YAML.");

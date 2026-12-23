@@ -1,3 +1,4 @@
+import { submitEventLog } from "./utils/logs";
 import useDocumentTitle from "./hooks/useDocumentTitle";
 import { useState, useEffect } from 'react';
 
@@ -79,17 +80,6 @@ function Logs(props) {
   }
 
 
-  const handleSubmitDialog = async (newLog) => {
-    const { pioreactor_unit, experiment, ...eventLog } = newLog;
-    const response = await fetch(`/api/workers/${pioreactor_unit}/experiments/${experimentPathSegment(experiment)}/logs`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(eventLog),
-    });
-    if (!response.ok) {
-      throw new Error('Failed to submit new log entry.');
-    }
-  };
 
   const exportLogsQueryParams = new URLSearchParams();
   if (experimentMetadata.experiment) {
@@ -111,7 +101,7 @@ function Logs(props) {
               defaultPioreactor={pioreactorUnit || ''}
               defaultExperiment={experimentMetadata.experiment}
               availableUnits={assignedUnits}
-              onSubmit={handleSubmitDialog}
+              onSubmit={submitEventLog}
             />
             <Button to={exportLogsHref} component={Link} color="primary">
               <DownloadIcon fontSize="small" sx={textIcon}/> Export logs

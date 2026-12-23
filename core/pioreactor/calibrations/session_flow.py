@@ -46,6 +46,12 @@ __all__ = [
 ]
 
 
+def _default_or_raise[T](name: Str, default: T | None) -> T:
+    if default is None:
+        raise ValueError(f"Missing '{name}'.")
+    return default
+
+
 def _parse_float_input(name: Str, value: object) -> Float:
     if isinstance(value, (int, float)):
         return float(value)
@@ -199,9 +205,7 @@ class SessionInputs:
     def bool(self, name: Str, default: bool | None = None) -> bool:
         value = self._get_raw(name)
         if value is None or value == "":
-            if default is None:
-                raise ValueError(f"Missing '{name}'.")
-            return default
+            return _default_or_raise(name, default)
         if isinstance(value, bool):
             return value
         if isinstance(value, (int, float)):
@@ -217,9 +221,7 @@ class SessionInputs:
     def choice(self, name: Str, options: Iterable[Str], default: Str | None = None) -> Str:
         value = self._get_raw(name)
         if value is None or value == "":
-            if default is None:
-                raise ValueError(f"Missing '{name}'.")
-            return default
+            return _default_or_raise(name, default)
         if not isinstance(value, str):
             raise ValueError(f"Invalid '{name}', expected string.")
         value = value.strip()
@@ -230,9 +232,7 @@ class SessionInputs:
     def float_list(self, name: Str, default: list[Float] | None = None) -> list[Float]:
         value = self._get_raw(name)
         if value is None or value == "":
-            if default is None:
-                raise ValueError(f"Missing '{name}'.")
-            return default
+            return _default_or_raise(name, default)
         if isinstance(value, list):
             if not value:
                 raise ValueError(f"'{name}' cannot be empty.")

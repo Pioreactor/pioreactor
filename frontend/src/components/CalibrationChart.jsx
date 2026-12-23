@@ -1,3 +1,4 @@
+import { downloadBlob } from "../utils/download";
 import { cloneChartSvg } from "../utils/chartExport";
 import useChartTheme from "../theme/useChartTheme";
 import { uiColors } from "../theme/colors";
@@ -62,17 +63,6 @@ function CalibrationChart({ calibrations, deviceName, unitsColorMap, highlighted
     return `${safeName}.${extension}`;
   };
 
-  const triggerBlobDownload = (blob, filename) => {
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = filename;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
-  };
-
   const triggerDataUrlDownload = (dataUrl, filename) => {
     const link = document.createElement("a");
     link.href = dataUrl;
@@ -108,7 +98,7 @@ function CalibrationChart({ calibrations, deviceName, unitsColorMap, highlighted
     const svgBlob = new Blob([svgWithHeader], { type: "image/svg+xml;charset=utf-8" });
 
     if (format === "svg") {
-      triggerBlobDownload(svgBlob, getDownloadFilename("svg"));
+      downloadBlob(svgBlob, getDownloadFilename("svg"));
       return;
     }
 

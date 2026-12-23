@@ -1,3 +1,4 @@
+import { submitEventLog } from "../utils/logs";
 import { ZebraTableRow } from "./TableRows";
 import { LogTableCell as StyledTableCell, LogTimeTableCell as StyledTimeTableCell, LogSourceTableCell as StyledSourceTableCell } from "./LogTableCells";
 import React, { useState, useEffect, useCallback } from 'react';
@@ -151,17 +152,6 @@ function LogTableByUnit({ experiment, unit, level="info", byDuration=false, expe
   }, [client, experiment, level, onMessage, unit, subscribeToTopic, unsubscribeFromTopic]);
 
 
-  const handleSubmitDialog = async (newLog) => {
-    const { pioreactor_unit, experiment, ...eventLog } = newLog;
-    const response = await fetch(`/api/workers/${pioreactor_unit}/experiments/${experimentPathSegment(experiment)}/logs`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(eventLog),
-    });
-    if (!response.ok) {
-      throw new Error('Failed to submit new log entry.');
-    }
-  };
 
   return (
     <Card>
@@ -216,7 +206,7 @@ function LogTableByUnit({ experiment, unit, level="info", byDuration=false, expe
             defaultPioreactor={unit}
             defaultExperiment={experiment || '<All experiments>'}
             availableUnits={[unit]}
-            onSubmit={handleSubmitDialog}
+            onSubmit={submitEventLog}
           />}
           <Button
             to={(experiment === "$experiment") ? `/system-logs/${unit}` :  `/logs/${unit}`}

@@ -1,3 +1,5 @@
+import { getIndicatorDotColor, getIndicatorLabel } from "./utils/unitStatus";
+import { downloadBlob } from "./utils/download";
 import useDocumentTitle from "./hooks/useDocumentTitle";
 import PageHeader from "./components/PageHeader";
 import { uiColors } from "./theme/colors";
@@ -39,7 +41,7 @@ import PioreactorIcon from "./components/PioreactorIcon";
 import PioreactorIconWithModel from "./components/PioreactorIconWithModel";
 import { getConfig } from "./utils/config";
 import { byUnit, compareNatural, sortNatural } from "./utils/naturalSort";
-import { disconnectedGrey, lostRed, inactiveGrey, readyGreen } from "./utils/color";
+import { lostRed, inactiveGrey, readyGreen } from "./utils/color";
 import PlayCircleOutlinedIcon from '@mui/icons-material/PlayCircleOutlined';
 import Snackbar from './components/Snackbar';
 import Menu from "@mui/material/Menu";
@@ -529,38 +531,7 @@ function WorkerCard({
     }
   }
 
-  const getIndicatorDotColor = (state) => {
-    if (state === "disconnected") {
-      return disconnectedGrey
-    }
-    else if (state === "lost"){
-      return lostRed
-    }
-    else if (state === null){
-      return uiColors.noData
-    }
-    else {
-      return uiColors.online
-    }
-  }
 
-  const getInicatorLabel = (state, isActive) => {
-    if ((state === "disconnected") && isActive) {
-      return "Offline"
-    }
-    else if ((state === "disconnected") && !isActive){
-      return "Inactive, change status in Inventory"
-    }
-    else if (state === "lost"){
-      return "Lost, something went wrong. Try manually power-cycling the unit."
-    }
-    else if (state === null){
-      return "Waiting for information..."
-    }
-    else {
-      return "Online"
-    }
-  }
 
   const handleModelChange = async (event) => {
     const [modelName, modelVersion] = event.target.value.split(',');
@@ -600,7 +571,7 @@ function WorkerCard({
 
   const indicatorDotColor = getIndicatorDotColor(state)
   const indicatorDotShadow = 2
-  const indicatorLabel = getInicatorLabel(state, isActive())
+  const indicatorLabel = getIndicatorLabel(state, isActive())
 
 
   React.useEffect(() => {
@@ -1233,14 +1204,7 @@ function ManagePioreactorMenu({unit, isLeader, showSnackbar}){
         throw new Error(`HTTP error! Status: ${response.status}`);
       }
       const blob = await response.blob();
-      const url = window.URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.setAttribute('download', `${unit}_dot_pioreactor.zip`);
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      window.URL.revokeObjectURL(url);
+      downloadBlob(blob, `${unit}_dot_pioreactor.zip`);
     } catch (err) {
       console.error('Export failed:', err);
       if (showSnackbar) {

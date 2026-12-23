@@ -1,3 +1,4 @@
+import { downloadBlob } from "./utils/download";
 import useDocumentTitle from "./hooks/useDocumentTitle";
 import PageHeader from "./components/PageHeader";
 import { uiColors } from "./theme/colors";
@@ -324,14 +325,7 @@ function DirectoryNavigatorCard({leaderHostname}) {
         throw new Error(`HTTP error! Status: ${response.status}`);
       }
       const blob = await response.blob();
-      const url = window.URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.setAttribute('download', `${leaderHostname}_dot_pioreactor.zip`);
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      window.URL.revokeObjectURL(url);
+      downloadBlob(blob, `${leaderHostname}_dot_pioreactor.zip`);
     } catch (err) {
       console.error('Export failed:', err);
     }

@@ -1,3 +1,5 @@
+import { isSelfTestRunningState, SelfTestResultIcon, selfTestSecondary } from "./components/SelfTestResult";
+import { getIndicatorDotColor, getIndicatorLabel } from "./utils/unitStatus";
 import useDocumentTitle from "./hooks/useDocumentTitle";
 import PageHeader from "./components/PageHeader";
 import useCameraResource from "./hooks/useCameraResource";
@@ -41,12 +43,9 @@ import ListItemIcon from '@mui/material/ListItemIcon';
 import ListItemText from '@mui/material/ListItemText';
 import ListSubheader from '@mui/material/ListSubheader';
 import Button from "@mui/material/Button";
-import CheckIcon from '@mui/icons-material/Check';
 import CloseIcon from '@mui/icons-material/Close';
-import ErrorOutlineOutlinedIcon from '@mui/icons-material/ErrorOutlineOutlined';
 import FlareIcon from '@mui/icons-material/Flare';
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
-import IndeterminateCheckBoxIcon from '@mui/icons-material/IndeterminateCheckBoxOutlined';
 import ControlIcon from './components/ControlIcon';
 import IconButton from '@mui/material/IconButton';
 import Alert from '@mui/material/Alert';
@@ -97,9 +96,6 @@ import {
 import { experimentPathSegment } from "./utils/url";
 import { byUnit, compareNatural, sortNatural } from "./utils/naturalSort";
 import {
-  disconnectedGrey,
-  lostRed,
-  readyGreen,
   disabledColor,
 } from "./utils/color";
 import MissingWorkerModelModal from "./components/MissingWorkerModelModal";
@@ -826,56 +822,6 @@ function SettingsActionsDialog({
     config,
     "current_volume_ml",
   );
-  const isSelfTestRunningState = (state) =>
-    ["init", "ready", "sleeping"].includes(state);
-
-  const renderSelfTestIcon = (settingKey) => {
-    const settingValue = selfTestResult?.publishedSettings?.[settingKey]?.value;
-    if (settingValue === true) {
-      return <CheckIcon sx={{color: readyGreen}} />;
-    }
-    if (settingValue === false) {
-      return <ErrorOutlineOutlinedIcon sx={{color: lostRed}} />;
-    }
-    if (isSelfTestRunningState(selfTestResult?.state)) {
-      return <CircularProgress size={18} />;
-    }
-    return <IndeterminateCheckBoxIcon sx={{color: disabledColor}} />;
-  };
-
-  const renderSelfTestSummaryIcon = () => {
-    const overallStatus = selfTestResult?.publishedSettings?.all_tests_passed?.value;
-    if (overallStatus === true) {
-      return <CheckIcon sx={{color: readyGreen}} />;
-    }
-    if (overallStatus === false) {
-      return <ErrorOutlineOutlinedIcon sx={{color: lostRed}} />;
-    }
-    if (isSelfTestRunningState(selfTestResult?.state)) {
-      return <CircularProgress size={18} />;
-    }
-    return <IndeterminateCheckBoxIcon sx={{color: disabledColor}} />;
-  };
-
-  const renderSelfTestSecondary = (test) => {
-    if (test.secondaryKey !== "correlations_between_pds_and_leds") {
-      return test.description || null;
-    }
-    const rawValue = selfTestResult?.publishedSettings?.correlations_between_pds_and_leds?.value;
-    if (!rawValue) {
-      return null;
-    }
-    try {
-      const parsed = typeof rawValue === "string" ? JSON.parse(rawValue) : rawValue;
-      if (Array.isArray(parsed)) {
-        return parsed.map((ledPd) => `${ledPd[0]} ⇝ ${ledPd[1]}`).join(",  ");
-      }
-    } catch (error) {
-      return null;
-    }
-    return null;
-  };
-
   const isSelfTestRunning = isSelfTestRunningState(selfTestResult?.state);
 
   const handleRunSelfTest = () => {
@@ -1403,7 +1349,7 @@ function SettingsActionsDialog({
             <Accordion defaultExpanded disableGutters sx={{boxShadow: "none", "&:before": {display: "none"}}}>
               <AccordionSummary expandIcon={<ExpandMoreIcon />}>
                 <Box sx={{display: "flex", alignItems: "center", gap: 1}}>
-                  {renderSelfTestSummaryIcon()}
+                  <SelfTestResultIcon result={selfTestResult} settingKey="all_tests_passed" />
                   <Typography>{label ? `${label} / ${unit}` : unit}</Typography>
                 </Box>
               </AccordionSummary>
@@ -1426,11 +1372,11 @@ function SettingsActionsDialog({
                         {group.tests.map((test) => (
                           <ListItem key={`self-test-${unit}-${test.key}`} sx={{pt: 0, pb: 0}}>
                             <ListItemIcon sx={{minWidth: "30px"}}>
-                              {renderSelfTestIcon(test.key)}
+                              <SelfTestResultIcon result={selfTestResult} settingKey={test.key} />
                             </ListItemIcon>
                             <ListItemText
                               primary={test.label}
-                              secondary={renderSelfTestSecondary(test)}
+                              secondary={selfTestSecondary(selfTestResult, test)}
                             />
                           </ListItem>
                         ))}
@@ -1843,58 +1789,6 @@ function SettingsActionsDialogAll({experiment, config, units = []}) {
     return customLabel ? `${customLabel} / ${unitName}` : unitName;
   };
 
-  const isSelfTestRunningState = (state) =>
-    ["init", "ready", "sleeping"].includes(state);
-
-  const renderSelfTestIcon = (unitName, settingKey) => {
-    const unitState = selfTestResults[unitName];
-    const settingValue = unitState?.publishedSettings?.[settingKey]?.value;
-    if (settingValue === true) {
-      return <CheckIcon sx={{color: readyGreen}} />;
-    }
-    if (settingValue === false) {
-      return <ErrorOutlineOutlinedIcon sx={{color: lostRed}} />;
-    }
-    if (isSelfTestRunningState(unitState?.state)) {
-      return <CircularProgress size={18} />;
-    }
-    return <IndeterminateCheckBoxIcon sx={{color: disabledColor}} />;
-  };
-
-  const renderSelfTestSecondary = (unitName, test) => {
-    if (test.secondaryKey !== "correlations_between_pds_and_leds") {
-      return test.description || null;
-    }
-    const rawValue = selfTestResults[unitName]?.publishedSettings?.correlations_between_pds_and_leds?.value;
-    if (!rawValue) {
-      return null;
-    }
-    try {
-      const parsed = typeof rawValue === "string" ? JSON.parse(rawValue) : rawValue;
-      if (Array.isArray(parsed)) {
-        return parsed.map((ledPd) => `${ledPd[0]} ⇝ ${ledPd[1]}`).join(",  ");
-      }
-    } catch (error) {
-      return null;
-    }
-    return null;
-  };
-
-  const renderSelfTestSummaryIcon = (unitName) => {
-    const unitState = selfTestResults[unitName];
-    const overallStatus = unitState?.publishedSettings?.all_tests_passed?.value;
-    if (overallStatus === true) {
-      return <CheckIcon sx={{color: readyGreen}} />;
-    }
-    if (overallStatus === false) {
-      return <ErrorOutlineOutlinedIcon sx={{color: lostRed}} />;
-    }
-    if (isSelfTestRunningState(unitState?.state)) {
-      return <CircularProgress size={18} />;
-    }
-    return <IndeterminateCheckBoxIcon sx={{color: disabledColor}} />;
-  };
-
   const isSelfTestRunning = useMemo(() => {
     if (assignedUnitNames.length === 0) {
       return false;
@@ -2219,7 +2113,7 @@ function SettingsActionsDialogAll({experiment, config, units = []}) {
                     <AccordionSummary expandIcon={<ExpandMoreIcon />}>
                       <Box sx={{display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%"}}>
                         <Box sx={{display: "flex", alignItems: "center", gap: 1}}>
-                          {renderSelfTestSummaryIcon(unitName)}
+                          <SelfTestResultIcon result={selfTestResults[unitName]} settingKey="all_tests_passed" />
                           <Typography>{formatUnitLabel(unitName)}</Typography>
                         </Box>
                         {!worker.is_active && (
@@ -2251,11 +2145,11 @@ function SettingsActionsDialogAll({experiment, config, units = []}) {
                               {group.tests.map((test) => (
                                 <ListItem key={`${unitName}-${test.key}`} sx={{pt: 0, pb: 0}}>
                                   <ListItemIcon sx={{minWidth: "30px"}}>
-                                    {renderSelfTestIcon(unitName, test.key)}
+                                    <SelfTestResultIcon result={selfTestResults[unitName]} settingKey={test.key} />
                                   </ListItemIcon>
                                   <ListItemText
                                     primary={test.label}
-                                    secondary={renderSelfTestSecondary(unitName, test)}
+                                    secondary={selfTestSecondary(selfTestResults[unitName], test)}
                                   />
                                 </ListItem>
                               ))}
@@ -2763,42 +2657,9 @@ export function PioreactorCard({unit, isUnitActive, experiment, config, initialL
     }
   }
 
-  const getInicatorLabel = (state, isActive) => {
-    if ((state === "disconnected") && isActive) {
-      return "Offline"
-    }
-    else if ((state === "disconnected") && !isActive){
-      return "Inactive, change status in Inventory"
-    }
-    else if (state === "lost"){
-      return "Lost, something went wrong. Try manually power-cycling the unit."
-    }
-    else if (state === null){
-      return "Waiting for information..."
-    }
-    else {
-      return "Online"
-    }
-  }
-
-  const getIndicatorDotColor = (state) => {
-    if (state === "disconnected") {
-      return disconnectedGrey
-    }
-    else if (state === "lost"){
-      return lostRed
-    }
-    else if (state === null){
-      return uiColors.noData
-    }
-    else {
-      return uiColors.online
-    }
-  }
-
   const indicatorDotColor = getIndicatorDotColor(jobs.monitor.state)
   const indicatorDotShadow = 2
-  const indicatorLabel = getInicatorLabel(jobs.monitor.state, isUnitActive)
+  const indicatorLabel = getIndicatorLabel(jobs.monitor.state, isUnitActive)
   const quickSettingEditorOpen = Boolean(quickSettingAnchorEl && quickSettingSelection)
   const bioreactorSettingsGroup = useMemo(
     () => buildBioreactorSettingsCollection(bioreactorDescriptors, bioreactorValues, config, modelDetails),

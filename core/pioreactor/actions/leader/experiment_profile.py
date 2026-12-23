@@ -29,6 +29,7 @@ from pioreactor.logging import create_logger
 from pioreactor.logging import CustomLogger
 from pioreactor.mureq import HTTPException
 from pioreactor.mureq import RequestNotSent
+from pioreactor.mureq import Response
 from pioreactor.pubsub import get_from_unit
 from pioreactor.pubsub import patch_into_leader
 from pioreactor.pubsub import post_into_leader
@@ -50,6 +51,11 @@ STRICT_EXPRESSION_PATTERN = r"^\${{(.*?)}}$"
 FLEXIBLE_EXPRESSION_PATTERN = r"\${{(.*?)}}"
 START_JOB_SUBMIT_MAX_ATTEMPTS = 3
 START_JOB_SUBMIT_RETRY_SLEEP_SECONDS = 0.5
+
+
+def _raise_for_worker_error(response: Response) -> None:
+    if not response.ok:
+        raise HTTPException(summarize_error_response(response))
 
 
 def coalesce(*args: Any) -> Any:
@@ -188,8 +194,7 @@ def _wait_for_unit_task_result(
 
     for _ in range(max_attempts):
         response = get_from_unit(unit, result_url_path, timeout=timeout)
-        if not response.ok:
-            raise HTTPException(summarize_error_response(response))
+        _raise_for_worker_error(response)
 
         payload = response.json()
         if payload.get("status") in {"pending", "running"}:
@@ -661,8 +666,7 @@ def log(
             "source_": "app",
         }
         response = post_into_leader(f"/api/workers/{unit}/experiments/{experiment}/logs", json=body)
-        if not response.ok:
-            raise HTTPException(summarize_error_response(response))
+        _raise_for_worker_error(response)
 
         logger.debug(f"{action_count}. Logging message `{body['message']}`")
 
@@ -744,8 +748,7 @@ def start_job(
                         "The job may have started. The profile will not resubmit it."
                     ) from exc
 
-            if not response.ok:
-                raise HTTPException(summarize_error_response(response))
+            _raise_for_worker_error(response)
 
             try:
                 task_result = _wait_for_unit_task_result(unit, response)
@@ -791,8 +794,7 @@ def pause_job(
                 f"/api/workers/{unit}/jobs/update/job_name/{job_name}/experiments/{experiment}",
                 json={"settings": {"$state": "sleeping"}},
             )
-            if not response.ok:
-                raise HTTPException(summarize_error_response(response))
+            _raise_for_worker_error(response)
 
     return wrap_in_try_except(_callable, logger, parent_job.exit_event, action_metrics)
 
@@ -829,8 +831,7 @@ def resume_job(
                 f"/api/workers/{unit}/jobs/update/job_name/{job_name}/experiments/{experiment}",
                 json={"settings": {"$state": "ready"}},
             )
-            if not response.ok:
-                raise HTTPException(summarize_error_response(response))
+            _raise_for_worker_error(response)
 
     return wrap_in_try_except(_callable, logger, parent_job.exit_event, action_metrics)
 
@@ -868,8 +869,7 @@ def stop_job(
                 "/unit_api/jobs/stop",
                 json={"job_name": job_name, "experiment": experiment},
             )
-            if not response.ok:
-                raise HTTPException(summarize_error_response(response))
+            _raise_for_worker_error(response)
 
     return wrap_in_try_except(_callable, logger, parent_job.exit_event, action_metrics)
 
@@ -918,8 +918,7 @@ def update_job(
             f"/api/workers/{unit}/jobs/update/job_name/{job_name}/experiments/{experiment}",
             json={"settings": evaluated_options},
         )
-        if not response.ok:
-            raise HTTPException(summarize_error_response(response))
+        _raise_for_worker_error(response)
 
     return wrap_in_try_except(_callable, logger, parent_job.exit_event, action_metrics)
 
@@ -963,8 +962,7 @@ def push_labels_to_ui(experiment: pt.Experiment, labels_map: dict[str, str], log
                 f"/api/experiments/{experiment}/unit_labels",
                 json={"unit": unit_name, "label": label},
             )
-            if not response.ok:
-                raise HTTPException(summarize_error_response(response))
+            _raise_for_worker_error(response)
         except HTTPException as e:
             logger.warning(f"Unable to set label `{label}` for `{unit_name}`: {e}")
 

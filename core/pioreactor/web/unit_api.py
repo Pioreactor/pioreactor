@@ -13,6 +13,7 @@ from tempfile import NamedTemporaryFile
 from typing import Any
 from typing import Callable
 from typing import cast
+from typing import NoReturn
 from typing import SupportsFloat
 
 from click import BadParameter
@@ -303,6 +304,15 @@ def get_camera_status_response(experiment: str) -> ResponseReturnValue:
     return attach_cache_control(jsonify(status), max_age=0)
 
 
+def _abort_invalid_camera_image_id() -> NoReturn:
+    abort_with(
+        404,
+        "Camera still image was not found.",
+        cause="The requested camera still image id is not valid.",
+        remediation="Choose an image from the experiment camera stills list.",
+    )
+
+
 @unit_api_bp.route("/camera/settings", methods=["PATCH"])
 def update_camera_settings() -> ResponseReturnValue:
     body = decode_request_body(structs.UpdateCameraSettingsRequest)
@@ -398,12 +408,7 @@ def get_camera_still_for_experiment(experiment: str, image_id: str) -> ResponseR
     try:
         metadata = load_camera_still_metadata(HOSTNAME, experiment, image_id)
     except ValueError:
-        abort_with(
-            404,
-            "Camera still image was not found.",
-            cause="The requested camera still image id is not valid.",
-            remediation="Choose an image from the experiment camera stills list.",
-        )
+        _abort_invalid_camera_image_id()
 
     if metadata is None:
         abort_with(
@@ -425,12 +430,7 @@ def delete_camera_still_for_experiment(experiment: str, image_id: str) -> Respon
     try:
         metadata = delete_camera_still(HOSTNAME, experiment, image_id)
     except ValueError:
-        abort_with(
-            404,
-            "Camera still image was not found.",
-            cause="The requested camera still image id is not valid.",
-            remediation="Choose an image from the experiment camera stills list.",
-        )
+        _abort_invalid_camera_image_id()
 
     if metadata is None:
         abort_with(
@@ -470,12 +470,7 @@ def rename_camera_still_for_experiment(experiment: str, image_id: str) -> Respon
             remediation="Choose a different photo name.",
         )
     except ValueError:
-        abort_with(
-            404,
-            "Camera still image was not found.",
-            cause="The requested camera still image id is not valid.",
-            remediation="Choose an image from the experiment camera stills list.",
-        )
+        _abort_invalid_camera_image_id()
 
     if metadata is None:
         abort_with(
@@ -1656,6 +1651,16 @@ def get_settings_descriptors() -> ResponseReturnValue:
 ### PLUGINS
 
 
+def _require_plugin_installs_enabled() -> None:
+    if (get_dot_pioreactor_path() / "DISALLOW_UI_INSTALLS").is_file():
+        abort_with(
+            403,
+            "DISALLOW_UI_INSTALLS is present",
+            cause="Plugin installs are disabled on this unit.",
+            remediation="Remove DISALLOW_UI_INSTALLS or install via SSH.",
+        )
+
+
 @unit_api_bp.route("/plugins/installed", methods=["GET"])
 def get_installed_plugins() -> ResponseReturnValue:
     result = tasks.list_plugins_installed()
@@ -1725,13 +1730,7 @@ def install_plugin() -> DelayedResponseReturnValue:
     """
 
     # there is a security problem here. See https://github.com/Pioreactor/pioreactor/issues/421
-    if (get_dot_pioreactor_path() / "DISALLOW_UI_INSTALLS").is_file():
-        abort_with(
-            403,
-            "DISALLOW_UI_INSTALLS is present",
-            cause="Plugin installs are disabled on this unit.",
-            remediation="Remove DISALLOW_UI_INSTALLS or install via SSH.",
-        )
+    _require_plugin_installs_enabled()
 
     body = decode_request_body(structs.ArgsOptionsEnvs)
 
@@ -1774,13 +1773,7 @@ def install_plugin_from_usb() -> DelayedResponseReturnValue:
       "filepath": "/run/pioreactor/usb/.../pioreactor_foo-1.0.0-py3-none-any.whl"
     }
     """
-    if (get_dot_pioreactor_path() / "DISALLOW_UI_INSTALLS").is_file():
-        abort_with(
-            403,
-            "DISALLOW_UI_INSTALLS is present",
-            cause="Plugin installs are disabled on this unit.",
-            remediation="Remove DISALLOW_UI_INSTALLS or install via SSH.",
-        )
+    _require_plugin_installs_enabled()
 
     filepath = decode_request_body(structs.InstallPluginFromUsbRequest).filepath
     task = tasks.install_plugin_from_usb_task(filepath)
@@ -1797,13 +1790,7 @@ def install_python_plugin_file_from_leader_copy() -> DelayedResponseReturnValue:
       "filename": "my_plugin.py"
     }
     """
-    if (get_dot_pioreactor_path() / "DISALLOW_UI_INSTALLS").is_file():
-        abort_with(
-            403,
-            "DISALLOW_UI_INSTALLS is present",
-            cause="Plugin installs are disabled on this unit.",
-            remediation="Remove DISALLOW_UI_INSTALLS or install via SSH.",
-        )
+    _require_plugin_installs_enabled()
 
     filename = Path(decode_request_body(structs.InstallPluginFromLeaderCopyRequest).filename).name
     if not usb_utils.is_valid_python_plugin_filename(filename):
@@ -1829,13 +1816,7 @@ def uninstall_plugin() -> DelayedResponseReturnValue:
       "args": ["my_plugin_name"]
     }
     """
-    if (get_dot_pioreactor_path() / "DISALLOW_UI_INSTALLS").is_file():
-        abort_with(
-            403,
-            "DISALLOW_UI_INSTALLS is present",
-            cause="Plugin installs are disabled on this unit.",
-            remediation="Remove DISALLOW_UI_INSTALLS or install via SSH.",
-        )
+    _require_plugin_installs_enabled()
 
     body = decode_request_body(structs.ArgsOptionsEnvs)
 
@@ -1891,6 +1872,19 @@ def get_app_version() -> ResponseReturnValue:
 @unit_api_bp.route("/calibration_protocols", methods=["GET"])
 def get_calibration_protocols() -> ResponseReturnValue:
     return attach_cache_control(jsonify(_build_calibration_protocol_payloads()), max_age=10)
+
+
+def _require_calibration_directory() -> Path:
+    calibration_dir = CALIBRATION_PATH
+
+    if not calibration_dir.exists():
+        abort_with(
+            404,
+            "Calibration directory does not exist.",
+            cause="Calibration storage directory is missing on disk.",
+            remediation="Create the calibration directory or restore from backup.",
+        )
+    return calibration_dir
 
 
 @unit_api_bp.route("/calibrations/<device>", methods=["POST"])
@@ -2013,15 +2007,7 @@ def delete_calibration(device: str, calibration_name: str) -> ResponseReturnValu
 
 @unit_api_bp.route("/calibrations", methods=["GET"])
 def get_all_calibrations() -> ResponseReturnValue:
-    calibration_dir = CALIBRATION_PATH
-
-    if not calibration_dir.exists():
-        abort_with(
-            404,
-            "Calibration directory does not exist.",
-            cause="Calibration storage directory is missing on disk.",
-            remediation="Create the calibration directory or restore from backup.",
-        )
+    calibration_dir = _require_calibration_directory()
 
     all_calibrations: dict[str, list[dict[str, Any]]] = {}
     # Keep each device's active selection consistent throughout this response.
@@ -2050,15 +2036,7 @@ def get_all_calibrations() -> ResponseReturnValue:
 
 @unit_api_bp.route("/active_calibrations", methods=["GET"])
 def get_all_active_calibrations() -> ResponseReturnValue:
-    calibration_dir = CALIBRATION_PATH
-
-    if not calibration_dir.exists():
-        abort_with(
-            404,
-            "Calibration directory does not exist.",
-            cause="Calibration storage directory is missing on disk.",
-            remediation="Create the calibration directory or restore from backup.",
-        )
+    calibration_dir = _require_calibration_directory()
 
     all_calibrations: dict[str, dict[str, Any]] = {}
 
@@ -2110,6 +2088,15 @@ def get_all_active_estimators() -> ResponseReturnValue:
     return attach_cache_control(jsonify(all_estimators), max_age=10)
 
 
+def _abort_missing_estimator(device: str, estimator_name: str) -> NoReturn:
+    abort_with(
+        404,
+        description=f"Estimator '{estimator_name}' not found for device '{device}'.",
+        cause="Estimator file is missing from disk.",
+        remediation="List available estimators for this device and retry.",
+    )
+
+
 @unit_api_bp.route("/estimators", methods=["GET"])
 def get_all_estimators() -> ResponseReturnValue:
     estimator_dir = ESTIMATOR_PATH
@@ -2143,15 +2130,7 @@ def get_all_estimators() -> ResponseReturnValue:
 
 @unit_api_bp.route("/zipped_calibrations", methods=["GET"])
 def get_zipped_calibrations() -> ResponseReturnValue:
-    calibration_dir = CALIBRATION_PATH
-
-    if not calibration_dir.exists():
-        abort_with(
-            404,
-            "Calibration directory does not exist.",
-            cause="Calibration storage directory is missing on disk.",
-            remediation="Create the calibration directory or restore from backup.",
-        )
+    calibration_dir = _require_calibration_directory()
 
     buffer = BytesIO()
 
@@ -2468,12 +2447,7 @@ def get_estimator(device: str, estimator_name: str) -> ResponseReturnValue:
     estimator_path = ESTIMATOR_PATH / device / f"{estimator_name}.yaml"
 
     if not estimator_path.exists():
-        abort_with(
-            404,
-            description=f"Estimator '{estimator_name}' not found for device '{device}'.",
-            cause="Estimator file is missing from disk.",
-            remediation="List available estimators for this device and retry.",
-        )
+        _abort_missing_estimator(device, estimator_name)
 
     with local_persistent_storage("active_estimators") as c:
         try:
@@ -2529,12 +2503,7 @@ def set_active_estimator(device: str, estimator_name: str) -> ResponseReturnValu
     estimator_path = ESTIMATOR_PATH / device / f"{estimator_name}.yaml"
     # Current invariant: an active estimator pointer always references a file on disk.
     if not estimator_path.is_file():
-        abort_with(
-            404,
-            description=f"Estimator '{estimator_name}' not found for device '{device}'.",
-            cause="Estimator file is missing from disk.",
-            remediation="List available estimators for this device and retry.",
-        )
+        _abort_missing_estimator(device, estimator_name)
 
     with local_persistent_storage("active_estimators") as c:
         c[device] = estimator_name
@@ -2559,12 +2528,7 @@ def delete_estimator(device: str, estimator_name: str) -> ResponseReturnValue:
     estimator_path = ESTIMATOR_PATH / device / f"{estimator_name}.yaml"
 
     if not estimator_path.exists():
-        abort_with(
-            404,
-            description=f"Estimator '{estimator_name}' not found for device '{device}'.",
-            cause="Estimator file is missing from disk.",
-            remediation="List available estimators for this device and retry.",
-        )
+        _abort_missing_estimator(device, estimator_name)
 
     try:
         estimator_path.unlink()

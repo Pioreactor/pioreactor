@@ -1,9 +1,26 @@
 # -*- coding: utf-8 -*-
+from __future__ import annotations
+
 from typing import Sequence
+from typing import TYPE_CHECKING
 
 from pioreactor.utils import argextrema
 
+if TYPE_CHECKING:
+    import numpy as np
+
 Number = float | int | bool
+
+
+def paired_float_arrays(x: Sequence[float], y: Sequence[float]) -> tuple[np.ndarray, np.ndarray]:
+    import numpy as np
+
+    x_values = np.asarray(x, dtype=float)
+    y_values = np.asarray(y, dtype=float)
+
+    if x_values.size != y_values.size:
+        raise ValueError("x and y must have the same length.")
+    return x_values, y_values
 
 
 def variance(x: Sequence[Number]) -> float:

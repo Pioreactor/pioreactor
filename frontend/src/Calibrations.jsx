@@ -1,3 +1,4 @@
+import { downloadBlob } from "./utils/download";
 import CalibrationFilters from "./components/CalibrationFilters";
 import useDocumentTitle from "./hooks/useDocumentTitle";
 import PageHeader from "./components/PageHeader";
@@ -703,19 +704,7 @@ function CalibrationsContainer() {
       }
       const blob = await response.blob();
 
-      // Create a temporary URL for the blob
-      const url = window.URL.createObjectURL(blob);
-
-      // Create a link to programmatically click
-      const link = document.createElement('a');
-      link.href = url;
-      link.setAttribute('download', 'calibration_yamls.zip');
-      document.body.appendChild(link);
-      link.click();
-
-      // Clean up
-      link.remove();
-      window.URL.revokeObjectURL(url);
+      downloadBlob(blob, 'calibration_yamls.zip');
     } catch (error) {
       console.error('Download failed:', error);
       setDownloadError("Could not download calibrations. Check that the Pioreactors are online and try again.");

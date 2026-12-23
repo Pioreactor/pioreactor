@@ -143,6 +143,14 @@ for rule, options, view_func in registered_api_routes():
     api_bp.add_url_rule(rule, view_func=view_func, **options)
 
 
+def _proxy_worker_response(response: MureqResponse) -> Response:
+    return Response(
+        response.content,
+        status=response.status_code,
+        content_type=response.headers.get("Content-Type", "application/json"),
+    )
+
+
 def as_json_response(json: str | bytes) -> Response:
     return Response(json, mimetype="application/json")
 
@@ -975,11 +983,7 @@ def delete_camera_still_for_worker_experiment(
     except (HTTPErrorStatus, HTTPException):
         abort_with_worker_error(response, f"Deleting camera still failed on {pioreactor_unit}.")
 
-    return Response(
-        response.content,
-        status=response.status_code,
-        content_type=response.headers.get("Content-Type", "application/json"),
-    )
+    return _proxy_worker_response(response)
 
 
 @api_bp.route(
@@ -1010,11 +1014,7 @@ def rename_camera_still_for_worker_experiment(
     except (HTTPErrorStatus, HTTPException):
         abort_with_worker_error(response, f"Renaming camera still failed on {pioreactor_unit}.")
 
-    return Response(
-        response.content,
-        status=response.status_code,
-        content_type=response.headers.get("Content-Type", "application/json"),
-    )
+    return _proxy_worker_response(response)
 
 
 @api_bp.route("/workers/<pioreactor_unit>/camera/experiments/<experiment>/stills.zip", methods=["GET"])
@@ -1104,11 +1104,7 @@ def get_task_result_for_worker(pioreactor_unit: str, task_id: str) -> ResponseRe
     except (HTTPErrorStatus, HTTPException):
         abort_with_worker_error(response, f"Fetching task result failed on {pioreactor_unit}.")
 
-    return Response(
-        response.content,
-        status=response.status_code,
-        content_type=response.headers.get("Content-Type", "application/json"),
-    )
+    return _proxy_worker_response(response)
 
 
 @api_bp.route("/models", methods=["GET"])
@@ -2163,11 +2159,7 @@ def import_dot_pioreactor_archive(pioreactor_unit: str) -> ResponseReturnValue:
             remediation="Check worker logs and retry the import.",
         )
 
-    return Response(
-        response.content,
-        status=response.status_code,
-        content_type=response.headers.get("Content-Type", "application/json"),
-    )
+    return _proxy_worker_response(response)
 
 
 @api_bp.route("/workers/<pioreactor_unit>/calibrations/<device>", methods=["GET"])
@@ -2320,11 +2312,7 @@ def start_calibration_session(pioreactor_unit: str) -> ResponseReturnValue:
     except (HTTPErrorStatus, HTTPException):
         abort_with_worker_error(response, f"Starting calibration session failed on {pioreactor_unit}.")
 
-    return Response(
-        response.content,
-        status=response.status_code,
-        content_type=response.headers.get("Content-Type", "application/json"),
-    )
+    return _proxy_worker_response(response)
 
 
 @api_bp.route("/workers/<pioreactor_unit>/calibrations/sessions/<session_id>", methods=["GET"])
@@ -2348,11 +2336,7 @@ def get_calibration_session(pioreactor_unit: str, session_id: str) -> ResponseRe
     except (HTTPErrorStatus, HTTPException):
         abort_with_worker_error(response, f"Fetching calibration session failed on {pioreactor_unit}.")
 
-    return Response(
-        response.content,
-        status=response.status_code,
-        content_type=response.headers.get("Content-Type", "application/json"),
-    )
+    return _proxy_worker_response(response)
 
 
 @api_bp.route("/workers/<pioreactor_unit>/calibrations/sessions/<session_id>/inputs", methods=["POST"])
@@ -2389,11 +2373,7 @@ def advance_calibration_session(pioreactor_unit: str, session_id: str) -> Respon
     except (HTTPErrorStatus, HTTPException):
         abort_with_worker_error(response, f"Updating calibration session failed on {pioreactor_unit}.")
 
-    return Response(
-        response.content,
-        status=response.status_code,
-        content_type=response.headers.get("Content-Type", "application/json"),
-    )
+    return _proxy_worker_response(response)
 
 
 @api_bp.route("/workers/<pioreactor_unit>/calibrations/sessions/<session_id>/abort", methods=["POST"])
@@ -2422,11 +2402,7 @@ def abort_calibration_session(pioreactor_unit: str, session_id: str) -> Response
     except (HTTPErrorStatus, HTTPException):
         abort_with_worker_error(response, f"Aborting calibration session failed on {pioreactor_unit}.")
 
-    return Response(
-        response.content,
-        status=response.status_code,
-        content_type=response.headers.get("Content-Type", "application/json"),
-    )
+    return _proxy_worker_response(response)
 
 
 @api_bp.route("/workers/<pioreactor_unit>/active_calibrations/<device>/<calibration_name>", methods=["PATCH"])
@@ -2867,11 +2843,7 @@ def get_automation_descriptors_for_worker(pioreactor_unit: str, automation_type:
             response, f"Fetching {automation_type} automation descriptors failed on {pioreactor_unit}."
         )
 
-    return Response(
-        response.content,
-        status=response.status_code,
-        content_type=response.headers.get("Content-Type", "application/json"),
-    )
+    return _proxy_worker_response(response)
 
 
 @api_bp.route("/jobs/descriptors", methods=["GET"])
@@ -2923,11 +2895,7 @@ def get_job_descriptors_for_worker(pioreactor_unit: str) -> ResponseReturnValue:
     except (HTTPErrorStatus, HTTPException):
         abort_with_worker_error(response, f"Fetching job descriptors failed on {pioreactor_unit}.")
 
-    return Response(
-        response.content,
-        status=response.status_code,
-        content_type=response.headers.get("Content-Type", "application/json"),
-    )
+    return _proxy_worker_response(response)
 
 
 @api_bp.route("/settings/descriptors", methods=["GET"])
@@ -2974,11 +2942,7 @@ def get_settings_descriptors_for_worker(pioreactor_unit: str) -> ResponseReturnV
     except (HTTPErrorStatus, HTTPException):
         abort_with_worker_error(response, f"Fetching settings descriptors failed on {pioreactor_unit}.")
 
-    return Response(
-        response.content,
-        status=response.status_code,
-        content_type=response.headers.get("Content-Type", "application/json"),
-    )
+    return _proxy_worker_response(response)
 
 
 def load_chart_descriptors() -> list[structs.ChartDescriptor]:

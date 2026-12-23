@@ -1,3 +1,4 @@
+import { downloadBlob } from "./utils/download";
 import useDocumentTitle from "./hooks/useDocumentTitle";
 import PageHeader from "./components/PageHeader";
 import { useEffect, useState, useCallback } from "react";
@@ -190,14 +191,7 @@ function DownloadEstimatorYaml({ estimatorName, estimator, disabled, onError }) 
     try {
       const yamlText = estimatorToYaml(estimator);
       const blob = new Blob([yamlText], { type: "application/x-yaml" });
-      const url = window.URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.setAttribute("download", `${estimatorName}.yaml`);
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      window.URL.revokeObjectURL(url);
+      downloadBlob(blob, `${estimatorName}.yaml`);
     } catch (error) {
       console.error("Download failed:", error);
       onError?.("Unable to download estimator YAML.");

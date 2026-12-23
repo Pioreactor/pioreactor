@@ -14,6 +14,7 @@ from typing import Any
 from flask import Blueprint
 from flask import jsonify
 from flask import request
+from flask import Response
 from flask.typing import ResponseReturnValue
 from msgspec import to_builtins
 from pioreactor import structs
@@ -22,6 +23,7 @@ from pioreactor.calibrations.registry import get_protocol_for_session
 from pioreactor.calibrations.session_flow import get_session_step
 from pioreactor.calibrations.structured_session import abort_calibration_session
 from pioreactor.calibrations.structured_session import ABORT_MESSAGE
+from pioreactor.calibrations.structured_session import CalibrationSession
 from pioreactor.calibrations.structured_session import finish_calibration_cleanup
 from pioreactor.calibrations.structured_session import load_calibration_session
 from pioreactor.calibrations.structured_session import save_calibration_session
@@ -43,10 +45,16 @@ def _get_step_registry(protocol: Any) -> Any:
     return step_registry
 
 
-def _get_calibration_step(session: Any) -> Any:
+def _get_calibration_step(session: CalibrationSession) -> Any:
     protocol = get_protocol_for_session(session)
     step_registry = _get_step_registry(protocol)
     return get_session_step(step_registry, session)
+
+
+def _session_response(session: CalibrationSession) -> Response:
+    step = _get_calibration_step(session)
+    step_payload = to_builtins(step) if step is not None else None
+    return jsonify({"session": to_builtins(session), "step": step_payload})
 
 
 def start_calibration_session() -> ResponseReturnValue:
@@ -88,9 +96,7 @@ def start_calibration_session() -> ResponseReturnValue:
         session.target_device,
         session.protocol_name,
     )
-    step = _get_calibration_step(session)
-    step_payload = to_builtins(step) if step is not None else None
-    response = jsonify({"session": to_builtins(session), "step": step_payload})
+    response = _session_response(session)
     response.status_code = 201
     return response
 
@@ -99,11 +105,7 @@ def get_calibration_session(session_id: str) -> ResponseReturnValue:
     session = load_calibration_session(session_id)
     if session is None:
         abort_with(404, "Calibration session not found.")
-    step = _get_calibration_step(session)
-    step_payload = to_builtins(step) if step is not None else None
-    response = jsonify({"session": to_builtins(session), "step": step_payload})
-    response.status_code = 200
-    return response
+    return _session_response(session)
 
 
 def abort_calibration_session_route(session_id: str) -> ResponseReturnValue:
@@ -125,11 +127,7 @@ def abort_calibration_session_route(session_id: str) -> ResponseReturnValue:
         session = finish_calibration_cleanup(session)
     if session.error is not None and session.error != ABORT_MESSAGE:
         abort_with(500, description=session.error)
-    step = _get_calibration_step(session)
-    step_payload = to_builtins(step) if step is not None else None
-    response = jsonify({"session": to_builtins(session), "step": step_payload})
-    response.status_code = 200
-    return response
+    return _session_response(session)
 
 
 def advance_calibration_session(session_id: str) -> DelayedResponseReturnValue:

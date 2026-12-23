@@ -5,6 +5,7 @@ from typing import Any
 from typing import Sequence
 
 from pioreactor import structs
+from pioreactor.utils.math_helpers import paired_float_arrays
 from pioreactor.utils.piecewise_cubics import interval_index
 from pioreactor.utils.piecewise_cubics import parse_piecewise_cubic_data
 from pioreactor.utils.piecewise_cubics import solve_piecewise_cubic
@@ -14,11 +15,7 @@ from pioreactor.utils.piecewise_cubics import to_pyfloat
 def akima_fit(x: Sequence[float], y: Sequence[float]) -> structs.AkimaFitData:
     import numpy as np
 
-    x_values = np.asarray(x, dtype=float)
-    y_values = np.asarray(y, dtype=float)
-
-    if x_values.size != y_values.size:
-        raise ValueError("x and y must have the same length.")
+    x_values, y_values = paired_float_arrays(x, y)
     if x_values.size < 2:
         raise ValueError("At least two data points are required.")
 

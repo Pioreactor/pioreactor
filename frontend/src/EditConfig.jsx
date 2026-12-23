@@ -1,3 +1,4 @@
+import { downloadBlob } from "./utils/download";
 import useDocumentTitle from "./hooks/useDocumentTitle";
 import PageHeader from "./components/PageHeader";
 import { uiColors } from "./theme/colors";
@@ -450,14 +451,7 @@ function EditConfigContainer(){
       }
 
       const blob = await response.blob();
-      const url = window.URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.setAttribute("download", "configuration_inis.zip");
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      window.URL.revokeObjectURL(url);
+      downloadBlob(blob, "configuration_inis.zip");
     } catch (error) {
       console.error("Configuration download failed:", error);
       setDownloadError("Could not download configurations. Check that the Pioreactors are online and try again.");

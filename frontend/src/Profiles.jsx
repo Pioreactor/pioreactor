@@ -1,3 +1,4 @@
+import { downloadBlob } from "./utils/download";
 import { experimentPathSegment } from "./utils/url";
 import useDocumentTitle from "./hooks/useDocumentTitle";
 import PageHeader from "./components/PageHeader";
@@ -164,14 +165,7 @@ function RunExperimentProfilesContent({
   const download = () => {
     closeMenu();
     const blob = new Blob([selectedProfileDetail.source], { type: "application/x-yaml" });
-    const url = window.URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.setAttribute("download", selectedExperimentProfile);
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    window.URL.revokeObjectURL(url);
+    downloadBlob(blob, selectedExperimentProfile);
   };
 
   return (

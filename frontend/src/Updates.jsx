@@ -49,6 +49,25 @@ const VisuallyHiddenInput = styled('input')({
   width: 1,
 });
 
+function UpdateUnitSelector({ labelId, units, value, onChange }) {
+  return (
+    <Box sx={{ my: 2 }}>
+      <FormControl sx={{ mt: 2, minWidth: "195px" }} variant="outlined" size="small">
+        <InputLabel id={labelId}>Units to update</InputLabel>
+        <Select labelId={labelId} value={value || "$broadcast"} onChange={onChange} label="Units to update">
+          {units.map((unit) => (
+            <MenuItem key={unit} value={unit}>{unit}</MenuItem>
+          ))}
+          <MenuItem value="$broadcast">
+            <PioreactorsIcon fontSize="small" sx={{ verticalAlign: "middle", m: "0px 4px" }} />
+            All Pioreactors
+          </MenuItem>
+        </Select>
+      </FormControl>
+    </Box>
+  );
+}
+
 function validateReleaseArchive(file) {
   if (!file) {
     return { file: null, error: null };
@@ -279,22 +298,7 @@ function UploadArchiveAndConfirm(props) {
             <p>To avoid possible data interruptions, we suggest updating between running experiments.</p>
 
             {units.length > 1 &&
-            <Box sx={{my: 2}}>
-              <FormControl sx={{mt: 2, minWidth: "195px"}} variant="outlined" size="small">
-                <InputLabel id="file-update-units">Units to update</InputLabel>
-                <Select
-                  labelId="file-update-units"
-                  value={selectedUnits ? selectedUnits : "$broadcast"}
-                  onChange={onSelectionChange}
-                  label="Units to update"
-                >
-                  {units.map((unit) => (
-                    <MenuItem key={unit} value={unit}>{unit}</MenuItem>
-                  ))}
-                  <MenuItem value="$broadcast"><PioreactorsIcon fontSize="small" sx={{verticalAlign: "middle", m: "0px 4px"}} />All Pioreactors</MenuItem>
-                </Select>
-              </FormControl>
-            </Box>
+            <UpdateUnitSelector labelId="file-update-units" units={units} value={selectedUnits} onChange={onSelectionChange} />
           }
             <Box
               component="label"
@@ -420,22 +424,7 @@ export function UpdateFromInternetAndConfirm(props) {
           <DialogContentText id="alert-dialog-description" component="div">
             {props.description}
             {units.length > 1 &&
-            <Box sx={{my: 2}}>
-              <FormControl sx={{mt: 2, minWidth: "195px"}} variant="outlined" size="small">
-                <InputLabel id="internet-update-units">Units to update</InputLabel>
-                <Select
-                  labelId="internet-update-units"
-                  value={selectedUnits ? selectedUnits : "$broadcast"}
-                  onChange={onSelectionChange}
-                  label="Units to update"
-                >
-                  {units.map((unit) => (
-                    <MenuItem key={unit} value={unit}>{unit}</MenuItem>
-                  ))}
-                  <MenuItem value="$broadcast"><PioreactorsIcon fontSize="small" sx={{verticalAlign: "middle", m: "0px 4px"}} />All Pioreactors</MenuItem>
-                </Select>
-              </FormControl>
-            </Box>
+            <UpdateUnitSelector labelId="internet-update-units" units={units} value={selectedUnits} onChange={onSelectionChange} />
           }
             <Box sx={{minHeight: "30px", alignItems: "center", display: "flex"}}>
               {errorMsg ? <Alert severity="error">{errorMsg}</Alert> : <React.Fragment/>}
@@ -555,22 +544,7 @@ function UpdateFromUsbAndConfirm(props) {
             </Box>
 
             {units.length > 1 &&
-            <Box sx={{my: 2}}>
-              <FormControl sx={{mt: 2, minWidth: "195px"}} variant="outlined" size="small">
-                <InputLabel id="usbUnitsSelect">Units to update</InputLabel>
-                <Select
-                  labelId="usbUnitsSelect"
-                  value={selectedUnits ? selectedUnits : "$broadcast"}
-                  onChange={(event) => setSelectedUnits(event.target.value)}
-                  label="Units to update"
-                >
-                  {units.map((unit) => (
-                    <MenuItem key={unit} value={unit}>{unit}</MenuItem>
-                  ))}
-                  <MenuItem value="$broadcast"><PioreactorsIcon fontSize="small" sx={{verticalAlign: "middle", m: "0px 4px"}} />All Pioreactors</MenuItem>
-                </Select>
-              </FormControl>
-            </Box>
+            <UpdateUnitSelector labelId="usbUnitsSelect" units={units} value={selectedUnits} onChange={(event) => setSelectedUnits(event.target.value)} />
           }
             <Box sx={{minHeight: "30px", alignItems: "center", display: "flex"}}>
               {errorMsg ? <Alert severity="error">{errorMsg}</Alert> : <React.Fragment/>}

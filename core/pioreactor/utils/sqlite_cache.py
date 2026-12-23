@@ -154,29 +154,20 @@ class cache:
         result = self.cursor.fetchone()
         return result[0] if result else default
 
-    def getfloat(self, key: object, *, fallback: float | object = _MISSING) -> float:
-        value = self.get(key, _MISSING)
+    def _get_or_raise(self, key: object, fallback: object) -> object:
+        value = self.get(key, fallback)
         if value is _MISSING:
-            if fallback is _MISSING:
-                raise KeyError(f"Key '{key}' not found in cache.")
-            return _to_float(fallback)
-        return _to_float(value)
+            raise KeyError(f"Key '{key}' not found in cache.")
+        return value
+
+    def getfloat(self, key: object, *, fallback: float | object = _MISSING) -> float:
+        return _to_float(self._get_or_raise(key, fallback))
 
     def getint(self, key: object, *, fallback: int | object = _MISSING) -> int:
-        value = self.get(key, _MISSING)
-        if value is _MISSING:
-            if fallback is _MISSING:
-                raise KeyError(f"Key '{key}' not found in cache.")
-            return _to_int(fallback)
-        return _to_int(value)
+        return _to_int(self._get_or_raise(key, fallback))
 
     def getboolean(self, key: object, *, fallback: bool | object = _MISSING) -> bool:
-        value = self.get(key, _MISSING)
-        if value is _MISSING:
-            if fallback is _MISSING:
-                raise KeyError(f"Key '{key}' not found in cache.")
-            return _to_bool(fallback)
-        return _to_bool(value)
+        return _to_bool(self._get_or_raise(key, fallback))
 
     def getjson(self, key: object, default: object = None) -> object:
         value = self.get(key, default)
