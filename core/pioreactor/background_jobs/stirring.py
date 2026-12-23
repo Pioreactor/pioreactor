@@ -530,7 +530,7 @@ class Stirrer(BackgroundJobWithDodging):
 
     def predict_duty_cycle(self, rpm: float) -> float | None:
         """The calibration's duty cycle for `rpm`, or None without a calibration."""
-        if self.calibration is None:
+        if self.calibration is None or rpm == 0:
             return None
         try:
             return self.calibration.y_to_x(rpm)
@@ -579,12 +579,18 @@ class Stirrer(BackgroundJobWithDodging):
 
     def spin_up(self, duty_cycle: float, kick_seconds: float, kick_duty_cycle: float | None = None) -> None:
         """Briefly kick to get the stir bar moving, then settle at `duty_cycle`."""
+        if self.target_rpm == 0:
+            self.set_duty_cycle(0)
+            return
         if kick_duty_cycle is None:
             kick_duty_cycle = self.kick_duty_cycle(duty_cycle)
-        self.set_duty_cycle(kick_duty_cycle)
-        if not is_testing_env():
-            sleep(kick_seconds)
-        self.set_duty_cycle(duty_cycle)
+        try:
+            self.set_duty_cycle(kick_duty_cycle)
+            if not is_testing_env():
+                sleep(kick_seconds)
+        finally:
+            # A failed MQTT update must not leave the motor at kick power.
+            self.set_duty_cycle(duty_cycle)
 
     def apply_duty_cycle(self, duty_cycle: float) -> None:
         """Change to `duty_cycle`, kicking first if the fan is currently stopped."""
@@ -668,7 +674,7 @@ class Stirrer(BackgroundJobWithDodging):
         return self._measured_rpm
 
     def update_dc_with_measured_rpm(self, measured_rpm: float | None) -> None:
-        if measured_rpm is None or self.state is not st.READY:
+        if measured_rpm is None or self.state is not st.READY or self.target_rpm == 0:
             return
         self._estimate_duty_cycle = clamp(
             0.0, self._estimate_duty_cycle + self.pid.update(measured_rpm), 100.0
@@ -694,18 +700,21 @@ class Stirrer(BackgroundJobWithDodging):
             return max(1.0, min(target_n_data_points / rps, 5.0))
         return 1.0
 
-    def on_ready_to_sleeping(self) -> None:
+    @override
+    def sleeping(self) -> None:
+        # Turn off before publishing SLEEPING, with no gap for a pending motor update.
         with self.duty_cycle_lock:
             # if asleep mid OD reading, action_to_do_after_od_reading never runs for it.
             self._paused_for_od_reading = False
-            self.stop_stirring()
+            try:
+                self.stop_stirring()
+            finally:
+                super().sleeping()
 
-    def on_sleeping_to_ready(self) -> None:
-        super().on_sleeping_to_ready()
-        if self.currently_dodging_od:
-            # we might be inside an OD reading; the next action_to_do_after_od_reading starts the fan.
-            return
-        self.start_stirring()
+    def on_ready(self) -> None:
+        # Resume after the state change. While dodging, the next OD cycle starts the fan.
+        if not self.currently_dodging_od and self.duty_cycle == 0:
+            self.start_stirring()
 
     def set_duty_cycle(self, value: float) -> None:
         with self.duty_cycle_lock:
@@ -713,15 +722,19 @@ class Stirrer(BackgroundJobWithDodging):
                 self.logger.debug("Ignoring duty cycle update after PWM cleanup.")
                 return
 
-            self.duty_cycle = clamp(0.0, round(value, 5), 100.0)
+            # Direct settings, OD callbacks and stall kicks must all respect a stop.
+            if self.state is st.SLEEPING or self._shutdown_started or self.target_rpm == 0:
+                value = 0.0
+            duty_cycle = clamp(0.0, round(value, 5), 100.0)
 
             try:
-                self.pwm.change_duty_cycle(self.duty_cycle)
-            except ValueError:
+                self.pwm.change_duty_cycle(duty_cycle)
+            except (ValueError, exc.PWMError):
                 if self.pwm.is_cleaned_up:
                     self.logger.debug("Ignoring duty cycle update after PWM cleanup.")
                     return
                 raise
+            self.duty_cycle = duty_cycle
 
     def set_target_rpm(self, value: float) -> None:
         if self.rpm_calculator is None:
@@ -730,6 +743,10 @@ class Stirrer(BackgroundJobWithDodging):
 
         with self.duty_cycle_lock:
             self.update_target_rpm(value)
+
+            if self.target_rpm == 0:
+                self.set_duty_cycle(0)
+                return
 
             # if paused, don't apply a kick or change live duty cycle.
             # if paused for an OD reading, action_to_do_after_od_reading will apply it.
@@ -743,9 +760,8 @@ class Stirrer(BackgroundJobWithDodging):
         self.target_rpm = clamp(0.0, float(value), MAX_TARGET_RPM)
         self.pid.set_setpoint(self.target_rpm)
 
-        if self.target_rpm == 0:
-            self._estimate_duty_cycle = 0
-        else:
+        # Keep the last running estimate for a restart without calibration.
+        if self.target_rpm != 0:
             self._estimate_duty_cycle = clamp(0.0, self.duty_cycle_estimate_for(self.target_rpm), 100.0)
 
     def block_until_rpm_is_close_to_target(

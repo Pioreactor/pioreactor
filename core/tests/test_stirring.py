@@ -187,6 +187,40 @@ def test_pause_stirring_mid_cycle() -> None:
         assert st.duty_cycle == original_dc
 
 
+def test_sleep_blocks_direct_duty_cycle_changes_until_resume(monkeypatch: pytest.MonkeyPatch) -> None:
+    with start_stirring(use_rpm=False, duty_cycle=30) as st:
+        observed_on_sleep: list[float] = []
+        publish_setting = st._publish_setting
+
+        def record_at_state_change(name: str) -> None:
+            if name == "state" and st.state == st.SLEEPING:
+                observed_on_sleep.append(st.pwm.duty_cycle)
+            publish_setting(name)
+
+        monkeypatch.setattr(st, "_publish_setting", record_at_state_change)
+        st.set_state(st.SLEEPING)
+        assert observed_on_sleep == [0]
+        st.set_duty_cycle(20)
+        assert st.duty_cycle == st.pwm.duty_cycle == 0
+        st.set_state(st.READY)
+        assert st.duty_cycle == st.pwm.duty_cycle == 30
+
+
+def test_kick_ends_even_if_reporting_it_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    with start_stirring(use_rpm=False, duty_cycle=20) as st:
+        publish_setting = st._publish_setting
+
+        def fail_during_kick(name: str) -> None:
+            if name == "duty_cycle" and st.duty_cycle == 70:
+                raise RuntimeError("broker unavailable")
+            publish_setting(name)
+
+        monkeypatch.setattr(st, "_publish_setting", fail_during_kick)
+        with pytest.raises(RuntimeError, match="broker unavailable"):
+            st.spin_up(25, kick_seconds=0, kick_duty_cycle=70)
+        assert st.duty_cycle == st.pwm.duty_cycle == 25
+
+
 def test_mqtt_disconnect_releases_pwm_lock_and_allows_restart() -> None:
     exp = "test_mqtt_disconnect_releases_pwm_lock_and_allows_restart"
 
@@ -251,6 +285,9 @@ def test_set_duty_cycle_ignores_pwm_cleanup_race() -> None:
 
     stirrer = Stirrer.__new__(Stirrer)
     object.__setattr__(stirrer, "duty_cycle_lock", RLock())
+    object.__setattr__(stirrer, "state", job_state.READY)
+    object.__setattr__(stirrer, "target_rpm", None)
+    object.__setattr__(stirrer, "_shutdown_started", False)
     object.__setattr__(stirrer, "pwm", PwmCleanedDuringChange())
     object.__setattr__(stirrer, "logger", Logger())
     object.__setattr__(stirrer, "duty_cycle", 0.0)
@@ -258,7 +295,8 @@ def test_set_duty_cycle_ignores_pwm_cleanup_race() -> None:
 
     Stirrer.set_duty_cycle(stirrer, 30.0)
 
-    assert stirrer.duty_cycle == 30.0
+    # A rejected PWM change must not be published as applied.
+    assert stirrer.duty_cycle == 0.0
     assert stirrer.logger.messages == ["Ignoring duty cycle update after PWM cleanup."]
 
 
@@ -556,6 +594,23 @@ def test_changing_target_rpm_during_od_reading_waits_until_after_the_reading() -
         assert st.duty_cycle == pytest.approx(35.0)
 
 
+def test_zero_target_stops_even_during_a_nonzero_dodging_cycle() -> None:
+    exp = "test_zero_target_stops_even_during_a_nonzero_dodging_cycle"
+    with start_dodging_stirrer(
+        exp,
+        calibration=linear_stirring_calibration(exp),
+        learned_duty_cycle=35.0,
+        target_rpm_during_od_reading=500,
+    ) as st:
+        st.action_to_do_before_od_reading()
+        assert st.duty_cycle > 0
+        st.set_target_rpm(0)
+        assert st.duty_cycle == st.pwm.duty_cycle == 0
+        st.action_to_do_after_od_reading()
+        st.action_to_do_before_od_reading()
+        assert st.duty_cycle == st.pwm.duty_cycle == 0
+
+
 def test_changing_target_rpm_between_od_readings_applies_immediately() -> None:
     exp = "test_changing_target_rpm_between_od_readings_applies_immediately"
     cal = linear_stirring_calibration(exp)
@@ -741,8 +796,18 @@ def test_click_stirring_help_includes_new_flags(flag) -> None:
 def test_stirring_started_at_zero_rpm_can_poll_and_update() -> None:
     exp = "test_stirring_started_at_zero_rpm_can_poll_and_update"
     with start_stirring(0.0, unit, exp, use_rpm=True) as st:
+        assert st.duty_cycle == st.pwm.duty_cycle == 0
+        st.set_duty_cycle(20)
+        assert st.duty_cycle == st.pwm.duty_cycle == 0
         st.poll_and_update_dc(0.01)
         assert st.target_rpm == 0.0
+        assert st.duty_cycle == st.pwm.duty_cycle == 0
+        st.set_target_rpm(400)
+        assert st.duty_cycle > 0
+        st.set_target_rpm(0)
+        assert st.duty_cycle == st.pwm.duty_cycle == 0
+        st.set_target_rpm(400)
+        assert st.duty_cycle > 0
 
 
 def test_rpm_polling_after_od_reading_fits_in_the_default_od_interval(
