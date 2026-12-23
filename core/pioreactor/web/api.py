@@ -127,17 +127,8 @@ MAX_TIME_SERIES_LOOKBACK_HOURS = 1_000_000
 MAX_TIME_SERIES_TARGET_POINTS = 1_000_000
 MIN_TIME_SERIES_GZIP_BYTES = 1024
 
-TimeSeriesDataSource = t.Literal[
-    "growth_rates",
-    "temperature_readings",
-    "od_readings_filtered",
-    "od_readings",
-    "od_readings_fused",
-    "raw_od_readings",
-    "liquid_volumes",
-    "alt_media_fractions",
-]
-TIME_SERIES_SOURCE_CONFIG: dict[TimeSeriesDataSource, tuple[str, int, bool]] = {
+# table -> (value column, rounding digits, one series per channel)
+TIME_SERIES_SOURCE_CONFIG: dict[str, tuple[str, int, bool]] = {
     "growth_rates": ("rate", 5, False),
     "temperature_readings": ("temperature_c", 2, False),
     "od_readings_filtered": ("normalized_od_reading", 7, False),
@@ -205,7 +196,7 @@ def query_time_series_points(ordered_query: str, args: tuple[t.Any, ...]) -> Raw
 
 def query_time_series_from_database(
     experiment: str,
-    data_source: TimeSeriesDataSource,
+    data_source: str,
     lookback_hours: float,
     target_points: int,
     pioreactor_unit: str | None,
@@ -1598,7 +1589,7 @@ def get_level_filter(min_level: str) -> tuple[str, tuple[str, ...]]:
     return f"level IN ({placeholders})", selected_levels
 
 
-def get_search_filter(search: str, alias: str = "") -> tuple[str, tuple[str, ...]]:
+def get_search_filter(search: str) -> tuple[str, tuple[str, ...]]:
     """Case-insensitive substring match on the message, or on the task as the UI shows it."""
     search = search.strip()
     if not search:
@@ -1608,27 +1599,23 @@ def get_search_filter(search: str, alias: str = "") -> tuple[str, tuple[str, ...
         return "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
     return (
-        f" AND ({alias}message LIKE ? ESCAPE '\\' OR REPLACE({alias}task, '_', ' ') LIKE ? ESCAPE '\\')",
+        " AND (l.message LIKE ? ESCAPE '\\' OR REPLACE(l.task, '_', ' ') LIKE ? ESCAPE '\\')",
         (like_pattern(search), like_pattern(search.replace("_", " "))),
     )
 
 
-def build_logs_query(
-    levels: tuple[str, ...], skip: int, experiment: str | None = None, search: str = ""
-) -> tuple[str, tuple[str | int, ...]]:
-    search_filter, search_params = get_search_filter(search)
-    if experiment is None:
-        predicate = f"level = ?{search_filter}"
-        params = tuple(arg for level in levels for arg in (level, *search_params))
-    else:
-        predicate = f"experiment = ? AND level = ?{search_filter}"
-        params = tuple(arg for level in levels for arg in (experiment, level, *search_params))
+def get_logs_page(where: str = "1", args: tuple[str, ...] = (), join: str = "") -> ResponseReturnValue:
+    """Return one page of logs, using the request's `skip`, `min_level` and `q` parameters."""
+    skip = parse_integer_query_parameter("skip", 0, minimum=0)
+    levels = get_levels_for_min_level(request.args.get("min_level", "INFO"))
+    search_filter, search_args = get_search_filter(request.args.get("q", ""))
 
     # Each level has a timestamp-ordered index range. SQLite merges them and stops at the page limit.
-    select = f"""SELECT timestamp, level, pioreactor_unit, message, task, experiment
-                 FROM logs WHERE {predicate}"""
+    select = f"""SELECT l.timestamp, l.level, l.pioreactor_unit, l.message, l.task, l.experiment
+                 FROM logs AS l {join} WHERE {where} AND l.level = ?{search_filter}"""
     query = "\nUNION ALL\n".join([select] * len(levels))
-    return f"{query} ORDER BY timestamp DESC LIMIT 100 OFFSET ?", (*params, skip)
+    params = tuple(arg for level in levels for arg in (*args, level, *search_args))
+    return jsonify(query_app_db(f"{query} ORDER BY timestamp DESC LIMIT 100 OFFSET ?", (*params, skip)))
 
 
 @api_bp.route("/experiments/<experiment>/recent_logs", methods=["GET"])
@@ -1659,10 +1646,9 @@ def get_recent_logs(experiment: str) -> ResponseReturnValue:
 @api_bp.route("/experiments/<experiment>/logs", methods=["GET"], endpoint="get_exp_logs")
 def get_logs(experiment: str | None = None) -> ResponseReturnValue:
     """Return a page of logs from all units, optionally scoped to one experiment."""
-    skip = parse_integer_query_parameter("skip", 0, minimum=0)
-    levels = get_levels_for_min_level(request.args.get("min_level", "INFO"))
-    query, params = build_logs_query(levels, skip, experiment, request.args.get("q", ""))
-    return jsonify(query_app_db(query, params))
+    if experiment is None:
+        return get_logs_page()
+    return get_logs_page("l.experiment = ?", (experiment,))
 
 
 @api_bp.route("/workers/<pioreactor_unit>/experiments/<experiment>/recent_logs", methods=["GET"])
@@ -1701,57 +1687,27 @@ def get_recent_logs_for_unit_and_experiment(pioreactor_unit: str, experiment: st
 @api_bp.route("/workers/<pioreactor_unit>/experiments/<experiment>/logs", methods=["GET"])
 def get_logs_for_unit_and_experiment(pioreactor_unit: str, experiment: str) -> ResponseReturnValue:
     """Shows event logs from specific unit and experiment, uses pagination."""
-
-    skip = parse_integer_query_parameter("skip", 0, minimum=0)
-    levels = get_levels_for_min_level(request.args.get("min_level", "INFO"))
-    search_filter, search_params = get_search_filter(request.args.get("q", ""), "l.")
-
-    # Read each level from its own timestamp-ordered index range, like build_logs_query. Filtering with
-    # `level IN` instead walks past every other log in the experiment to find the rare levels.
-    select = f"""SELECT l.timestamp, l.level, l.pioreactor_unit, l.message, l.task, l.experiment
-            FROM logs AS l
-            JOIN experiment_worker_assignments_history h
-               -- Current invariant: assignment identity includes experiment;
-               -- unit and timestamp alone are not unique near reassignment.
-               on h.pioreactor_unit = l.pioreactor_unit
-               and h.experiment = l.experiment
-               and h.assigned_at <= l.timestamp
-               and DATETIME(l.timestamp) <= DATETIME(coalesce(h.unassigned_at, STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'NOW')), '+5 seconds')
-            WHERE l.experiment=?
-                AND l.level=?
-                AND (l.pioreactor_unit=? or l.pioreactor_unit=?){search_filter}"""
-    query = "\nUNION ALL\n".join([select] * len(levels))
-    params = tuple(
-        arg
-        for level in levels
-        for arg in (experiment, level, pioreactor_unit, UNIVERSAL_IDENTIFIER, *search_params)
+    # Current invariant: assignment identity includes experiment;
+    # unit and timestamp alone are not unique near reassignment.
+    return get_logs_page(
+        "l.experiment = ? AND l.pioreactor_unit IN (?, ?)",
+        (experiment, pioreactor_unit, UNIVERSAL_IDENTIFIER),
+        join="""JOIN experiment_worker_assignments_history h
+               ON h.pioreactor_unit = l.pioreactor_unit
+               AND h.experiment = l.experiment
+               AND h.assigned_at <= l.timestamp
+               AND DATETIME(l.timestamp) <= DATETIME(coalesce(h.unassigned_at, STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'NOW')), '+5 seconds')""",
     )
-    recent_logs = query_app_db(f"{query} ORDER BY timestamp DESC LIMIT 100 OFFSET ?", (*params, skip))
-
-    return jsonify(recent_logs)
 
 
 @api_bp.route("/units/<pioreactor_unit>/system_logs", methods=["GET"])
 def get_system_logs_for_unit(pioreactor_unit: str) -> ResponseReturnValue:
     """Shows system logs from specific unit uses pagination."""
-
-    skip = parse_integer_query_parameter("skip", 0, minimum=0)
-    min_level = request.args.get("min_level", "INFO")
-    level_filter, level_params = get_level_filter(min_level)
-    search_filter, search_params = get_search_filter(request.args.get("q", ""), "l.")
-
     # Match the partial index predicate even on SQLite builds without STAT4.
-    recent_logs = query_app_db(
-        f"""SELECT l.timestamp, l.level, l.pioreactor_unit, l.message, l.task, l.experiment
-            FROM logs AS l
-            WHERE l.experiment = '{UNIVERSAL_EXPERIMENT}'
-                AND (l.pioreactor_unit=? or l.pioreactor_unit=?)
-                AND {level_filter}{search_filter}
-            ORDER BY l.timestamp DESC LIMIT 100 OFFSET ?;""",
-        (pioreactor_unit, UNIVERSAL_IDENTIFIER, *level_params, *search_params, skip),
+    return get_logs_page(
+        f"l.experiment = '{UNIVERSAL_EXPERIMENT}' AND l.pioreactor_unit IN (?, ?)",
+        (pioreactor_unit, UNIVERSAL_IDENTIFIER),
     )
-
-    return jsonify(recent_logs)
 
 
 @api_bp.route("/units/<pioreactor_unit>/logs", methods=["GET"])
@@ -1761,7 +1717,7 @@ def get_logs_for_unit(pioreactor_unit: str) -> ResponseReturnValue:
     skip = parse_integer_query_parameter("skip", 0, minimum=0)
     min_level = request.args.get("min_level", "INFO")
     level_filter, level_params = get_level_filter(min_level)
-    search_filter, search_params = get_search_filter(request.args.get("q", ""), "l.")
+    search_filter, search_params = get_search_filter(request.args.get("q", ""))
 
     recent_logs = query_app_db(
         f"""SELECT l.timestamp, level, l.pioreactor_unit, message, task, l.experiment
@@ -1833,294 +1789,35 @@ def publish_new_log(pioreactor_unit: str, experiment: str) -> ResponseReturnValu
 ## Time series data
 
 
-@api_bp.route("/experiments/<experiment>/time_series/growth_rates", methods=["GET"])
-def get_growth_rates(experiment: str) -> ResponseReturnValue:
-    """Gets growth rates for all units"""
-    lookback, target_points = parse_time_series_query_parameters()
-
-    growth_rates = query_time_series_from_database(
-        experiment,
-        data_source="growth_rates",
-        lookback_hours=lookback,
-        target_points=target_points,
-        pioreactor_unit=None,
-    )
-    return time_series_response(growth_rates)
-
-
-@api_bp.route("/experiments/<experiment>/time_series/temperature_readings", methods=["GET"])
-def get_temperature_readings(experiment: str) -> ResponseReturnValue:
-    """Gets temperature readings for all units"""
-    lookback, target_points = parse_time_series_query_parameters()
-
-    temperature_readings = query_time_series_from_database(
-        experiment,
-        data_source="temperature_readings",
-        lookback_hours=lookback,
-        target_points=target_points,
-        pioreactor_unit=None,
-    )
-    return time_series_response(temperature_readings)
-
-
-@api_bp.route("/experiments/<experiment>/time_series/od_readings_filtered", methods=["GET"])
-def get_od_readings_filtered(experiment: str) -> ResponseReturnValue:
-    """Gets normalized od for all units"""
-    lookback, target_points = parse_time_series_query_parameters()
-
-    filtered_od_readings = query_time_series_from_database(
-        experiment,
-        data_source="od_readings_filtered",
-        lookback_hours=lookback,
-        target_points=target_points,
-        pioreactor_unit=None,
-    )
-    return time_series_response(filtered_od_readings)
-
-
-@api_bp.route("/experiments/<experiment>/time_series/od_readings", methods=["GET"])
-def get_od_readings(experiment: str) -> ResponseReturnValue:
-    """Gets raw od for all units"""
-    lookback, target_points = parse_time_series_query_parameters()
-
-    raw_od_readings = query_time_series_from_database(
-        experiment,
-        data_source="od_readings",
-        lookback_hours=lookback,
-        target_points=target_points,
-        pioreactor_unit=None,
-    )
-    return time_series_response(raw_od_readings)
-
-
-@api_bp.route("/experiments/<experiment>/time_series/od_readings_fused", methods=["GET"])
-def get_od_readings_fused(experiment: str) -> ResponseReturnValue:
-    lookback, target_points = parse_time_series_query_parameters()
-
-    fused_od_readings = query_time_series_from_database(
-        experiment,
-        data_source="od_readings_fused",
-        lookback_hours=lookback,
-        target_points=target_points,
-        pioreactor_unit=None,
-    )
-    return time_series_response(fused_od_readings)
-
-
-@api_bp.route("/experiments/<experiment>/time_series/raw_od_readings", methods=["GET"])
-def get_od_raw_readings(experiment: str) -> ResponseReturnValue:
-    """Gets raw od for all units"""
-    lookback, target_points = parse_time_series_query_parameters()
-
-    raw_od_readings = query_time_series_from_database(
-        experiment,
-        data_source="raw_od_readings",
-        lookback_hours=lookback,
-        target_points=target_points,
-        pioreactor_unit=None,
-    )
-    return time_series_response(raw_od_readings)
-
-
-@api_bp.route("/experiments/<experiment>/time_series/liquid_volumes/liquid_volume", methods=["GET"])
-@api_bp.route(
-    "/workers/<pioreactor_unit>/experiments/<experiment>/time_series/liquid_volumes/liquid_volume",
-    methods=["GET"],
-)
-def get_liquid_volumes(experiment: str, pioreactor_unit: str | None = None) -> ResponseReturnValue:
-    """Gets liquid volumes for all units, or for one unit"""
-    lookback, target_points = parse_time_series_query_parameters()
-
-    liquid_volumes = query_time_series_from_database(
-        experiment,
-        "liquid_volumes",
-        lookback,
-        target_points,
-        pioreactor_unit,
-    )
-    return time_series_response(liquid_volumes)
-
-
-@api_bp.route("/experiments/<experiment>/time_series/alt_media_fractions/alt_media_fraction", methods=["GET"])
-@api_bp.route(
-    "/workers/<pioreactor_unit>/experiments/<experiment>/time_series/alt_media_fractions/alt_media_fraction",
-    methods=["GET"],
-)
-def get_alt_media_fractions(experiment: str, pioreactor_unit: str | None = None) -> ResponseReturnValue:
-    """Gets alt media fractions for all units, or for one unit"""
-    lookback, target_points = parse_time_series_query_parameters()
-
-    alt_media_fractions = query_time_series_from_database(
-        experiment,
-        "alt_media_fractions",
-        lookback,
-        target_points,
-        pioreactor_unit,
-    )
-    return time_series_response(alt_media_fractions)
-
-
+@api_bp.route("/experiments/<experiment>/time_series/<data_source>", methods=["GET"])
 @api_bp.route("/experiments/<experiment>/time_series/<data_source>/<column>", methods=["GET"])
-def get_fallback_time_series(experiment: str, data_source: str, column: str) -> ResponseReturnValue:
-    lookback, target_points = parse_time_series_query_parameters()
-
-    cutoff_timestamp = time_series_cutoff_timestamp(
-        experiment, to_iso_format(current_utc_datetime() - timedelta(hours=lookback))
-    )
-
-    try:
-        data_source = validate_sqlite_identifier(data_source)
-        column = validate_sqlite_identifier(column)
-        r = query_app_db(
-            f"""
-                WITH numbered AS (
-                    SELECT unit,
-                           timestamp,
-                           y,
-                           ROW_NUMBER() OVER (PARTITION BY unit ORDER BY timestamp) AS rn
-                    FROM (
-                        SELECT pioreactor_unit AS unit,
-                               timestamp,
-                               {column} AS y
-                        FROM {data_source}
-                        WHERE experiment=? AND timestamp > ? AND {column} IS NOT NULL
-                    )
-                ), steps AS (
-                    SELECT unit,
-                           CASE WHEN ? > 0 THEN MAX(1, CAST((MAX(rn) + ? - 1) / ? AS INT)) ELSE 1 END AS step
-                    FROM numbered
-                    GROUP BY unit
-                )
-                SELECT json_object('series', json_group_array(unit), 'data', json_group_array(json(series_data))) AS json
-                FROM (
-                    SELECT numbered.unit,
-                           json_group_array(json_object('x', timestamp, 'y', round(y, 7))) AS series_data
-                    FROM numbered
-                    JOIN steps USING (unit)
-                    WHERE (rn % step) = 0
-                    GROUP BY numbered.unit
-                );
-                """,
-            (experiment, cutoff_timestamp, target_points, target_points, target_points),
-            one=True,
-        )
-
-    except Exception as e:
-        publish_to_error_log(str(e), "get_fallback_time_series")
-        abort_with(400, str(e))
-
-    assert isinstance(r, dict)
-    return time_series_response(r["json"])
-
-
-@api_bp.route("/workers/<pioreactor_unit>/experiments/<experiment>/time_series/growth_rates", methods=["GET"])
-def get_growth_rates_per_unit(pioreactor_unit: str, experiment: str) -> ResponseReturnValue:
-    lookback, target_points = parse_time_series_query_parameters()
-
-    growth_rates = query_time_series_from_database(
-        experiment,
-        data_source="growth_rates",
-        lookback_hours=lookback,
-        target_points=target_points,
-        pioreactor_unit=pioreactor_unit,
-    )
-    return time_series_response(growth_rates)
-
-
 @api_bp.route(
-    "/workers/<pioreactor_unit>/experiments/<experiment>/time_series/temperature_readings",
+    "/workers/<pioreactor_unit>/experiments/<experiment>/time_series/<data_source>",
     methods=["GET"],
 )
-def get_temperature_readings_per_unit(pioreactor_unit: str, experiment: str) -> ResponseReturnValue:
-    lookback, target_points = parse_time_series_query_parameters()
-
-    temperature_readings = query_time_series_from_database(
-        experiment,
-        data_source="temperature_readings",
-        lookback_hours=lookback,
-        target_points=target_points,
-        pioreactor_unit=pioreactor_unit,
-    )
-    return time_series_response(temperature_readings)
-
-
-@api_bp.route(
-    "/workers/<pioreactor_unit>/experiments/<experiment>/time_series/od_readings_filtered",
-    methods=["GET"],
-)
-def get_od_readings_filtered_per_unit(pioreactor_unit: str, experiment: str) -> ResponseReturnValue:
-    lookback, target_points = parse_time_series_query_parameters()
-
-    filtered_od_readings = query_time_series_from_database(
-        experiment,
-        data_source="od_readings_filtered",
-        lookback_hours=lookback,
-        target_points=target_points,
-        pioreactor_unit=pioreactor_unit,
-    )
-    return time_series_response(filtered_od_readings)
-
-
-@api_bp.route("/workers/<pioreactor_unit>/experiments/<experiment>/time_series/od_readings", methods=["GET"])
-def get_od_readings_per_unit(pioreactor_unit: str, experiment: str) -> ResponseReturnValue:
-    lookback, target_points = parse_time_series_query_parameters()
-
-    raw_od_readings = query_time_series_from_database(
-        experiment,
-        data_source="od_readings",
-        lookback_hours=lookback,
-        target_points=target_points,
-        pioreactor_unit=pioreactor_unit,
-    )
-    return time_series_response(raw_od_readings)
-
-
-@api_bp.route(
-    "/workers/<pioreactor_unit>/experiments/<experiment>/time_series/od_readings_fused",
-    methods=["GET"],
-)
-def get_od_readings_fused_per_unit(pioreactor_unit: str, experiment: str) -> ResponseReturnValue:
-    lookback, target_points = parse_time_series_query_parameters()
-
-    fused_od_readings = query_time_series_from_database(
-        experiment,
-        data_source="od_readings_fused",
-        lookback_hours=lookback,
-        target_points=target_points,
-        pioreactor_unit=pioreactor_unit,
-    )
-    return time_series_response(fused_od_readings)
-
-
-@api_bp.route(
-    "/workers/<pioreactor_unit>/experiments/<experiment>/time_series/raw_od_readings",
-    methods=["GET"],
-)
-def get_od_raw_readings_per_unit(pioreactor_unit: str, experiment: str) -> ResponseReturnValue:
-    lookback, target_points = parse_time_series_query_parameters()
-
-    raw_od_readings = query_time_series_from_database(
-        experiment,
-        data_source="raw_od_readings",
-        lookback_hours=lookback,
-        target_points=target_points,
-        pioreactor_unit=pioreactor_unit,
-    )
-    return time_series_response(raw_od_readings)
-
-
 @api_bp.route(
     "/workers/<pioreactor_unit>/experiments/<experiment>/time_series/<data_source>/<column>",
     methods=["GET"],
 )
-def get_fallback_time_series_per_unit(
-    pioreactor_unit: str, experiment: str, data_source: str, column: str
+def get_time_series(
+    experiment: str, data_source: str, column: str | None = None, pioreactor_unit: str | None = None
 ) -> ResponseReturnValue:
+    """Gets chart data for all units, or for one unit. Tables outside the built-in sources need a column."""
     lookback, target_points = parse_time_series_query_parameters()
+
+    source = TIME_SERIES_SOURCE_CONFIG.get(data_source)
+    # With an explicit column, per-channel tables keep the fallback's one series per unit.
+    if source is not None and (column is None or (column == source[0] and not source[2])):
+        return time_series_response(
+            query_time_series_from_database(experiment, data_source, lookback, target_points, pioreactor_unit)
+        )
+    if column is None:
+        abort_with(404, f"Unknown time series `{data_source}`.")
 
     cutoff_timestamp = time_series_cutoff_timestamp(
         experiment, to_iso_format(current_utc_datetime() - timedelta(hours=lookback))
     )
+    unit_filter, unit_args = ("AND pioreactor_unit=?", (pioreactor_unit,)) if pioreactor_unit else ("", ())
 
     try:
         data_source = validate_sqlite_identifier(data_source)
@@ -2137,7 +1834,7 @@ def get_fallback_time_series_per_unit(
                                timestamp,
                                {column} AS y
                         FROM {data_source}
-                        WHERE experiment=? AND timestamp > ? AND pioreactor_unit=? AND {column} IS NOT NULL
+                        WHERE experiment=? AND timestamp > ? {unit_filter} AND {column} IS NOT NULL
                     )
                 ), steps AS (
                     SELECT unit,
@@ -2155,12 +1852,12 @@ def get_fallback_time_series_per_unit(
                     GROUP BY numbered.unit
                 );
                 """,
-            (experiment, cutoff_timestamp, pioreactor_unit, target_points, target_points, target_points),
+            (experiment, cutoff_timestamp, *unit_args, target_points, target_points, target_points),
             one=True,
         )
 
     except Exception as e:
-        publish_to_error_log(str(e), "get_fallback_time_series")
+        publish_to_error_log(str(e), "get_time_series")
         abort_with(400, str(e))
 
     assert isinstance(r, dict)
@@ -3540,7 +3237,7 @@ def get_experiments() -> ResponseReturnValue:
 
 
 @api_bp.route("/experiments", methods=["POST"])
-@local_file_lock("experiment-assignments.lock", shared=True)
+@local_file_lock("experiment-assignments.lock")
 def create_experiment() -> ResponseReturnValue:
     """
     Create a new experiment.
@@ -5147,7 +4844,7 @@ def get_list_of_historical_workers_for_experiment(experiment: str) -> ResponseRe
 
 
 @api_bp.route("/experiments/<experiment>/workers", methods=["PUT"])
-@local_file_lock("experiment-assignments.lock", shared=True)
+@local_file_lock("experiment-assignments.lock")
 def add_worker_to_experiment(experiment: str) -> ResponseReturnValue:
     """Assign a worker and publish the current assignment, including on a retry.
 
@@ -5160,11 +4857,7 @@ def add_worker_to_experiment(experiment: str) -> ResponseReturnValue:
     pioreactor_unit = data.pioreactor_unit
 
     registered_worker_or_abort(pioreactor_unit)
-    with local_file_lock(f"experiment-assignment-{quote(pioreactor_unit, safe='')}.lock"):
-        return _assign_worker(pioreactor_unit, experiment)
 
-
-def _assign_worker(pioreactor_unit: str, experiment: str) -> ResponseReturnValue:
     # Reassignment is modeled as replacing the worker's current assignment row.
     # With recursive triggers enabled on the app DB connection, the implicit delete
     # from INSERT OR REPLACE updates experiment_worker_assignments_history correctly.
@@ -5211,14 +4904,9 @@ def _assign_worker(pioreactor_unit: str, experiment: str) -> ResponseReturnValue
 
 
 @api_bp.route("/experiments/<experiment>/workers/<pioreactor_unit>", methods=["DELETE"])
-@local_file_lock("experiment-assignments.lock", shared=True)
+@local_file_lock("experiment-assignments.lock")
 def remove_worker_from_experiment(experiment: str, pioreactor_unit: str) -> ResponseReturnValue:
     registered_worker_or_abort(pioreactor_unit)
-    with local_file_lock(f"experiment-assignment-{quote(pioreactor_unit, safe='')}.lock"):
-        return _unassign_worker(pioreactor_unit, experiment)
-
-
-def _unassign_worker(pioreactor_unit: str, experiment: str) -> ResponseReturnValue:
     row_count = modify_app_db(
         "DELETE FROM experiment_worker_assignments WHERE pioreactor_unit = ? AND experiment = ?",
         (pioreactor_unit, experiment),

@@ -7,8 +7,8 @@ from tempfile import NamedTemporaryFile
 _ALLOWED_UNIX_FILENAME = re.compile(r"^[A-Za-z0-9._-]+( [A-Za-z0-9._-]+)*$")
 
 
-def write_file_atomically(path: Path, content: bytes) -> None:
-    """Publish complete bytes using the destination's permissions, or 0644 for a new file."""
+def write_file_atomically(path: Path, content: bytes, *, new_file_mode: int = 0o644) -> None:
+    """Publish complete bytes using the destination's permissions, or `new_file_mode` for a new file."""
     temporary = NamedTemporaryFile(dir=path.parent, prefix=".artifact-", delete=False)
     temporary_path = Path(temporary.name)
     try:
@@ -17,7 +17,7 @@ def write_file_atomically(path: Path, content: bytes) -> None:
         try:
             mode = path.stat().st_mode & 0o777
         except FileNotFoundError:
-            mode = 0o644
+            mode = new_file_mode
         temporary_path.chmod(mode)
         temporary_path.replace(path)
     finally:

@@ -2,7 +2,6 @@
 import configparser
 import os
 import re
-import tempfile
 from contextlib import contextmanager
 from functools import cache
 from pathlib import Path
@@ -220,21 +219,12 @@ def replace_or_append_config_entry(
 
 def write_config_text(config_path: Path, config_text: str) -> None:
     """Atomically replace a config file, after checking that the new text parses."""
+    from pioreactor.utils.files import write_file_atomically
+
     ConfigParserMod(strict=False).read_string(config_text)
 
-    existing_mode = config_path.stat().st_mode & 0o777 if config_path.exists() else 0o664
     config_path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=config_path.parent,
-        delete=False,
-    ) as temporary_file:
-        temporary_file.write(config_text)
-        os.fchmod(temporary_file.fileno(), existing_mode)
-        temporary_path = Path(temporary_file.name)
-
-    temporary_path.replace(config_path)
+    write_file_atomically(config_path, config_text.encode("utf-8"), new_file_mode=0o664)
 
 
 def remove_config_values_in_file(config_path: Path, entries: list[tuple[str, str]]) -> None:

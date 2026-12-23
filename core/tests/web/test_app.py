@@ -1307,13 +1307,16 @@ def test_paginated_logs_search(client: FlaskClient, path: str, q: str, expected:
     [(None, "idx_logs_level_timestamp_desc"), ("exp1", "logs_exp_level_timestamp_ix")],
 )
 def test_paginated_logs_use_ordered_index_ranges(
-    app: Flask, experiment: str | None, index: str, search: str
+    client: FlaskClient, monkeypatch: MonkeyPatch, experiment: str | None, index: str, search: str
 ) -> None:
-    from pioreactor.web.api import build_logs_query
     from pioreactor.web.api import get_levels_for_min_level
 
     levels = get_levels_for_min_level("DEBUG")
-    query, params = build_logs_query(levels, 0, experiment, search)
+    query_app_db = Mock(return_value=[])
+    monkeypatch.setattr("pioreactor.web.api.query_app_db", query_app_db)
+    path = f"/api/experiments/{experiment}/logs" if experiment else "/api/logs"
+    assert client.get(path, query_string={"min_level": "DEBUG", "q": search}).status_code == 200
+    query, params = query_app_db.call_args.args
     plan = g._app_database.execute("EXPLAIN QUERY PLAN " + query, params)
     details = "\n".join(row["detail"] for row in plan)
     assert details.count(index) == len(levels)

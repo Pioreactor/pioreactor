@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
-import os
 import shutil
 import site
 import sqlite3
@@ -17,6 +16,7 @@ from typing import TYPE_CHECKING
 from pioreactor.config import ConfigParserMod
 from pioreactor.config import get_config
 from pioreactor.config import replace_or_append_config_entry
+from pioreactor.config import write_config_text
 from pioreactor.paths import get_dot_pioreactor_path
 from pioreactor.plugin_management.utils import get_package_plugin_display_name
 from pioreactor.whoami import am_I_leader
@@ -314,18 +314,7 @@ def merge_additional_config(install_folder: Path, dot_pioreactor_dir: Path, *, i
     if shared_config_text == original_shared_config_text:
         return
 
-    existing_mode = shared_config_path.stat().st_mode & 0o777
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=shared_config_path.parent,
-        delete=False,
-    ) as temporary_file:
-        temporary_file.write(shared_config_text)
-        os.fchmod(temporary_file.fileno(), existing_mode)
-        temporary_path = Path(temporary_file.name)
-
-    temporary_path.replace(shared_config_path)
+    write_config_text(shared_config_path, shared_config_text)
 
 
 def apply_additional_sql(install_folder: Path, database_path: Path) -> bool:
