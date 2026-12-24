@@ -135,11 +135,10 @@ def use_expected_alt_media_pwm_channel():
         yield
 
 
-def setup_function() -> None:
-    # Pump timing is covered in test_pumps.py; dosing tests only need realistic pump results.
+def set_active_pump_calibrations(ml_per_second: float) -> None:
     cal = structs.SimplePeristalticPumpCalibration(
-        calibration_name="fast_dosing_test_calibration_10ml_s",
-        curve_data_=structs.PolyFitCoefficients(coefficients=[10.0, 0.0]),
+        calibration_name=f"fast_dosing_test_calibration_{ml_per_second:g}ml_s",
+        curve_data_=structs.PolyFitCoefficients(coefficients=[ml_per_second, 0.0]),
         recorded_data={"x": [], "y": []},
         dc=60,
         hz=100,
@@ -150,6 +149,18 @@ def setup_function() -> None:
     cal.set_as_active_calibration_for_device("media_pump")
     cal.set_as_active_calibration_for_device("alt_media_pump")
     cal.set_as_active_calibration_for_device("waste_pump")
+
+
+def setup_function() -> None:
+    # Pump timing is covered in test_pumps.py; dosing tests only need realistic pump results.
+    # Doses above 0.5 mL still take long enough to publish progress events.
+    set_active_pump_calibrations(ml_per_second=10.0)
+
+
+@pytest.fixture
+def fastest_pumps() -> None:
+    """Skip pump progress events. Only for tests that look at completed doses."""
+    set_active_pump_calibrations(ml_per_second=100.0)
 
 
 def test_waste_exchanging_automations_require_waste_pwm_channel() -> None:
@@ -1092,7 +1103,7 @@ def test_turbidostat_doses_when_raw_od_reaches_or_exceeds_target(monkeypatch: py
 
 
 @pytest.mark.slow
-@pytest.mark.usefixtures("fast_dosing_timers")
+@pytest.mark.usefixtures("fast_dosing_timers", "fastest_pumps")
 def test_pid_morbidostat_adds_alt_media_when_od_is_near_target_and_growth_rate_is_low() -> None:
     experiment = "test_pid_morbidostat_automation"
     target_growth_rate = 0.09
@@ -1338,7 +1349,7 @@ def test_missing_first_reading_becomes_error_event(monkeypatch) -> None:
 
 
 @pytest.mark.slow
-@pytest.mark.usefixtures("fast_dosing_timers")
+@pytest.mark.usefixtures("fast_dosing_timers", "fastest_pumps")
 def test_execute_io_action_preserves_current_volume_for_balanced_transfers() -> None:
     experiment = "test_execute_io_action"
 
@@ -1376,7 +1387,7 @@ def test_execute_io_action_updates_alt_media_fraction_from_dosing_results() -> N
             )
 
 
-@pytest.mark.usefixtures("fast_dosing_timers")
+@pytest.mark.usefixtures("fast_dosing_timers", "fastest_pumps")
 def test_execute_io_action_reports_requested_pump_volumes() -> None:
     # regression test
     experiment = "test_execute_io_action_outputs1"
@@ -2500,7 +2511,7 @@ def test_bioreactor_mqtt_updates_dosing_job() -> None:
     assert job.alt_media_fraction == pytest.approx(0.35)
 
 
-@pytest.mark.usefixtures("fast_dosing_timers")
+@pytest.mark.usefixtures("fast_dosing_timers", "fastest_pumps")
 def test_execute_io_action_supports_custom_pump_methods() -> None:
     class ExternalAutomation(DosingAutomationJob):
         automation_name = "_test_external_automation"

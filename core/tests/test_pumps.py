@@ -135,7 +135,9 @@ def test_public_add_media_updates_bioreactor_state() -> None:
     with dosing_events_to_bioreactor_projector(unit, exp):
         assert bioreactor.get_bioreactor_value(exp, "current_volume_ml") == pytest.approx(14.0)
 
-        moved_ml = add_media(ml=1.25, unit=unit, experiment=exp)
+        # Fast, but still long enough to report progress before the final event.
+        calibration = _linear_pump_calibration(slope=10.0)
+        moved_ml = add_media(ml=1.25, unit=unit, experiment=exp, calibration=calibration)
         assert wait_for(
             lambda: bioreactor.get_bioreactor_value(exp, "current_volume_ml")
             == pytest.approx(15.25, abs=0.0002)
@@ -149,7 +151,8 @@ def test_public_add_alt_media_updates_bioreactor_state() -> None:
     exp = "test_public_add_alt_media_updates_bioreactor_state"
 
     with dosing_events_to_bioreactor_projector(unit, exp):
-        moved_ml = add_alt_media(ml=1.0, unit=unit, experiment=exp)
+        calibration = _linear_pump_calibration(slope=10.0)
+        moved_ml = add_alt_media(ml=1.0, unit=unit, experiment=exp, calibration=calibration)
         assert wait_for(
             lambda: bioreactor.get_bioreactor_value(exp, "current_volume_ml")
             == pytest.approx(15.0, abs=0.0002)

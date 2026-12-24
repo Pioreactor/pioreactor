@@ -32,6 +32,8 @@ from pioreactor.cli.pios import pios
 from pioreactor.cli.pios import reboot
 from pioreactor.cli.pios import run
 from pioreactor.cli.pios import shutdown
+from pioreactor.cli.status_checks import check_dot_pioreactor_tree
+from pioreactor.cli.status_checks import ExpectedOwner
 from pioreactor.config import get_config
 from pioreactor.config import get_leader_hostname
 from pioreactor.config import resolve_global_config_path
@@ -495,6 +497,38 @@ def test_pio_config_show_key_requires_section() -> None:
     result = runner.invoke(pio, ["config", "show", "--key", "broker_address"])
     assert result.exit_code != 0
     assert "--key requires --section." in result.output
+
+
+@pytest.fixture(scope="module", autouse=True)
+def small_dot_pioreactor_for_status_checks(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    # `pio status` stats every file in this tree. A development tree can hold tens of thousands.
+    root = tmp_path_factory.mktemp("dot_pioreactor")
+    (root / "storage").mkdir()
+    (root / "config.ini").touch()
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr("pioreactor.cli.status_checks.get_dot_pioreactor_path", lambda: root)
+        yield
+
+
+def test_status_check_counts_permission_problems_in_dot_pioreactor(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    for name, mode in (("good.yaml", 0o664), ("not_group_writable.yaml", 0o644)):
+        (storage / name).touch()
+        (storage / name).chmod(mode)
+    tmp_path.chmod(0o2775)
+    storage.chmod(0o775)  # missing setgid
+    monkeypatch.setattr("pioreactor.cli.status_checks.get_dot_pioreactor_path", lambda: tmp_path)
+
+    check = check_dot_pioreactor_tree(ExpectedOwner(ids=(-1, -1), description="nobody"))
+
+    assert check.status == "WARN"
+    assert check.details == (
+        f"path={tmp_path} checked=4 wrong_owner=4 expected_owner=nobody "
+        "missing_group_write=1 missing_setgid_dirs=1"
+    )
 
 
 def test_pio_status_handles_unassigned_experiment(monkeypatch) -> None:

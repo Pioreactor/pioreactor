@@ -12,6 +12,7 @@ from pioreactor.config import config
 from pioreactor.config import temporary_config_change
 from pioreactor.utils import local_persistent_storage
 from pioreactor.utils.timing import current_utc_datetime
+from tests.utils import assert_no_retained_message
 
 
 @pytest.mark.slow
@@ -33,7 +34,7 @@ def test_od_blank_saves_and_clears_cached_and_retained_means() -> None:
     delete_od_blank(unit, experiment)
     with local_persistent_storage("od_blank") as cache:
         assert experiment not in cache
-    assert pubsub.subscribe(topic, timeout=0.5) is None
+    assert_no_retained_message(topic)
 
 
 def test_clears_temporary_ir_led_reference_normalization_cache(monkeypatch: pytest.MonkeyPatch) -> None:

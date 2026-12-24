@@ -721,14 +721,20 @@ class _BackgroundJob(metaclass=PostInitCaller):
         # also reconnect to our old topics (see reconnect_protocol)
         # before we connect, we also want to set a new last_will (in case the existing one
         # was exhausted), so we reset the last will in the pre_connect callback.
-        def set_last_will(client: Client, userdata: t.Any) -> None:
+        is_reconnecting = False
+
+        def prepare_to_reconnect(client: Client, userdata: t.Any) -> None:
+            nonlocal is_reconnecting
+            is_reconnecting = True
             # we can only set last wills _before_ connecting, so we put this here.
             client.will_set(**last_will)  # type: ignore
 
         def reconnect_protocol(
             client: Client, userdata: t.Any, flags: t.Any, rc: int, properties: t.Any = None
         ) -> None:
-            if not self._reconnect_callbacks_ready:
+            # The broker can acknowledge the first connection late, even while the job is stopping.
+            # There is nothing to restore then, and republishing would undo the job's clean up.
+            if not is_reconnecting or not self._reconnect_callbacks_ready:
                 return
             self.logger.info("Sub client reconnected to the MQTT broker on leader.")
             self._publish_defined_settings_to_broker(self.published_settings)
@@ -752,7 +758,7 @@ class _BackgroundJob(metaclass=PostInitCaller):
         client.suppress_exceptions = True
 
         # on_pre_connect runs on reconnects, so we can assign it after initial connect
-        client.on_pre_connect = set_last_will  # type: ignore
+        client.on_pre_connect = prepare_to_reconnect  # type: ignore
         return client
 
     def _on_mqtt_disconnect(self, client: Client, reason_code: int) -> None:

@@ -5,6 +5,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from threading import Barrier
 from threading import BrokenBarrierError
+from threading import Event
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -18,6 +20,7 @@ from pioreactor.config import config
 from pioreactor.config import temporary_config_changes
 from pioreactor.exc import JobPresentError
 from pioreactor.exc import NotActiveWorkerError
+from pioreactor.pubsub import Client
 from pioreactor.pubsub import collect_all_logs_of_level
 from pioreactor.pubsub import create_client
 from pioreactor.pubsub import publish
@@ -293,20 +296,13 @@ def test_init_state_is_sent_to_mqtt() -> None:
     unit = get_unit_name()
     states: list[str] = []
 
-    class ConnectedJob(BackgroundJob):
-        def __init__(self) -> None:
-            super().__init__(unit=unit, experiment=exp)
-            # Measure a single startup. If the first connection callback arrives
-            # after post-init it also runs the reconnect path and republishes state.
-            wait_for_broker(self.sub_client)
-
     def update_state(msg: MQTTMessage) -> None:
         states.append(msg.payload.decode())
 
     with subscribe_and_callback(
         update_state, f"pioreactor/{unit}/{exp}/background_job/$state", allow_retained=False
     ):
-        with ConnectedJob():
+        with BackgroundJob(unit=unit, experiment=exp):
             assert wait_for(lambda: "ready" in states)
         assert wait_for(lambda: "disconnected" in states)
 
@@ -597,6 +593,82 @@ def test_persist_in_published_settings() -> None:
     assert msg.payload.decode() == "persist_this"
 
     assert_no_retained_message(f"pioreactor/{get_unit_name()}/{exp}/test_job/dont_persist_this")
+
+
+def test_late_first_connection_is_not_a_reconnect(monkeypatch: pytest.MonkeyPatch) -> None:
+    clearing_finished = Event()
+    connection_handled = Event()
+
+    def create_client_with_late_connection(
+        *, on_connect: Callable[..., None] | None = None, **kwargs: Any
+    ) -> Client:
+        if on_connect is None:
+            return create_client(**kwargs)
+
+        def handle_late_connection(*args: Any) -> None:
+            assert clearing_finished.wait(5)
+            on_connect(*args)
+            connection_handled.set()
+
+        return create_client(on_connect=handle_late_connection, **kwargs)
+
+    monkeypatch.setattr("pioreactor.background_jobs.base.create_client", create_client_with_late_connection)
+
+    class ShortJob(BackgroundJob):
+        job_name = "short_job"
+        published_settings = {"cleared": {"datatype": "float", "settable": True}}
+
+        def __init__(self, unit: str, experiment: str) -> None:
+            super().__init__(unit=unit, experiment=experiment)
+            self.cleared = 1.0
+
+        def _clear_caches(self) -> None:
+            super()._clear_caches()
+            # The broker's first acknowledgement arrives only now, as the job is stopping.
+            clearing_finished.set()
+            assert connection_handled.wait(5)
+
+    exp = "test_late_first_connection_is_not_a_reconnect"
+    with ShortJob(unit=get_unit_name(), experiment=exp):
+        pass
+
+    assert connection_handled.is_set()
+    assert_no_retained_message(f"pioreactor/{get_unit_name()}/{exp}/short_job/cleared")
+
+
+def test_reconnect_restores_settings_and_subscriptions() -> None:
+    listeners_started = Event()
+
+    class SettableJob(BackgroundJob):
+        job_name = "settable_job"
+        published_settings = {"target": {"datatype": "float", "settable": True}}
+
+        def __init__(self, unit: str, experiment: str) -> None:
+            super().__init__(unit=unit, experiment=experiment)
+            self.target = 1.0
+
+        def start_passive_listeners(self) -> None:
+            listeners_started.set()
+
+    exp = "test_reconnect_restores_settings_and_subscriptions"
+    topic = f"pioreactor/{get_unit_name()}/{exp}/settable_job/target"
+    with SettableJob(unit=get_unit_name(), experiment=exp) as job:
+        wait_for_broker(job.sub_client)
+        job.sub_client.disconnect()
+        job.sub_client.loop_stop()
+        # The broker forgets the job's retained setting and its subscriptions.
+        publish(topic, None, retain=True)
+        listeners_started.clear()
+        job.sub_client._clean_session = True
+        job.sub_client.reconnect()
+        job.sub_client.loop_start()
+
+        assert listeners_started.wait(5)
+        wait_for_broker(job.sub_client)
+        restored = subscribe(topic, timeout=5)
+        assert restored is not None and restored.payload == b"1.0"
+        publish(f"{topic}/set", 2.0)
+        assert wait_for(lambda: job.target == 2.0)
 
 
 def test_sys_exit_does_exit() -> None:

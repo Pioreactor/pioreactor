@@ -11,6 +11,7 @@ from urllib.parse import unquote
 from urllib.parse import urlparse
 
 import pytest
+from flask import Flask
 from msgspec.json import encode
 from pioreactor import pubsub
 from pioreactor import types as pt
@@ -25,26 +26,9 @@ from pioreactor.utils.timing import to_datetime
 from .utils import wait_for_broker
 
 
-def clear_retained_test_messages() -> None:
-    topics: list[str] = []
-
-    def collect(message: pt.MQTTMessage) -> None:
-        if message.retain:
-            topics.append(message.topic)
-
-    # Mosquitto queues QoS 0 retained messages before acknowledging the next
-    # publish on this connection. Wait again so deletions finish before the next test.
-    with pubsub.subscribe_and_callback(collect, "pioreactor/#", qos=0) as client:
-        wait_for_broker(client)
-        if topics:
-            for topic in topics:
-                client.publish(topic, None, retain=True)
-            wait_for_broker(client)
-
-
-def clear_test_caches(storage_key: str, names: tuple[str, ...], test_name: str | None = None) -> None:
+def clear_test_caches(db: sqlite3.Connection, names: tuple[str, ...], test_name: str | None = None) -> None:
     # Caches are created lazily. Only delete from existing, explicitly named tables.
-    with contextlib.closing(sqlite3.connect(config.get("storage", storage_key), timeout=15)) as db, db:
+    with db:
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         for name in names:
             if f"cache_{name}" in tables:
@@ -55,45 +39,84 @@ def clear_test_caches(storage_key: str, names: tuple[str, ...], test_name: str |
                     db.execute(f"DELETE FROM cache_{name} WHERE key = ?", (test_name,))
 
 
-def _clear_test_artifacts(test_name: str) -> None:
-    from pioreactor.utils.job_manager import JobManager
+class ArtifactCleaner:
+    """Clean up after every test over connections that stay open for the whole session.
 
-    # LED actions can borrow a job's client, and a failed dosing startup creates
-    # its own logger. Both can leave handlers bound to the previous experiment.
-    for name in ("led_intensity", "dosing_automation"):
-        CustomLogger(logging.getLogger(name), {}).clean_up()
-    clear_test_caches("temporary_cache", ("pwm_dc", "led_locks", "pwm_locks", "leds"))
-    clear_test_caches(
-        "persistent_cache",
-        (
-            "pioreactor_model",
-            "unit_active",
-            "active_calibrations",
-            "active_estimators",
-            "bioreactor",
-            "camera_stills",
-            "camera_settings",
-        ),
-        test_name,
-    )
+    Connecting costs more than the cleanup itself.
+    """
 
-    clear_retained_test_messages()
+    def __init__(self) -> None:
+        from pioreactor.utils.job_manager import JobManager
 
-    with JobManager() as job_manager:
-        job_manager.clear()
+        self.job_manager = JobManager()
+        self.temporary_cache = sqlite3.connect(config.get("storage", "temporary_cache"), timeout=15)
+        self.persistent_cache = sqlite3.connect(config.get("storage", "persistent_cache"), timeout=15)
+        self.retained_topics: list[str] = []
+        self.mqtt_client = pubsub.create_client(on_message=self._collect_retained_topic)
+
+    def _collect_retained_topic(self, _client: pubsub.Client, _userdata: object, msg: pt.MQTTMessage) -> None:
+        if msg.retain:
+            self.retained_topics.append(msg.topic)
+
+    def clean(self, test_name: str) -> None:
+        # LED actions can borrow a job's client, a failed dosing startup creates its own
+        # logger, and a profile that fails its checks never closes its logger. All can
+        # leave handlers bound to the previous experiment, or to a disconnected client.
+        for name in ("led_intensity", "dosing_automation", "experiment_profile/1"):
+            CustomLogger(logging.getLogger(name), {}).clean_up()
+        clear_test_caches(self.temporary_cache, ("pwm_dc", "led_locks", "pwm_locks", "leds"))
+        clear_test_caches(
+            self.persistent_cache,
+            (
+                "pioreactor_model",
+                "unit_active",
+                "active_calibrations",
+                "active_estimators",
+                "bioreactor",
+                "camera_stills",
+                "camera_settings",
+            ),
+            test_name,
+        )
+        self.clear_retained_messages()
+        self.job_manager.clear()
+
+    def clear_retained_messages(self) -> None:
+        self.retained_topics.clear()
+        # Every new subscription receives the retained messages. Mosquitto queues them at QoS 0
+        # before acknowledging the next publish on this connection.
+        self.mqtt_client.subscribe("pioreactor/#", qos=0)
+        wait_for_broker(self.mqtt_client)
+        # Unsubscribe so that this client doesn't process the next test's traffic.
+        self.mqtt_client.unsubscribe("pioreactor/#")
+        for topic in self.retained_topics:
+            self.mqtt_client.publish(topic, None, retain=True)
+        # Wait again so this connection is idle, and deletions are done, before the next test.
+        wait_for_broker(self.mqtt_client)
+
+    def close(self) -> None:
+        self.mqtt_client.shutdown()
+        self.persistent_cache.close()
+        self.temporary_cache.close()
+        self.job_manager.close()
 
 
 @pytest.fixture(scope="session", autouse=True)
-def start_test_session_with_clean_artifacts(request: pytest.FixtureRequest) -> None:
+def artifact_cleaner(request: pytest.FixtureRequest) -> Generator[ArtifactCleaner, None, None]:
+    cleaner = ArtifactCleaner()
     if request.session.items:
-        _clear_test_artifacts(request.session.items[0].name)
+        cleaner.clean(request.session.items[0].name)
+    yield cleaner
+    cleaner.close()
 
 
 @pytest.fixture(autouse=True)
-def clean_test_artifacts_after_test(request: pytest.FixtureRequest) -> Generator[None, None, None]:
+def clean_test_artifacts_after_test(
+    request: pytest.FixtureRequest, artifact_cleaner: ArtifactCleaner
+) -> Generator[None, None, None]:
     yield
 
-    _clear_test_artifacts(request.node.name)
+    artifact_cleaner.clean(request.node.name)
 
 
 @pytest.fixture()
@@ -101,12 +124,17 @@ def active_workers_in_cluster():
     return ["unit1", "unit2"]
 
 
-@pytest.fixture
-def local_profile_worker(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Serve profile setting reads through this test worker's real API and job database."""
+@pytest.fixture(scope="session")
+def profile_worker_app() -> Flask:
     from pioreactor.web.app import create_app
 
-    client = create_app().test_client()
+    return create_app()
+
+
+@pytest.fixture
+def local_profile_worker(monkeypatch: pytest.MonkeyPatch, profile_worker_app: Flask) -> None:
+    """Serve profile setting reads through this test worker's real API and job database."""
+    client = profile_worker_app.test_client()
 
     def get_from_unit(unit: str, endpoint: str, *, timeout: float) -> Response:
         result = client.get(endpoint)

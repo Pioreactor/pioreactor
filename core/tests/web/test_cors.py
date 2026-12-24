@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 from pathlib import Path
+from typing import Iterator
 from unittest.mock import Mock
 
 import pytest
+from flask import Flask
 from flask.testing import FlaskClient
 from pioreactor import whoami
 from pioreactor.web import app as web_app
@@ -18,6 +20,17 @@ def shared_config(tmp_path: Path, monkeypatch: MonkeyPatch) -> Path:
     cors.clear_allowed_hosts_cache()
     yield tmp_path
     cors.clear_allowed_hosts_cache()
+
+
+@pytest.fixture(scope="module")
+def app_by_leader_role() -> Iterator[dict[bool, Flask]]:
+    # Leaders and workers register different blueprints, and only at creation.
+    apps = {}
+    for leader in (True, False):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            monkeypatch.setattr(web_app, "am_I_leader", lambda: leader)
+            apps[leader] = web_app.create_app()
+    yield apps
 
 
 def _get(client: FlaskClient, origin: str | None):
@@ -173,6 +186,7 @@ def test_cross_site_reads_are_unaffected(client: FlaskClient) -> None:
 )
 @pytest.mark.parametrize("method", ["POST", "PATCH"])
 def test_unit_writes_check_origin_before_queuing_task(
+    app_by_leader_role: dict[bool, Flask],
     monkeypatch: MonkeyPatch,
     leader: bool,
     origin: str | None,
@@ -189,7 +203,7 @@ def test_unit_writes_check_origin_before_queuing_task(
     monkeypatch.setattr(unit_api.tasks, "reboot", reboot)
 
     response = (
-        web_app.create_app()
+        app_by_leader_role[leader]
         .test_client()
         .open(
             "/unit_api/system/reboot",

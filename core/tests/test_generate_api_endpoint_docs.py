@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import functools
 import importlib.util
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,8 @@ SPEC = importlib.util.spec_from_file_location(
 assert SPEC is not None and SPEC.loader is not None
 generate_api_endpoint_docs = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(generate_api_endpoint_docs)
-parse_routes = generate_api_endpoint_docs.parse_routes
+# Parsing api.py and unit_api.py is slow, and the result depends only on those files.
+parse_routes = functools.cache(generate_api_endpoint_docs.parse_routes)
 request_body_example = generate_api_endpoint_docs.request_body_example
 render_markdown = generate_api_endpoint_docs.render_markdown
 path_param_example = generate_api_endpoint_docs.path_param_example

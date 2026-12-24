@@ -20,35 +20,43 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 SHARED_ASSETS_DIR = REPO_ROOT / "packaging" / "shared-assets"
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="session")
 def routed_app() -> Flask:
     # Register the blueprints once. Each test still owns its context, database and client.
     return create_app()
 
 
-def app_with_database(application: Flask) -> Iterator[Flask]:
-    application.testing = True
-    with application.app_context():
-        db = g._app_database = sqlite3.connect(":memory:")
-        db.row_factory = _make_dicts
+@pytest.fixture(scope="session")
+def example_database() -> Iterator[sqlite3.Connection]:
+    # Run the SQL scripts once. Each test gets its own copy.
+    with contextlib.closing(sqlite3.connect(":memory:")) as db:
         for path in (
             SHARED_ASSETS_DIR / "sql" / "create_tables.sql",
             Path(__file__).with_name("example_data.sql"),
         ):
             db.executescript(path.read_text(encoding="utf-8"))
         db.commit()
+        yield db
+
+
+def app_with_database(application: Flask, example_database: sqlite3.Connection) -> Iterator[Flask]:
+    application.testing = True
+    with application.app_context():
+        db = g._app_database = sqlite3.connect(":memory:")
+        example_database.backup(db)
+        db.row_factory = _make_dicts
         yield application
 
 
 @pytest.fixture
-def app(routed_app: Flask) -> Iterator[Flask]:
-    yield from app_with_database(routed_app)
+def app(routed_app: Flask, example_database: sqlite3.Connection) -> Iterator[Flask]:
+    yield from app_with_database(routed_app, example_database)
 
 
 @pytest.fixture
-def fresh_app() -> Iterator[Flask]:
+def fresh_app(example_database: sqlite3.Connection) -> Iterator[Flask]:
     """Tests that register their own request hooks need a new application."""
-    yield from app_with_database(create_app())
+    yield from app_with_database(create_app(), example_database)
 
 
 @pytest.fixture

@@ -104,12 +104,14 @@ Available commands are listed in the `Makefile`.
 
 ## Testing
 
- - Use **pytest** for Python tests. Instead run specific files or tests using pytest options.
+ - Use **pytest** for Python tests. Run specific files or tests and add `--durations=10` to spot slow setup, test calls, and teardown.
 
   ```bash
   direnv exec . .venv/bin/pytest core/tests/test_cli.py
   ```
  - Don't run tests in parallel.
+ - For asynchronous work, replace fixed sleeps with `assert wait_for(...)` from `core/tests/utils.py` to wait for the expected state. For MQTT, call `wait_for_broker(job.sub_client)` before sending a command to a newly subscribed job.
+ - Use a test clock or invoke scheduled callbacks directly unless the test measures real elapsed time.
  - Reasons to delete a test include:
     - its conclusion is orthogonal to the logic being written.
     - its preventing a better refactor or feature.

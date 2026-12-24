@@ -50,6 +50,7 @@ from pioreactor.utils.timing import catchtime
 from pioreactor.utils.timing import current_utc_datetime
 from pioreactor.whoami import get_unit_name
 
+from .utils import assert_no_retained_message
 from .utils import FakeMQTTClient
 from .utils import wait_for
 
@@ -2903,7 +2904,8 @@ def test_od_samples_are_live_only_and_aggregate_is_retained(monkeypatch: pytest.
             state = messages.get(timeout=5)
             assert state.topic == state_topic and not state.retain
 
-        assert subscribe([f"{root}/{name}" for name in live_settings], timeout=0.5) is None
+        for name in live_settings:
+            assert_no_retained_message(f"{root}/{name}")
         aggregate = subscribe(f"{root}/ods", timeout=2)
         assert aggregate is not None and aggregate.retain
         assert decode(aggregate.payload, type=structs.ODReadings) == sample

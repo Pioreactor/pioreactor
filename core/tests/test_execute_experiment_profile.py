@@ -2,6 +2,7 @@
 import math
 from collections.abc import Callable
 from contextlib import contextmanager
+from contextlib import nullcontext
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler
 from http.server import HTTPServer
@@ -76,6 +77,11 @@ def profile_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(experiment_profile_module, "scheduler", lambda: scheduler(now, advance))
     monkeypatch.setattr(experiment_profile_module, "perf_counter", now)
     monkeypatch.setattr(experiment_profile_module, "time", SimpleNamespace(sleep=advance))
+
+
+@pytest.fixture
+def fast_start_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(experiment_profile_module, "START_JOB_SUBMIT_RETRY_SLEEP_SECONDS", 0.01)
 
 
 def test_hours_to_seconds() -> None:
@@ -417,6 +423,7 @@ def test_execute_experiment_profile_start_preserves_unit_api_error_details(
     assert "Remediation: Stop the conflicting job and retry." in caplog.text
 
 
+@pytest.mark.usefixtures("fast_start_retries")
 @patch("pioreactor.actions.leader.experiment_profile._load_experiment_profile")
 def test_execute_experiment_profile_start_logs_resolved_address_on_http_exception(
     mock__load_experiment_profile, caplog: pytest.LogCaptureFixture
@@ -447,6 +454,7 @@ def test_execute_experiment_profile_start_logs_resolved_address_on_http_exceptio
     )
 
 
+@pytest.mark.usefixtures("fast_start_retries")
 @pytest.mark.parametrize("lost_reply", [False, True], ids=["connection-refused", "reply-lost-after-queueing"])
 @patch("pioreactor.actions.leader.experiment_profile._load_experiment_profile")
 def test_profile_start_queues_one_job_after_transport_failure(
@@ -1915,63 +1923,38 @@ def test_api_requests_are_made(
     assert bucket[4].json == {"job_name": "job2", "experiment": experiment}
 
 
+@pytest.mark.parametrize(
+    ("plugins", "satisfied"),
+    [
+        # my-example-plugin 0.2.0 is locally present in CI
+        ([Plugin(name="my-example-plugin", version=">=0.1.0")], True),
+        ([Plugin(name="my-example-plugin", version="<=0.1.0")], False),
+        ([Plugin(name="doesnt-exist", version="<=0.1.0")], False),
+        (
+            [
+                Plugin(name="my-example-plugin", version="<=0.15.1"),
+                Plugin(name="my-example-plugin", version=">=0.0.1"),
+                Plugin(name="my-example-plugin", version="<=1.0.1"),
+            ],
+            True,
+        ),
+    ],
+    ids=["satisfied", "wrong-version", "missing", "several-constraints"],
+)
 @patch("pioreactor.actions.leader.experiment_profile._load_experiment_profile")
 def test_plugin_version_checks(
-    mock__load_experiment_profile,
+    mock__load_experiment_profile: MagicMock, plugins: list[Plugin], satisfied: bool
 ) -> None:
-    experiment = "_testing_experiment"
-
-    profile_with_okay_plugins = Profile(
+    mock__load_experiment_profile.return_value = Profile(
         version="1.0",
         experiment_profile_name="test_profile",
-        plugins=[Plugin(name="my-example-plugin", version=">=0.1.0")],  # this plugin is locally present in CI
+        plugins=plugins,
         common=CommonBlock(jobs={}),
         pioreactors={},
         metadata=Metadata(author="test_author"),
     )
-    mock__load_experiment_profile.return_value = profile_with_okay_plugins
-    execute_experiment_profile("profile.yaml", experiment)
-
-    profile_with_wrong_version = Profile(
-        version="1.0",
-        experiment_profile_name="test_profile",
-        plugins=[
-            Plugin(name="my-example-plugin", version="<=0.1.0")
-        ],  # this plugin is locally present in CI, but version 0.2.0
-        common=CommonBlock(jobs={}),
-        pioreactors={},
-        metadata=Metadata(author="test_author"),
-    )
-    mock__load_experiment_profile.return_value = profile_with_wrong_version
-    with pytest.raises(ImportError):
-        execute_experiment_profile("profile.yaml", experiment)
-
-    profile_with_missing_package = Profile(
-        version="1.0",
-        experiment_profile_name="test_profile",
-        plugins=[Plugin(name="doesnt-exist", version="<=0.1.0")],
-        common=CommonBlock(jobs={}),
-        pioreactors={},
-        metadata=Metadata(author="test_author"),
-    )
-    mock__load_experiment_profile.return_value = profile_with_missing_package
-    with pytest.raises(ImportError):
-        execute_experiment_profile("profile.yaml", experiment)
-
-    profile_with_nontrivial_version = Profile(
-        version="1.0",
-        experiment_profile_name="test_profile",
-        plugins=[
-            Plugin(name="my-example-plugin", version="<=0.15.1"),
-            Plugin(name="my-example-plugin", version=">=0.0.1"),
-            Plugin(name="my-example-plugin", version="<=1.0.1"),
-        ],
-        common=CommonBlock(jobs={}),
-        pioreactors={},
-        metadata=Metadata(author="test_author"),
-    )
-    mock__load_experiment_profile.return_value = profile_with_nontrivial_version
-    execute_experiment_profile("profile.yaml", experiment)
+    with nullcontext() if satisfied else pytest.raises(ImportError):
+        execute_experiment_profile("profile.yaml", "_testing_experiment")
 
 
 @pytest.mark.parametrize(

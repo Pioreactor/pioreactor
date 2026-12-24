@@ -2,6 +2,7 @@
 import socket
 import subprocess
 import sys
+from queue import Queue
 from threading import Thread
 from typing import Iterator
 
@@ -121,6 +122,18 @@ def test_get_ip_returns_empty_string_when_hostname_fails_without_stdout(monkeypa
     assert networking.get_ip() == ""
 
 
+@pytest.fixture
+def short_quiet_period(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Shorten the wait for further workers. The fake announces them all at once."""
+
+    class ShortWaitQueue(Queue[networking.DiscoveredWorker]):
+        def get(self, block: bool = True, timeout: float | None = None) -> networking.DiscoveredWorker:
+            return super().get(block, timeout and min(timeout, 0.2))
+
+    monkeypatch.setattr(networking, "Queue", ShortWaitQueue)
+
+
+@pytest.mark.usefixtures("short_quiet_period")
 def test_discover_workers_on_network_includes_hostname_and_ipv4(monkeypatch) -> None:
     class FakePopen:
         stdout: Iterator[str] = iter(

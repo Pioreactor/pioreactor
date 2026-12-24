@@ -1,4 +1,6 @@
 # -*- coding: utf-8 -*-
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -222,7 +224,8 @@ def test_cleanup_only_clears_owned_tables_and_current_experiment(
             c["test's name"] = 10
             c["other"] = 20
 
-    clear_test_caches("persistent_cache", ("camera_settings", "missing"), "test's name")
+    with closing(sqlite3.connect(tmp_path / "persistent.sqlite")) as db:
+        clear_test_caches(db, ("camera_settings", "missing"), "test's name")
 
     with local_persistent_storage("camera_settings") as c:
         assert list(c) == []

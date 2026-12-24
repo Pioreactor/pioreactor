@@ -2,6 +2,8 @@
 import os
 import subprocess
 import sys
+from collections.abc import Iterator
+from concurrent.futures import Future
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextlib import ExitStack
@@ -136,23 +138,54 @@ def test_busy_pump_is_an_error_not_zero_volume() -> None:
             )
 
 
-@pytest.mark.parametrize(
-    ("mode", "stop"),
-    [(mode, stop) for mode in ("event", "periodic", "standalone") for stop in ("SIGINT", "SIGTERM", "mqtt")]
-    + [("atexit", "none")],
-)
-def test_shutdown_drains_pump_context(mode: str, stop: str, tmp_path: Path) -> None:
+def run_shutdown_probe(mode: str, stop: str, root: Path) -> subprocess.CompletedProcess[str]:
     helper = Path(__file__).with_name("pump_shutdown_probe.py")
-    result = subprocess.run(
-        [sys.executable, str(helper), mode, str(tmp_path), stop],
+    return subprocess.run(
+        [sys.executable, str(helper), mode, str(root), stop],
         env=os.environ | {"TESTING": "1", "SKIP_PLUGINS": "1", "PYTHONPATH": str(helper.parent.parent)},
         capture_output=True,
         text=True,
         timeout=15,
     )
+
+
+ShutdownProbes = dict[tuple[str, str], tuple[Path, Future[subprocess.CompletedProcess[str]]]]
+
+
+@pytest.fixture(scope="module")
+def shutdown_probes(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[ShutdownProbes]:
+    """Start the probe of every selected case up front, since they mostly sleep.
+
+    Each probe is its own process with its own databases and an in-memory MQTT client, so they share nothing.
+    """
+    cases = [
+        (item.callspec.params["mode"], item.callspec.params["stop"])
+        for item in request.session.items
+        if isinstance(item, pytest.Function)
+        and item.path == request.path
+        and item.originalname == "test_shutdown_drains_pump_context"
+    ]
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        probes: ShutdownProbes = {}
+        for mode, stop in cases:
+            root = tmp_path_factory.mktemp(f"{mode}-{stop}")
+            probes[mode, stop] = (root, pool.submit(run_shutdown_probe, mode, stop, root))
+        yield probes
+
+
+@pytest.mark.parametrize(
+    ("mode", "stop"),
+    [(mode, stop) for mode in ("event", "periodic", "standalone") for stop in ("SIGINT", "SIGTERM", "mqtt")]
+    + [("atexit", "none")],
+)
+def test_shutdown_drains_pump_context(mode: str, stop: str, shutdown_probes: ShutdownProbes) -> None:
+    root, probe = shutdown_probes[mode, stop]
+    result = probe.result()
     assert result.returncode == 0, result.stderr
     assert "CLEANUP_DONE" in result.stdout, result.stdout
-    with temporary_config_change(config, "storage", "temporary_cache", str(tmp_path / "temporary.sqlite")):
+    with temporary_config_change(config, "storage", "temporary_cache", str(root / "temporary.sqlite")):
         with local_intermittent_storage("pwm_locks") as cache:
             assert list(cache) == [], result.stdout
 

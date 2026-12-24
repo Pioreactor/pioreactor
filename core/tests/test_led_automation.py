@@ -308,8 +308,8 @@ def test_light_dark_cycle_supports_sub_minute_phase_schedule() -> None:
     experiment = "test_light_dark_cycle_supports_sub_minute_phase_schedule"
     with LightDarkCycle(
         light_intensity=50,
-        light_duration_minutes=0.01,
-        dark_duration_minutes=0.01,
+        light_duration_minutes=0.003,
+        dark_duration_minutes=0.003,
         unit=get_unit_name(),
         experiment=experiment,
     ) as lc:
@@ -415,8 +415,8 @@ def test_light_dark_cycle_keeps_cycling_after_pause_and_resume() -> None:
     experiment = "test_light_dark_cycle_keeps_cycling_after_pause_and_resume"
     with LightDarkCycle(
         light_intensity=50,
-        light_duration_minutes=0.01,
-        dark_duration_minutes=0.01,
+        light_duration_minutes=0.003,
+        dark_duration_minutes=0.003,
         unit=get_unit_name(),
         experiment=experiment,
     ) as lc:
