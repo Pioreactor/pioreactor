@@ -263,6 +263,9 @@ def _pump_action(
         logger = create_logger(action_name, experiment=experiment, unit=unit)
 
     if installation is None:
+        if cancel_event is not None:
+            # An automation owns this dose. Returning 0 mL would let it carry on, e.g. to remove waste.
+            raise exc.CalibrationError(f"No installed pump assigned to `{pump_device}`.")
         logger.warning(f"Skipping {action_name}: no pump assigned to `{pump_device}`.")
         return 0.0
     try:
@@ -544,6 +547,8 @@ def run_pump(name: str, **kwargs: Any) -> pt.mL:
     """Run an installed pump by its user-facing name."""
     pump = next((p for p in pump_registry.installed() if p.name == name), None)
     if not pump:
+        if kwargs.get("cancel_event") is not None:
+            raise exc.CalibrationError(f"Pump `{name}` is not installed.")
         create_logger("run_pump").warning(f"Skipping missing pump `{name}`.")
         return 0.0
     role = pump.role or ("media" if pump.tracking == "inflow" else "waste")

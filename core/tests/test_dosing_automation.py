@@ -2869,6 +2869,25 @@ def test_pump_failure_pauses_before_further_additions(monkeypatch: pytest.Monkey
         assert additions == [1]
 
 
+def test_missing_pump_pauses_a_custom_automation_before_removing_waste() -> None:
+    # Custom automations don't declare their pumps, so nothing checks them at startup.
+    install_pumps([pump for pump in TEST_PUMPS if pump.role != "media"])
+    removals: list[float] = []
+
+    class CustomExchange(Silent):
+        automation_name = "_test_custom_exchange"
+
+        def remove_waste_from_bioreactor(self, **kwargs: Any) -> float:
+            removals.append(kwargs["ml"])
+            return kwargs["ml"]
+
+    with CustomExchange(unit=unit, experiment="missing_pump_pauses", current_volume_ml=10) as job:
+        with pytest.raises(exc.CalibrationError, match="No installed pump assigned to `media_pump`"):
+            job.execute_io_action(media_ml=1, waste_ml=1)
+        assert job.state == job.SLEEPING
+        assert not removals
+
+
 def test_event_runner_can_disconnect_itself_without_deadlock(monkeypatch: pytest.MonkeyPatch) -> None:
     finished = Event()
     with Silent(unit=unit, experiment="self_disconnect_runner", current_volume_ml=10) as job:

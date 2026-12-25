@@ -201,7 +201,14 @@ def test_untracked_and_missing_roles() -> None:
         > 0
     )
     logger.debug.assert_any_call("Using default calibration for pump `loop`.")
+    # A manual dose skips a missing pump. A dose owned by an automation raises.
     assert pump.add_media(ml=1, experiment="test_loop") == 0
+    assert pump.run_pump("gone", ml=1, experiment="test_loop") == 0
+    owned = dict(ml=1, experiment="test_loop", mqtt_client=mqtt, cancel_event=Event())
+    with pytest.raises(CalibrationError, match="assigned to `media_pump`"):
+        pump.add_media(**owned)
+    with pytest.raises(CalibrationError, match="`gone` is not installed"):
+        pump.run_pump("gone", **owned)
     assert not events
 
 
