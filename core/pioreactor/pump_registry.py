@@ -45,7 +45,7 @@ def _read(storage: cache) -> list[Pump]:
 
 
 def installed() -> list[Pump]:
-    """This unit's pumps. A unit without a registry has none: only `migrate` reads legacy PWM assignments."""
+    """This unit's pumps. A unit without a registry has none."""
     with local_persistent_storage("pumps") as storage:
         return _read(storage)
 
@@ -110,24 +110,6 @@ def inventory() -> dict:
     )
 
 
-def legacy_pumps(pwm: dict[str, str]) -> list[Pump]:
-    # A role assigned to several ports ran on the last one, as PWM_reverse keeps one port per role.
-    ports = {load: port for port, load in pwm.items()}
-    pumps = [
-        Pump(
-            # The existing device key becomes an immutable installation ID, even after role changes.
-            id=role + "_pump",
-            name=role,
-            port=ports[role],
-            role=role,
-            tracking="outflow" if role == "waste" else "inflow",
-        )
-        for role in ROLES
-        if role in ports
-    ]
-    return sorted(pumps, key=lambda p: p.port)
-
-
 def validate_ports(pwm: dict[str, str], pumps: list[Pump]) -> None:
     """Legacy role assignments are superseded by the registry. Other loads still own their ports."""
     for pump in pumps:
@@ -177,50 +159,10 @@ def update_registry(action: str, pump_id: str = "", values: dict | None = None) 
     pwm = read_pwm()
     ports = available_ports(pwm) if action in ("add", "edit") else []
     with local_persistent_storage("pumps") as storage, storage.transaction():
-        if action == "migrate":
-            # An empty registry is a deliberate choice of zero pumps, so only import when there is none.
-            if "installed" in storage:
-                return
-            pumps = legacy_pumps(pwm)
-        else:
-            pumps = change_installation(_read(storage), ports, action, pump_id, values or {})
-            validate_ports(pwm, pumps)
+        pumps = change_installation(_read(storage), ports, action, pump_id, values or {})
+        validate_ports(pwm, pumps)
         storage["installed"] = msgspec.json.encode(pumps)
-
-    if action == "migrate":
-        for pump in pumps:
-            warn_about_import(pump, pwm)
 
     if action == "remove":
         with local_persistent_storage("active_calibrations") as active:
             active.pop(pump_id, None)
-
-
-def warn_about_import(pump: Pump, pwm: dict[str, str]) -> None:
-    from pioreactor.calibrations import load_active_calibration
-    from pioreactor.logging import create_logger
-    from pioreactor.structs import SimplePeristalticPumpCalibration
-    from pioreactor.whoami import UNIVERSAL_EXPERIMENT
-
-    logger = create_logger("pumps", experiment=UNIVERSAL_EXPERIMENT)
-
-    unused_ports = [port for port, load in pwm.items() if load == pump.role and port != pump.port]
-    if unused_ports:
-        logger.warning(
-            f"`{pump.name}` was assigned to several PWM ports. Imported it on port {pump.port}, the one in use, "
-            f"and ignored port {', '.join(unused_ports)}. Check the connection in Inventory."
-        )
-
-    try:
-        active = load_active_calibration(pump.id)
-    except (OSError, ValueError):
-        # Missing or unreadable. The pump is already imported, so this must not fail the software update.
-        active = None
-    if (
-        not isinstance(active, SimplePeristalticPumpCalibration)
-        or active.calibration_name == "__default_pump_calibration"
-    ):
-        logger.warning(
-            f"Imported pump `{pump.name}` on PWM port {pump.port} without a usable active calibration. "
-            "Check the connection and calibrate the pump in Inventory, or remove it if unused."
-        )

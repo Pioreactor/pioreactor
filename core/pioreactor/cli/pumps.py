@@ -7,7 +7,7 @@ from pioreactor.pump_registry import update_registry
 
 
 @click.command("pumps")
-@click.argument("action", type=click.Choice(["list", "add", "edit", "remove", "migrate"]))
+@click.argument("action", type=click.Choice(["list", "add", "edit", "remove"]))
 @click.argument("pump_name", required=False)
 @click.option("--name")
 @click.option("--port")
@@ -27,10 +27,9 @@ def pumps(action: str, pump_name: str | None, **options: str | None) -> None:
                     raise click.ClickException(f"Unknown pump `{pump_name}`.")
                 pump_id = match.id
             update_registry(action, pump_id, values)
-        if action != "migrate":
-            data = inventory()
-            for pump in data["pumps"]:
-                del pump["id"]
-            click.echo(encode(data).decode())
+        data = inventory()
+        for pump in data["pumps"]:
+            del pump["id"]
+        click.echo(encode(data).decode())
     except ValueError as e:
         raise click.ClickException(str(e)) from e

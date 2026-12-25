@@ -22,5 +22,5 @@ done
 
 # Import legacy PWM assignments and warn about pumps without active calibrations.
 if [ -f /home/pioreactor/.pioreactor/config.ini ]; then
-    sudo -u pioreactor -i pio pumps migrate
+    sudo -u pioreactor -i /opt/pioreactor/venv/bin/python "$SCRIPT_DIR/migrate_pumps.py"
 fi

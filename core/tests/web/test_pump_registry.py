@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import runpy
 from pathlib import Path
 from threading import Event
 from unittest.mock import Mock
@@ -34,6 +35,11 @@ def isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GLOBAL_CONFIG", str(global_path))
     monkeypatch.setenv("LOCAL_CONFIG", str(tmp_path / "unit_config.ini"))
     monkeypatch.setattr(calibrations, "CALIBRATION_PATH", tmp_path / "calibrations")
+
+
+def run_update_migration() -> None:
+    (script,) = (Path(__file__).resolve().parents[2] / "update_scripts").glob("*/migrate_pumps.py")
+    runpy.run_path(str(script))
 
 
 def test_registration_and_calibration_identity(client: FlaskClient) -> None:
@@ -100,8 +106,8 @@ def test_upgrade(tmp_path: Path) -> None:
     cal.set_as_active_calibration_for_device("media_pump")
     cal.save_to_disk_for_device("waste_pump")
     with patch("pioreactor.logging.create_logger") as logger:
-        registry.update_registry("migrate")
-        registry.update_registry("migrate")
+        run_update_migration()
+        run_update_migration()
         logger.return_value.warning.assert_called_once()
         assert "pump `waste` on PWM port 4" in logger.return_value.warning.call_args.args[0]
     assert [p.role for p in registry.installed()] == ["media", "waste"]
@@ -117,8 +123,7 @@ def test_upgrade_keeps_the_port_in_use_when_a_role_is_assigned_twice(tmp_path: P
     )
     (tmp_path / "unit_config.ini").write_text("[PWM]\n2=waste\n")
     with patch("pioreactor.logging.create_logger") as logger:
-        result = CliRunner().invoke(pumps, ["migrate"])
-    assert result.exit_code == 0, result.output
+        run_update_migration()
     assert {p.role: p.port for p in registry.installed()} == {"alt_media": "3", "waste": "4"}
     messages = [call.args[0] for call in logger.return_value.warning.call_args_list]
     assert any("`waste`" in message and "ignored port 2" in message for message in messages)
@@ -132,8 +137,7 @@ def test_upgrade_warns_about_an_unreadable_calibration(tmp_path: Path, contents:
     cal.set_as_active_calibration_for_device("media_pump")
     (calibrations.CALIBRATION_PATH / "media_pump" / "broken.yaml").write_bytes(contents)
     with patch("pioreactor.logging.create_logger") as logger:
-        result = CliRunner().invoke(pumps, ["migrate"])
-    assert result.exit_code == 0, result.output
+        run_update_migration()
     assert [p.id for p in registry.installed()] == ["media_pump"]
     assert "without a usable active calibration" in logger.return_value.warning.call_args.args[0]
 
@@ -243,9 +247,9 @@ def test_empty_registry_supersedes_old_defaults_without_writing_config(tmp_path:
     original = "[PWM]\n3=waste\n4=air_bubbler\n"
     local.write_text(original)
     assert registry.installed() == []
-    registry.update_registry("migrate")
+    run_update_migration()
     registry.update_registry("remove", "waste_pump")
-    registry.update_registry("migrate")
+    run_update_migration()
     assert registry.installed() == []
     assert registry.inventory()["ports"] == ["2", "3"]
     registry.update_registry("add", values=dict(name="Water", port="3", tracking="inflow"))
@@ -270,7 +274,6 @@ def test_automation_choices_follow_installed_roles(
         assert response.status_code == 200
         return {item["automation_name"] for item in response.get_json()}
 
-    registry.update_registry("migrate")
     assert choices() == {"custom"}
     registry.update_registry("add", values=dict(name="feed", port="2", tracking="inflow", role="media"))
     assert choices() == {"custom", "fed_batch"}
@@ -315,7 +318,7 @@ def test_runtime_and_merged_pwm_follow_registry(
 ) -> None:
     monkeypatch.setenv("DOT_PIOREACTOR", str(tmp_path))
     (tmp_path / "unit_config.ini").write_text("[PWM]\n2=media\n4=fan\n")
-    registry.update_registry("migrate")
+    run_update_migration()
     registry.update_registry("edit", "media_pump", {"port": "3", "role": "alt_media"})
     runtime = registry.cfg.get_config.__wrapped__()
     assert runtime.has_option("PWM_reverse", "alt_media")
@@ -336,7 +339,7 @@ def test_calibration_stays_with_its_pump_after_role_reassignment(tmp_path: Path)
     cal = pump.get_default_calibration()
     cal.calibration_name = "original"
     cal.set_as_active_calibration_for_device("media_pump")
-    registry.update_registry("migrate")
+    run_update_migration()
     registry.update_registry("edit", "media_pump", {"role": "alt_media"})
     registry.update_registry("add", values=dict(name="fresh", port="3", tracking="inflow", role="media"))
     with pytest.raises(CalibrationError, match="`fresh` must be calibrated"):
