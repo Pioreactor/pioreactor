@@ -97,3 +97,23 @@ DROP INDEX IF EXISTS alt_media_fractions_ix;
 CREATE INDEX IF NOT EXISTS alt_media_fractions_ix
 ON alt_media_fractions (experiment, pioreactor_unit, timestamp);
 COMMIT;
+
+-- Keep independent pumps in dosing_events without creating empty role rollups.
+BEGIN IMMEDIATE;
+DROP TRIGGER IF EXISTS update_pioreactor_unit_activity_data_from_dosing_events;
+CREATE TRIGGER IF NOT EXISTS update_pioreactor_unit_activity_data_from_dosing_events AFTER INSERT ON dosing_events
+WHEN new.event IN ('add_media','remove_waste','add_alt_media')
+BEGIN
+    INSERT INTO pioreactor_unit_activity_data(pioreactor_unit, experiment, timestamp, add_media_ml, remove_waste_ml, add_alt_media_ml) VALUES (
+        new.pioreactor_unit, new.experiment, new.timestamp,
+        CASE WHEN new.event = "add_media" THEN new.volume_change_ml END,
+        CASE WHEN new.event = "remove_waste" THEN new.volume_change_ml END,
+        CASE WHEN new.event = "add_alt_media" THEN new.volume_change_ml END
+    )
+    ON CONFLICT(experiment, pioreactor_unit, timestamp) DO UPDATE SET
+        add_media_ml=COALESCE(excluded.add_media_ml, pioreactor_unit_activity_data.add_media_ml),
+        remove_waste_ml=COALESCE(excluded.remove_waste_ml, pioreactor_unit_activity_data.remove_waste_ml),
+        add_alt_media_ml=COALESCE(excluded.add_alt_media_ml, pioreactor_unit_activity_data.add_alt_media_ml)
+    ;
+END;
+COMMIT;

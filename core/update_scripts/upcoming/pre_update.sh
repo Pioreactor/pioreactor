@@ -50,6 +50,8 @@ if [ -f "$database" ]; then
         fi
     }
     add_column workers software_version
+    add_column dosing_events pump_name
+    add_column dosing_events pump_model
     for column in model_name model_version software_version; do
         add_column experiment_worker_assignments_history "$column"
     done

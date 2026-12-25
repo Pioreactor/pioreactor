@@ -148,6 +148,8 @@ class DosingEvent(JSONPrintedStruct):
     event: str
     source_of_event: str | None
     timestamp: t.Annotated[datetime, Meta(tz=True)]
+    pump_name: str | None = None
+    pump_model: str | None = None
 
 
 class MeasuredRPM(JSONPrintedStruct):
@@ -904,3 +906,9 @@ class SelfTestResult(Struct):
     passed: bool
     error: str | None
     measurements: dict[str, t.Any]
+
+
+class PumpChange(Struct, forbid_unknown_fields=True):
+    action: t.Literal["add", "edit", "confirm", "remove"]
+    pump_id: str = ""
+    values: dict[str, str | None] = {}

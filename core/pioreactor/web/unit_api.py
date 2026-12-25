@@ -652,12 +652,17 @@ def _format_protocol_text(value: str, device: str) -> str:
 
 
 def _build_calibration_protocol_payloads() -> list[dict[str, Any]]:
+    from pioreactor.pump_registry import installed
+
+    names = {p.id: p.name for p in installed()}
     protocols: list[dict[str, Any]] = []
     for device, device_protocols in get_calibration_protocols_registry().items():
         for protocol_name, protocol in device_protocols.items():
             if not hasattr(protocol, "step_registry"):
                 continue
             title = getattr(protocol, "title", "") or f"{protocol_name.replace('_', ' ').title()} calibration"
+            if device in names and protocol_name == "duration_based":
+                title = f"Calibrate pump {names[device]}"
             description = getattr(protocol, "description", "")
             requirements = list(getattr(protocol, "requirements", ()))
             priority = int(protocol.priority)
@@ -809,7 +814,10 @@ def update_specific_config() -> ResponseReturnValue:
     try:
         body = decode_request_body(structs.CodePatch)
         code = _validate_ini_text(body.code)
-        _render_merged_config_from_disk(specific_config_text=code)
+        from pioreactor.pump_registry import read_registry, validate_mirror
+
+        merged = _render_merged_config_from_disk(specific_config_text=code)
+        validate_mirror(merged.get("PWM", {}), read_registry() or [])
         code = restore_config(code, _get_unit_specific_config_path())
     except configparser.DuplicateSectionError as e:
         abort_with(400, f"Duplicate section [{e.section}] was found. Please fix and try again.")
@@ -1359,7 +1367,17 @@ def is_manual_dosing_volume_unsafe(
     options: dict[str, object],
     env: dict[str, str],
 ) -> bool:
-    if job_name not in {"add_media", "add_alt_media"}:
+    if job_name == "run_pump":
+        from pioreactor.pump_registry import installed
+
+        if not any(p.name == options.get("name") and p.tracking == "inflow" for p in installed()):
+            return False
+    elif job_name in {"add_media", "add_alt_media"}:
+        from pioreactor.pump_registry import missing_roles
+
+        if missing_roles((job_name.removeprefix("add_"),)):
+            return False  # The worker skips this action before touching hardware.
+    else:
         return False
 
     ml = options.get("ml")
@@ -1852,6 +1870,16 @@ def get_automation_descriptors(automation_type: str) -> ResponseReturnValue:
             automation_type,
             report_error=lambda message: publish_to_error_log(message, "unit_get_automation_descriptors"),
         )
+        if automation_type == "dosing":
+            from pioreactor.pump_registry import REQUIRED_ROLES, configured_pumps
+
+            pumps = configured_pumps()
+            if pumps is not None:
+                roles = {p.role for p in pumps if p.confirmed}
+                descriptors = [
+                    d for d in descriptors if roles.issuperset(REQUIRED_ROLES.get(d.automation_name, ()))
+                ]
+                return attach_cache_control(jsonify(descriptors), max_age=0)
         return attach_cache_control(jsonify(descriptors))
     except Exception as e:
         publish_to_error_log(str(e), "unit_get_automation_descriptors")
@@ -2549,3 +2577,19 @@ def delete_estimator(device: str, estimator_name: str) -> ResponseReturnValue:
             cause="Unable to delete estimator file.",
             remediation="Check file permissions and server logs.",
         )
+
+
+@unit_api_bp.route("/pumps", methods=["GET", "POST"])
+def unit_pumps() -> ResponseReturnValue:
+    from pioreactor.pump_registry import inventory
+
+    if request.method == "POST":
+        change = decode_request_body(structs.PumpChange)
+        task = tasks.change_pump(change.action, change.pump_id, change.values)
+        try:
+            error = task.get(blocking=True, timeout=10)
+        except HueyException:
+            abort_with(503, "Could not verify the pump update. Refresh Inventory before retrying.")
+        if error:
+            abort_with(400, error)
+    return attach_cache_control(jsonify(inventory()), max_age=0)

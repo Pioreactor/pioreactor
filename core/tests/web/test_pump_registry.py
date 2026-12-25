@@ -1,0 +1,220 @@
+# -*- coding: utf-8 -*-
+from pathlib import Path
+from threading import Event
+
+import pytest
+from click.testing import CliRunner
+from flask.testing import FlaskClient
+from msgspec.json import decode
+from pioreactor import calibrations
+from pioreactor import pump_registry as registry
+from pioreactor.actions import pump
+from pioreactor.background_jobs.dosing_automation import (
+    check_pump_calibrations_and_pwm_channels_are_configured,
+)
+from pioreactor.calibrations.registry import get_calibration_protocols
+from pioreactor.cli.pumps import pumps
+from pioreactor.web import tasks
+from tests.utils import FakeMQTTClient
+
+
+@pytest.fixture(autouse=True)
+def isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tasks.huey, "immediate", True)
+    global_path = tmp_path / "config.ini"
+    global_path.write_text(
+        "[PWM]\n1=stirring\n2=\n3=\n4=\n5=heating\n[cluster.topology]\nleader_hostname=leader\nleader_address=localhost\n"
+    )
+    monkeypatch.setattr(registry, "registry_path", lambda: tmp_path / "pumps.json")
+    monkeypatch.setenv("GLOBAL_CONFIG", str(global_path))
+    monkeypatch.setenv("LOCAL_CONFIG", str(tmp_path / "unit_config.ini"))
+    monkeypatch.setattr(calibrations, "CALIBRATION_PATH", tmp_path / "calibrations")
+
+
+def test_registration_and_calibration_identity(client: FlaskClient) -> None:
+    runner = CliRunner()
+    result = runner.invoke(
+        pumps, ["add", "--name", "feed", "--port", "2", "--tracking", "inflow", "--role", "media"]
+    )
+    assert result.exit_code == 0, result.output
+    device = decode(result.output)["pumps"][0]["id"]
+    assert registry.read_pwm()["2"] == "media"
+    assert device in get_calibration_protocols()
+    assert "media_pump" not in get_calibration_protocols()
+    session = client.post(
+        "/unit_api/calibrations/sessions",
+        json={"protocol_name": "duration_based", "target_device": device},
+    )
+    assert session.status_code == 201, session.data
+    assert session.get_json()["session"]["target_device"] == device
+    calibration = pump.get_default_calibration()
+    calibration.calibration_name = "active"
+    calibration.set_as_active_calibration_for_device(device)
+    response = client.post(
+        "/unit_api/pumps",
+        json={
+            "action": "edit",
+            "pump_id": device,
+            "values": {"name": "renamed", "role": "alt_media", "port": "3"},
+        },
+    )
+    assert response.status_code == 200, response.data
+    assert registry.read_pwm()["2"] == ""
+    assert registry.read_pwm()["3"] == "alt_media"
+    assert registry.installed()[0].name == "renamed"
+    check_pump_calibrations_and_pwm_channels_are_configured(("alt_media_pump",))
+    assert calibrations.load_active_calibration(device) == calibration
+    assert registry.missing_roles(("media", "alt_media")) == ["media"]
+    events = []
+    mqtt = FakeMQTTClient(
+        on_publish=lambda topic, payload, **kw: (
+            events.append(decode(payload)) if topic.endswith("/events/dosing") else None
+        )
+    )
+    assert pump.run_pump(
+        "renamed", ml=0.1, mqtt_client=mqtt, cancel_event=Event(), experiment="test_registry"
+    ) == pytest.approx(0.1)
+    assert events[-1]["event"] == "add_alt_media"
+    assert events[-1]["pump_name"] == "renamed"
+    registry.update_registry("remove", device)
+    assert calibrations.load_active_calibration(device) is None
+    assert calibration.exists_on_disk_for_device(device)
+    assert registry.read_pwm()["3"] == ""
+    assert pump.add_alt_media(ml=1, experiment="test_registry") == 0
+
+
+def test_upgrade(tmp_path: Path) -> None:
+    (tmp_path / "config.ini").write_text(
+        "[PWM]\n1=stirring\n2=media\n3=alt_media\n4=waste\n5=heating\n[cluster.topology]\nleader_hostname=leader\nleader_address=localhost\n"
+    )
+    (tmp_path / "unit_config.ini").write_text("[PWM]\n3=\n[other]\nkey=value\n")
+    cal = pump.get_default_calibration()
+    cal.calibration_name = "legacy"
+    cal.set_as_active_calibration_for_device("media_pump")
+    cal.save_to_disk_for_device("waste_pump")
+    registry.update_registry("migrate")
+    assert [p.role for p in registry.installed()] == ["media"]
+    assert registry.read_pwm()["4"] == ""
+    registry.update_registry("confirm", "waste_pump")
+    registry.update_registry("migrate")
+    assert registry.read_pwm()["4"] == "waste"
+    assert len(registry.installed()) == 2
+    assert "key=value" in (tmp_path / "unit_config.ini").read_text()
+    assert calibrations.load_active_calibration(registry.installed()[0].id) == cal
+
+
+def test_reject_conflicts_and_placeholders() -> None:
+    values = {"name": "feed", "role": "media", "port": "2", "tracking": "inflow"}
+    registry.update_registry("add", values=values)
+    for invalid in (
+        {"name": "FEED"},
+        {"role": "media"},
+        {"role": "waste"},
+        {"port": "2"},
+        {"port": "1"},
+        {"port": "6"},
+        {"model": "syringe"},
+    ):
+        with pytest.raises(ValueError):
+            registry.update_registry(
+                "add", values=values | {"name": "other", "port": "3", "role": None} | invalid
+            )
+    assert len(registry.installed()) == 1
+
+
+def test_untracked_and_missing_roles() -> None:
+    registry.update_registry("add", values=dict(name="loop", port="3", tracking="untracked"))
+    events = []
+    mqtt = FakeMQTTClient(
+        on_publish=lambda topic, payload, **kw: (
+            events.append(topic) if topic.endswith("/events/dosing") else None
+        )
+    )
+    assert (
+        pump.run_pump("loop", duration=0.02, mqtt_client=mqtt, cancel_event=Event(), experiment="test_loop")
+        > 0
+    )
+    assert pump.add_media(ml=1, experiment="test_loop") == 0
+    assert not events
+
+
+def test_incompatible_manual_edit_and_unsupported_request(
+    client: FlaskClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DOT_PIOREACTOR", str(tmp_path))
+    registry.update_registry("add", values=dict(name="feed", port="2", tracking="inflow", role="media"))
+    assert (
+        client.post(
+            "/unit_api/pumps",
+            json={
+                "action": "add",
+                "values": {"name": "new", "port": "3", "tracking": "inflow", "model": "peristaltic-v2.0"},
+            },
+        ).status_code
+        == 400
+    )
+    response = client.post("/unit_api/config/specific", json={"code": "[PWM]\n2=fan\n"})
+    assert response.status_code == 400
+    assert "belongs to pump" in response.get_json()["error"]
+    assert registry.read_pwm()["2"] == "media"
+
+
+def test_missing_hardware_skips_whole_action(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pioreactor.background_jobs import dosing_automation
+    from pioreactor.actions import pumps as sequence
+
+    registry.update_registry("add", values=dict(name="feed", port="2", tracking="inflow", role="media"))
+    monkeypatch.setattr(
+        dosing_automation, "start_dosing_automation", lambda **kw: pytest.fail("unexpected start")
+    )
+    monkeypatch.setitem(sequence.registered_pumps, "media", lambda **kw: pytest.fail("partial run"))
+    runner = CliRunner()
+    result = runner.invoke(dosing_automation.click_dosing_automation, ["--automation-name", "chemostat"])
+    assert result.exit_code == 0, result.exception
+    result = runner.invoke(sequence.click_pumps, ["--media", "1", "--waste", "1"])
+    assert result.exit_code == 0, result.exception
+
+
+def test_unconfirmed_assignments_survive_interrupted_migration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "unit_config.ini").write_text("[PWM]\n3=waste\n")
+
+    def fail_write(path: Path, text: str) -> None:
+        raise OSError("failed config write")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(registry.cfg, "write_config_text", fail_write)
+        with pytest.raises(OSError):
+            registry.update_registry("migrate")
+    registry.update_registry("migrate")
+    assert registry.read_pwm()["3"] == ""
+    assert not registry.installed()
+    assert registry.inventory()["pumps"][0]["role"] == "waste"
+    registry.update_registry("remove", "waste_pump")
+    registry.update_registry("migrate")
+    assert registry.read_registry() == []
+
+
+def test_automation_choices_follow_installed_roles(
+    client: FlaskClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DOT_PIOREACTOR", str(tmp_path))
+    folder = tmp_path / "ui" / "automations" / "dosing"
+    folder.mkdir(parents=True)
+    for name in ("chemostat", "fed_batch", "custom"):
+        (folder / f"{name}.yaml").write_text(
+            f"automation_name: {name}\ndisplay_name: {name}\ndescription: {name}\n"
+        )
+
+    def choices() -> set[str]:
+        response = client.get("/unit_api/automations/descriptors/dosing")
+        assert response.status_code == 200
+        return {item["automation_name"] for item in response.get_json()}
+
+    registry.update_registry("migrate")
+    assert choices() == {"custom"}
+    registry.update_registry("add", values=dict(name="feed", port="2", tracking="inflow", role="media"))
+    assert choices() == {"custom", "fed_batch"}
+    registry.update_registry("add", values=dict(name="drain", port="3", tracking="outflow", role="waste"))
+    assert choices() == {"custom", "fed_batch", "chemostat"}

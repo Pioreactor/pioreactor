@@ -21,6 +21,7 @@ lazy_subcommands: dict[str, str] = {
     "temperature_automation": "pioreactor.background_jobs.temperature_automation.click_temperature_automation",
     "led_intensity": "pioreactor.actions.led_intensity.click_led_intensity",
     "add_alt_media": "pioreactor.actions.pump.click_add_alt_media",
+    "run_pump": "pioreactor.actions.pump.click_run_pump",
     "pumps": "pioreactor.actions.pumps.click_pumps",
     "add_media": "pioreactor.actions.pump.click_add_media",
     "remove_waste": "pioreactor.actions.pump.click_remove_waste",

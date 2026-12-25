@@ -3,11 +3,10 @@ import uuid
 from configparser import NoOptionError
 from typing import Any
 from typing import Callable
-from typing import cast
 from typing import ClassVar
-from typing import Literal
 
 from msgspec import to_builtins
+from pioreactor import pump_registry
 from pioreactor import structs
 from pioreactor import types as pt
 from pioreactor.calibrations import list_of_calibrations_by_device
@@ -27,7 +26,6 @@ from pioreactor.calibrations.structured_session import utc_iso_timestamp
 from pioreactor.config import config
 from pioreactor.hardware import voltage_in_aux
 from pioreactor.logging import create_logger
-from pioreactor.types import PumpCalibrationDevices
 from pioreactor.utils import is_pio_job_running
 from pioreactor.utils.math_helpers import correlation
 from pioreactor.utils.math_helpers import simple_linear_regression_with_forced_nil_intercept
@@ -39,7 +37,7 @@ from pioreactor.whoami import get_unit_name
 
 def save_results(
     name: str,
-    pump_device: Literal["media_pump", "waste_pump", "alt_media_pump"],
+    pump_device: str,
     duration_: float,
     bias_: float,
     hz: float,
@@ -63,11 +61,19 @@ def save_results(
     return pump_calibration_result
 
 
-def _get_execute_pump_for_device(pump_device: PumpCalibrationDevices) -> Callable:
+def _get_execute_pump_for_device(pump_device: str) -> Callable:
     from pioreactor.actions.pump import add_alt_media
     from pioreactor.actions.pump import add_media
     from pioreactor.actions.pump import remove_waste
 
+    if pump_registry.read_registry() is not None:
+        from functools import partial
+        from pioreactor.actions.pump import run_pump
+
+        pump = next((p for p in pump_registry.installed() if p.id == pump_device), None)
+        if not pump:
+            raise ValueError("This pump is no longer installed.")
+        return partial(run_pump, pump.name)
     if pump_device == "media_pump":
         return add_media
     if pump_device == "alt_media_pump":
@@ -105,7 +111,7 @@ def _build_duration_chart_metadata(ctx: SessionContext) -> dict[str, object] | N
 
 def _execute_pump_for_calibration(
     ctx: SessionContext,
-    pump_device: PumpCalibrationDevices,
+    pump_device: str,
     duration_s: float,
 ) -> None:
     if ctx.executor and ctx.mode == "ui":
@@ -132,9 +138,10 @@ def _execute_pump_for_calibration(
     )
 
 
-def start_duration_based_session(pump_device: PumpCalibrationDevices) -> CalibrationSession:
+def start_duration_based_session(pump_device: str) -> CalibrationSession:
     # Calibration needs exclusive control of pumping.
     conflicting_jobs = [
+        "run_pump",
         "dosing_automation",
         "add_media",
         "add_alt_media",
@@ -146,8 +153,11 @@ def start_duration_based_session(pump_device: PumpCalibrationDevices) -> Calibra
     if running_jobs:
         raise ValueError(f"Stop these jobs before starting pump calibration: {', '.join(running_jobs)}.")
 
+    pump = next((p for p in pump_registry.installed() if p.id == pump_device), None)
     try:
-        channel_pump_is_configured_for = config.get("PWM_reverse", pump_device.removesuffix("_pump"))
+        channel_pump_is_configured_for = (
+            pump.port if pump else config.get("PWM_reverse", pump_device.removesuffix("_pump"))
+        )
     except NoOptionError as exc:
         raise ValueError(f"{pump_device} is not present in config.ini. Add it to the [PWM] section.") from exc
 
@@ -159,14 +169,17 @@ def start_duration_based_session(pump_device: PumpCalibrationDevices) -> Calibra
         target_device=pump_device,
         status="in_progress",
         step_id="intro_confirm_1",
-        data={"channel_pump_is_configured_for": channel_pump_is_configured_for},
+        data={
+            "channel_pump_is_configured_for": channel_pump_is_configured_for,
+            "pump_name": pump.name if pump else pump_device,
+        },
         created_at=now,
         updated_at=now,
     )
 
 
-def _get_pump_device(ctx: SessionContext) -> PumpCalibrationDevices:
-    return cast(PumpCalibrationDevices, ctx.session.target_device)
+def _get_pump_device(ctx: SessionContext) -> str:
+    return ctx.session.target_device
 
 
 def _get_default_calibration_name(ctx: SessionContext) -> str:
@@ -182,7 +195,7 @@ class IntroConfirm1(SessionStep):
     step_id = "intro_confirm_1"
 
     def render(self, ctx: SessionContext) -> CalibrationStep:
-        pump_device = _get_pump_device(ctx)
+        pump_device = ctx.data.get("pump_name", _get_pump_device(ctx))
         channel = ctx.data["channel_pump_is_configured_for"]
         return steps.info(
             "Pump calibration",
@@ -648,7 +661,7 @@ _PUMP_DURATION_STEPS: StepRegistry = {
 
 
 def run_pump_calibration(
-    pump_device: PumpCalibrationDevices,
+    pump_device: str,
 ) -> structs.SimplePeristalticPumpCalibration:
     session = start_duration_based_session(pump_device)
     calibrations = run_session_in_cli(_PUMP_DURATION_STEPS, session)
@@ -656,7 +669,13 @@ def run_pump_calibration(
 
 
 class DurationBasedPumpProtocol(CalibrationProtocol):
-    target_device = cast(list[pt.PumpCalibrationDevices], pt.PUMP_DEVICES)
+    target_device = list(pt.PUMP_DEVICES)
+
+    @classmethod
+    def target_devices(cls) -> list[str]:
+        pumps = pump_registry.configured_pumps()
+        return list(cls.target_device) if pumps is None else [p.id for p in pumps if p.confirmed]
+
     protocol_name = "duration_based"
     title = "Duration-based pump calibration"
     description = "Build a duration-to-volume curve for the {device} using a simple multi-step flow."
@@ -669,10 +688,8 @@ class DurationBasedPumpProtocol(CalibrationProtocol):
     step_registry: ClassVar[StepRegistry] = _PUMP_DURATION_STEPS
 
     @classmethod
-    def start_session(cls, target_device: pt.PumpCalibrationDevices) -> CalibrationSession:
+    def start_session(cls, target_device: str) -> CalibrationSession:
         return start_duration_based_session(target_device)
 
-    def run(
-        self, target_device: pt.PumpCalibrationDevices, **kwargs: Any
-    ) -> structs.SimplePeristalticPumpCalibration:
+    def run(self, target_device: str, **kwargs: Any) -> structs.SimplePeristalticPumpCalibration:
         return run_pump_calibration(target_device)

@@ -25,6 +25,7 @@ import { Typography } from '@mui/material';
 import Box from '@mui/material/Box';
 import { Table, TableBody, TableCell, TableContainer, TableHead, TableRow, IconButton, Menu, MenuItem } from '@mui/material';
 import LogTableByUnit from './components/LogTableByUnit';
+import PumpInventory from './components/PumpInventory';
 import UsbDriveCard from './components/UsbDriveCard';
 import { fetchTaskResult, getUnitTaskResult } from "./utils/tasks";
 import { lostRed, readyGreen, inactiveGrey } from "./utils/color";
@@ -855,6 +856,7 @@ function ModelAndHardwareCard({worker, versions, models, onChange}) {
           <Accessories unit={worker.pioreactor_unit} />
         </DetailsTable>
         <Divider sx={{mt: 1}} />
+        <PumpInventory key={worker.pioreactor_unit} unit={worker.pioreactor_unit}/>
       </CardContent>
       <CardActions>
         <WorkerSelfTest unit={worker.pioreactor_unit} disabled={!worker.is_active} />

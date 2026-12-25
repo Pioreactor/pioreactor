@@ -1,3 +1,5 @@
+import InstalledPumpControls from "./components/InstalledPumpControls";
+import usePumps from "./hooks/usePumps";
 import { isSelfTestRunningState, SelfTestResultIcon, selfTestSecondary } from "./components/SelfTestResult";
 import { getIndicatorDotColor, getIndicatorLabel } from "./utils/unitStatus";
 import useDocumentTitle from "./hooks/useDocumentTitle";
@@ -54,7 +56,7 @@ import ChangeAutomationsDialog from "./components/ChangeAutomationsDialog"
 import ChangeDosingAutomationsDialog from "./components/ChangeDosingAutomationsDialog"
 import AdvancedConfigButton from "./components/AdvancedConfigDialog"
 import AutomationAdvancedConfigButton from "./components/AutomationAdvancedConfigDialog"
-import ActionDosingForm from "./components/ActionDosingForm"
+
 import ActionLEDForm from "./components/ActionLEDForm"
 import PioreactorIcon from "./components/PioreactorIcon"
 import PioreactorIconWithModel from "./components/PioreactorIconWithModel"
@@ -262,6 +264,8 @@ function PioreactorHeader({unit, assignedExperiment, isActive, selectExperiment,
 
 function SettingsActionsDialog(props) {
   const [open, setOpen] = useState(false);
+  const {data: pumpData} = usePumps(open ? props.unit : null);
+  const installedPumps = pumpData?.pumps.filter(p => p.confirmed) ?? [];
   const [snackbarOpen, setSnackbarOpen] = useState(false);
   const [snackbarMessage, setSnackbarMessage] = useState("");
   const [tabValue, setTabValue] = useState(0);
@@ -615,12 +619,17 @@ function SettingsActionsDialog(props) {
         >
         <Tab label="Activities"/>
         <Tab label="Parameters"/>
-        <Tab label="Dosing"/>
+        <Tab label="Dosing" sx={{display: installedPumps.length ? undefined : "none"}}/>
         <Tab label="LEDs"/>
         <Tab label="Self-test"/>
       </Tabs>
       </DialogTitle>
       <DialogContent>
+        {pumpData?.pumps.some(p => !p.confirmed) && (
+          <Alert severity="info" sx={{mb: 2}}>
+            <Link to={inventoryPath(props.unit)}>Review your pumps in Inventory</Link> to enable their controls.
+          </Alert>
+        )}
         <TabPanel value={tabValue} index={0}>
           {/* Unit Specific Activites */}
           {Object.entries(props.jobs)
@@ -951,66 +960,8 @@ function SettingsActionsDialog(props) {
         </TabPanel>
 
         <TabPanel value={tabValue} index={2}>
-          <Alert severity="warning" sx={{mb: '10px', mt: '10px'}}>It's easy to overflow your vial. Make sure you don't add too much media.</Alert>
-
-          <Typography  gutterBottom>
-            Add media
-          </Typography>
-          <Typography variant="body2" component="p" gutterBottom>
-            Run the media pump for a set duration (s), move a set volume (mL), or fill to the maximum safe volume.
-          </Typography>
-          <Typography variant="body2" component="p">
-            Specify how you’d like to add media:
-          </Typography>
-          <ActionDosingForm
-            action="add_media"
-            unit={props.unit}
-            experiment={props.experiment}
-            job={props.jobs.add_media}
-            currentVolumeMl={dosingLiquidVolume}
-            maxWorkingVolumeMl={dosingMaxVolume}
-            thresholdMl={props.modelDetails.reactor_max_fill_volume_ml}
-          />
-          <ControlDivider/>
-          <Typography  gutterBottom>
-            Remove waste
-          </Typography>
-          <Typography variant="body2" component="p" gutterBottom>
-            Run the waste pump for a set duration (s), moving a set volume (mL), or continuously remove until stopped.
-          </Typography>
-          <Typography variant="body2" component="p">
-            Specify how you’d like to remove waste:
-          </Typography>
-          <ActionDosingForm
-            action="remove_waste"
-            unit={props.unit}
-            experiment={props.experiment}
-            job={props.jobs.remove_waste}
-            currentVolumeMl={dosingLiquidVolume}
-            maxWorkingVolumeMl={dosingMaxVolume}
-            thresholdMl={props.modelDetails.reactor_max_fill_volume_ml}
-          />
-          <ControlDivider/>
-          <Typography gutterBottom>
-            Add alternative media
-          </Typography>
-          <Typography variant="body2" component="p" gutterBottom>
-            Run the alt-media pump for a set duration (s), move a set volume (mL), or fill to the maximum safe volume.
-          </Typography>
-          <Typography variant="body2" component="p">
-            Specify how you’d like to add alt-media:
-          </Typography>
-          <ActionDosingForm
-            action="add_alt_media"
-            unit={props.unit}
-            experiment={props.experiment}
-            job={props.jobs.add_alt_media}
-            currentVolumeMl={dosingLiquidVolume}
-            maxWorkingVolumeMl={dosingMaxVolume}
-            thresholdMl={props.modelDetails.reactor_max_fill_volume_ml}
-          />
-
-
+          <InstalledPumpControls pumps={installedPumps} unit={props.unit} jobs={props.jobs} experiment={props.experiment}
+            currentVolumeMl={dosingLiquidVolume} thresholdMl={props.modelDetails.reactor_max_fill_volume_ml} />
         </TabPanel>
 
         <TabPanel value={tabValue} index={3}>

@@ -7,6 +7,7 @@ from typing import Any
 import click
 from pioreactor import bioreactor
 from pioreactor import exc
+from pioreactor import pump_registry
 from pioreactor import structs
 from pioreactor import types as pt
 from pioreactor import whoami
@@ -25,14 +26,23 @@ from pioreactor.utils import SummableDict
 def check_pump_calibrations_and_pwm_channels_are_configured(
     pump_devices: tuple[pt.PumpCalibrationDevices, ...],
 ) -> None:
+    pumps = pump_registry.read_registry()
+    by_device = {p.role + "_pump": p for p in pumps or [] if p.confirmed and p.role}
+    if pumps is not None:
+        pump_registry.validate_mirror(pump_registry.read_pwm(), list(by_device.values()))
     with local_persistent_storage("active_calibrations") as cache:
         for pump_device in pump_devices:
-            if pump_device not in cache:
+            pump = by_device.get(pump_device)
+            if pumps is not None and not pump:
+                raise exc.CalibrationError(f"No installed pump assigned to `{pump_device}`.")
+            if (pump.id if pump else pump_device) not in cache:
                 raise exc.CalibrationError(
                     f"{pump_device.removesuffix('_pump').replace('_', '-').title()} pump calibration must be performed first."
                 )
 
     for pump_device in pump_devices:
+        if pump_device in by_device:
+            continue
         pump_name = pump_device.removesuffix("_pump")
         if (
             not config.has_option("PWM_reverse", pump_name)
@@ -494,6 +504,12 @@ def click_dosing_automation(ctx: click.Context, automation_name: str) -> None:
     Start a dosing automation
     """
 
+    missing = pump_registry.missing_roles(pump_registry.REQUIRED_ROLES.get(automation_name, ()))
+    if missing:
+        create_logger("dosing_automation").warning(
+            f"Skipping `{automation_name}`. Missing pumps: {', '.join(missing)}."
+        )
+        return
     with start_dosing_automation(
         automation_name=automation_name,
         **{ctx.args[i][2:].replace("-", "_"): ctx.args[i + 1] for i in range(0, len(ctx.args), 2)},

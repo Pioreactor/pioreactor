@@ -46,6 +46,7 @@ function response(value) {
 
 function setupLeader(workers) {
   global.fetch = jest.fn(async url => {
+    if (url.endsWith("/pumps")) return response({pumps: [], ports: ["2","3","4"], hat: "1.5"});
     if (url === "/api/workers") return response(workers);
     if (url === "/api/models") return response({models});
     if (url === "/api/jobs/descriptors") return response([]);
@@ -91,8 +92,9 @@ const models = [
   {model_name: "custom", model_version: "2.0", display_name: "Custom reactor", reactor_capacity_ml: 25, is_contrib: true},
 ];
 
-function setupWorker(camera = response({detection_status: "detected"})) {
+function setupWorker(camera = response({detection_status: "detected"}), hat = "1.5") {
   global.fetch = jest.fn(async url => {
+    if (url.endsWith("/pumps")) return response({pumps: [], ports: ["2","3","4"], hat});
     if (url === "/api/workers") return response([{pioreactor_unit: "worker1", is_active: 1, ...models[0]}]);
     if (url === "/api/models") return response({models});
     if (url === "/api/jobs/descriptors") return response([]);
@@ -193,7 +195,7 @@ test("shows only retained accessory results for this worker and removes cleared 
   expect(screen.queryByText("Accessories")).toBeNull();
 });
 
-test("shows one loading indicator per pending card", async () => {
+test("shows one loading indicator per pending resource", async () => {
   global.fetch = jest.fn(url => url === "/api/workers"
     ? Promise.resolve(response([{pioreactor_unit: "worker1"}]))
     : new Promise(() => {}));
@@ -204,6 +206,7 @@ test("shows one loading indicator per pending card", async () => {
     "Loading directory",
     "Loading long-running jobs",
     "Loading models",
+    "Loading pumps",
     "Loading system space",
   ]);
 });
@@ -314,4 +317,34 @@ test("does not mount controls for an unknown or broadcast target", async () => {
   renderPage("/inventory/$broadcast");
   expect(await screen.findByRole("alert")).toHaveTextContent("Could not find");
   expect(global.fetch).toHaveBeenCalledTimes(1);
+});
+
+test("shows the four pump designs and installs only v1.0 on the selected worker", async () => {
+  setupWorker();
+  fireEvent.click(await screen.findByRole("button", {name: "Add pump"}));
+  expect(screen.getByRole("button", {name: /Peristaltic v2.0/})).toBeDisabled();
+  expect(screen.getByRole("button", {name: /Syringe/})).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", {name: /Peristaltic v1.5/}));
+  expect(screen.getByText(/Only Peristaltic v1.0/)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", {name: "Change"}));
+  fireEvent.click(screen.getByRole("button", {name: "Peristaltic v1.0"}));
+  fireEvent.change(screen.getByLabelText(/Pump name/), {target: {value: "glucose"}});
+  const values = {name: "glucose", port: "2", tracking: "inflow", role: null};
+  global.fetch.mockResolvedValueOnce(response({pumps: [{...values, id: "pump_1", confirmed: true}], ports: ["3","4"], hat:"1.5"}));
+  fireEvent.click(screen.getByRole("button", {name: "Add pump"}));
+  expect(await screen.findByText("glucose")).toBeInTheDocument();
+  expect(global.fetch).toHaveBeenCalledWith("/api/workers/worker1/pumps", expect.objectContaining({
+    method: "POST", body: JSON.stringify({action: "add", pump_id: "", values: {port:"2",name:"glucose",tracking:"inflow",role:null}})
+  }));
+});
+
+test("a v2.0 HAT can preview either new design but cannot install it", async () => {
+  setupWorker(undefined, "2.0");
+  fireEvent.click(await screen.findByRole("button", {name: "Add pump"}));
+  for (const design of [/Peristaltic v2.0/, /Syringe/]) {
+    fireEvent.click(screen.getByRole("button", {name: design}));
+    expect(screen.getByText(/Only Peristaltic v1.0/)).toBeInTheDocument();
+    expect(screen.getByRole("button", {name: "Add pump"})).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", {name: "Change"}));
+  }
 });

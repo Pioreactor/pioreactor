@@ -936,7 +936,7 @@ def calibration_execute_pump(pump_device: str, duration_s: float, hz: float, dc:
         hz,
         dc,
     )
-    execute_pump = _get_execute_pump_for_device(cast(pt.PumpCalibrationDevices, pump_device))
+    execute_pump = _get_execute_pump_for_device(pump_device)
     calibration = _build_transient_calibration(hz=hz, dc=dc, unit=get_unit_name())
     execute_pump(
         duration=duration_s,
@@ -2462,3 +2462,14 @@ def multicast_get_and_cache(
             ),
         )
     )
+
+
+@huey.task()
+def change_pump(action: str, pump_id: str, values: dict[str, str | None]) -> str:
+    from pioreactor.pump_registry import update_registry
+
+    try:
+        update_registry(action, pump_id, values)
+    except ValueError as error:
+        return str(error)
+    return ""

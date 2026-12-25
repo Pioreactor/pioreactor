@@ -85,6 +85,13 @@ def click_pumps(ctx: click.Context, pump_script: list[tuple[str, float]]) -> Non
     unit = get_unit_name()
     experiment = get_assigned_experiment_name(unit)
 
+    from pioreactor.pump_registry import missing_roles
+    from pioreactor.logging import create_logger
+
+    missing = missing_roles(tuple(action for action, _ in pump_script if action != "sleep"))
+    if missing:
+        create_logger("pumps").warning(f"Skipping pump sequence. Missing pumps: {', '.join(missing)}.")
+        return
     for action, amount in pump_script:
         if action == "sleep":
             time.sleep(amount)

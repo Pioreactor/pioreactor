@@ -3925,7 +3925,10 @@ def update_specific_config_for_pioreactor_unit(pioreactor_unit: str) -> Response
         if pioreactor_unit == HOSTNAME:
             parser = ConfigParserMod()
             parser.read_string(code)
-            build_config(_read_text(_get_shared_config_path()), code)
+            from pioreactor.pump_registry import read_registry, validate_mirror
+
+            merged = build_config(_read_text(_get_shared_config_path()), code)
+            validate_mirror(dict(merged["PWM"]) if "PWM" in merged else {}, read_registry() or [])
             path = _get_leader_unit_specific_config_path()
             path.write_text(restore_config(code, path), encoding="utf-8")
         else:
@@ -4961,3 +4964,19 @@ def remove_workers_from_experiment(experiment: str) -> DelayedResponseReturnValu
     )
 
     return create_task_response(task)
+
+
+@api_bp.route("/workers/<pioreactor_unit>/pumps", methods=["GET", "POST"])
+def worker_pumps(pioreactor_unit: str) -> ResponseReturnValue:
+    worker = registered_worker_or_abort(pioreactor_unit)
+    response: MureqResponse | None = None
+    try:
+        if request.method == "POST":
+            payload = to_builtins(decode_request_body(structs.PumpChange))
+            response = post_into_unit(worker, "/unit_api/pumps", json=payload, timeout=15)
+        else:
+            response = get_from_unit(worker, "/unit_api/pumps", timeout=10)
+        response.raise_for_status()
+    except (HTTPErrorStatus, HTTPException):
+        abort_with_worker_error(response, f"Pump request failed on {pioreactor_unit}.")
+    return _proxy_worker_response(response)

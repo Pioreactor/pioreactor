@@ -33,6 +33,10 @@ class CalibrationProtocol(Generic[Device]):
         raise NotImplementedError("Subclasses must implement this method.")
 
     @classmethod
+    def target_devices(cls) -> str | list[Device]:
+        return cls.target_device
+
+    @classmethod
     def on_session_abort(
         cls,
         session: "CalibrationSession",
@@ -47,7 +51,7 @@ class CalibrationProtocol(Generic[Device]):
 def get_calibration_protocols() -> dict[str, dict[ProtocolName, type["CalibrationProtocol[Any]"]]]:
     protocols: dict[str, dict[ProtocolName, type["CalibrationProtocol[Any]"]]] = defaultdict(dict)
     for protocol in list(CalibrationProtocol.__subclasses__()):
-        target_device = protocol.target_device  # type: ignore
+        target_device: str | list[str] = protocol.target_devices()
         protocol_name = protocol.protocol_name
 
         if isinstance(target_device, str):
