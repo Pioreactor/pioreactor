@@ -1,5 +1,4 @@
 # -*- coding: utf-8 -*-
-from configparser import NoOptionError
 from contextlib import ExitStack
 from functools import partial
 from math import isfinite
@@ -19,7 +18,6 @@ from pioreactor import types as pt
 from pioreactor import utils
 from pioreactor.actions.pump_execution import PumpRun
 from pioreactor.calibrations import load_active_calibration
-from pioreactor.config import config
 from pioreactor.hardware import get_pwm_controller
 from pioreactor.hardware import get_pwm_to_pin_map
 from pioreactor.logging import create_logger
@@ -195,12 +193,6 @@ class PWMPump:
         self.clean_up()
 
 
-def _get_pin(pump_device: PumpCalibrationDevices) -> pt.GpioPin:
-    return get_pwm_to_pin_map()[
-        cast(pt.PwmChannel, config.get("PWM_reverse", pump_device.removesuffix("_pump")))
-    ]
-
-
 def _get_calibration(pump_device: str) -> structs.SimplePeristalticPumpCalibration:
     cal = load_active_calibration(pump_device)
     if cal is None:
@@ -210,34 +202,6 @@ def _get_calibration(pump_device: str) -> structs.SimplePeristalticPumpCalibrati
             f"Invalid calibration for pump `{pump_registry.device_label(pump_device)}`."
         )
     return cal
-
-
-def _to_human_readable_action(
-    ml: float | None, duration: float | None, pump_device: PumpCalibrationDevices
-) -> str:
-    if pump_device == "waste_pump":
-        if duration is not None:
-            return f"Removing waste for {round(duration, 2)}s."
-        elif ml is not None:
-            return f"Removing {round(ml, 3)} mL waste."
-        else:
-            raise ValueError()
-    elif pump_device == "media_pump":
-        if duration is not None:
-            return f"Adding media for {round(duration, 2)}s."
-        elif ml is not None:
-            return f"Adding {round(ml, 3)} mL media."
-        else:
-            raise ValueError()
-    elif pump_device == "alt_media_pump":
-        if duration is not None:
-            return f"Adding alt-media for {round(duration, 2)}s."
-        elif ml is not None:
-            return f"Adding {round(ml, 3)} mL alt-media."
-        else:
-            raise ValueError()
-    else:
-        raise ValueError()
 
 
 def estimated_volume(
@@ -289,26 +253,25 @@ def _pump_action(
     unit = unit or get_unit_name()
     experiment = experiment or get_assigned_experiment_name(unit)
 
-    action_name = _get_action_name_for_pump_device(pump_device)
-
-    if installation and not installation.role:
-        action_name = "run_pump"
+    installation = installation or pump_registry.for_device(pump_registry.installed(), pump_device)
+    action_name = (
+        "run_pump"
+        if installation and not installation.role
+        else _get_action_name_for_pump_device(pump_device)
+    )
     if logger is None:
         logger = create_logger(action_name, experiment=experiment, unit=unit)
 
-    if installation is None and (pumps := pump_registry.read_registry()) is not None:
-        installation = pump_registry.for_device(pumps, pump_device)
-        if installation is None:
-            logger.warning(f"Skipping {action_name}: no pump assigned to `{pump_device}`.")
-            return 0.0
-    if installation:
-        try:
-            pump_registry.validate_ports(pump_registry.read_pwm(), [installation])
-        except ValueError as error:
-            raise exc.PWMError(str(error)) from error
-        if calibration is None:
-            calibration = _get_calibration(installation.id)
-    pump_label = f"pump `{installation.name}`" if installation else pump_device
+    if installation is None:
+        logger.warning(f"Skipping {action_name}: no pump assigned to `{pump_device}`.")
+        return 0.0
+    try:
+        pump_registry.validate_ports(pump_registry.read_pwm(), [installation])
+    except ValueError as error:
+        raise exc.PWMError(str(error)) from error
+    if calibration is None:
+        calibration = _get_calibration(installation.id)
+    pump_label = f"pump `{installation.name}`"
     continuous_inflow = continuously and pump_device in ("media_pump", "alt_media_pump")
     max_fill_volume_ml = None
     if continuous_inflow:
@@ -331,25 +294,14 @@ def _pump_action(
             logger.error("seconds must be >= 0")
             raise ValueError("seconds must be >= 0")
 
-    # Select execution by HAT, not pump model. Legacy PWM YAML omits controller.
+    # Select execution by HAT, not pump model. Older hardware YAML omits controller.
     # Firmware-controlled ports must never be interpreted as Raspberry Pi GPIOs.
     if hardware_version_info is None:
         raise exc.HardwareNotFoundError("HAT not found")
     if hardware_version_info[:2] > (1, 2) or get_pwm_controller() not in (None, "rpi_gpio"):
         raise exc.HardwareError("Firmware-controlled pump execution is not implemented for this HAT.")
 
-    try:
-        pin = (
-            get_pwm_to_pin_map()[cast(pt.PwmChannel, installation.port)]
-            if installation
-            else _get_pin(pump_device)
-        )
-    except NoOptionError:
-        logger.warning(f"Skipping {action_name}. No pump assigned to `{pump_device}`.")
-        return 0.0
-
-    if calibration is None:
-        calibration = _get_calibration(pump_device)
+    pin = get_pwm_to_pin_map()[cast(pt.PwmChannel, installation.port)]
 
     if is_default_calibration(calibration):
         logger.debug(f"Using default calibration for {pump_label}.")
@@ -378,28 +330,16 @@ def _pump_action(
         assert mqtt_client is not None
 
         if (continuous_inflow or ml is not None) and is_default_calibration(calibration):
-            message = (
-                f"Active calibration not found for {pump_label}. Calibrate it in Inventory."
-                if installation
-                else f"Active calibration not found. Run `pio calibrations run --device {pump_device}` or use `pio calibrations set-active`."
-            )
+            message = f"Active calibration not found for {pump_label}. Calibrate it in Inventory."
             logger.error(message)
             raise exc.CalibrationError(message)
         if ml is not None:
             duration = calibration.ml_to_duration(ml)
-            logger.info(
-                f"Running pump `{installation.name}` for {ml:.3f} mL."
-                if installation
-                else _to_human_readable_action(ml, None, pump_device)
-            )
+            logger.info(f"Running {pump_label} for {ml:.3f} mL.")
         elif duration is not None:
             ml = calibration.duration_to_ml(duration)  # can be wrong if calibration is not defined
 
-            logger.info(
-                f"Running pump `{installation.name}` for {duration:.3f}s."
-                if installation
-                else _to_human_readable_action(None, duration, pump_device)
-            )
+            logger.info(f"Running {pump_label} for {duration:.3f}s.")
         elif continuously:
             logger.info(f"Running {pump_label} continuously.")
 
@@ -422,10 +362,10 @@ def _pump_action(
                 event=(
                     action_name
                     if action_name != "run_pump"
-                    else ("add_pump" if installation and installation.tracking == "inflow" else "remove_pump")
+                    else ("add_pump" if installation.tracking == "inflow" else "remove_pump")
                 ),
-                pump_name=installation.name if installation else None,
-                pump_model=installation.model if installation else None,
+                pump_name=installation.name,
+                pump_model=installation.model,
                 source_of_event=source_of_event,
                 timestamp=current_utc_datetime(),
             )
@@ -437,7 +377,7 @@ def _pump_action(
             def report_volume(volume: float) -> None:
                 nonlocal reported_ml
                 delta = volume - reported_ml
-                if delta == 0 or (installation and installation.tracking == "untracked"):
+                if delta == 0 or installation.tracking == "untracked":
                     return
                 mqtt_client.publish(
                     f"pioreactor/{unit}/{experiment}/events/dosing",

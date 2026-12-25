@@ -16,7 +16,7 @@ from pioreactor.actions.pump import add_media
 from pioreactor.actions.pump import remove_waste
 from pioreactor.automations import events
 from pioreactor.automations.base import AutomationJob
-from pioreactor.calibrations import load_active_pump_calibration_for_role
+from pioreactor.calibrations import load_active_calibration
 from pioreactor.config import config
 from pioreactor.logging import create_logger
 from pioreactor.utils import is_pio_job_running
@@ -26,27 +26,15 @@ from pioreactor.utils import SummableDict
 def check_pump_calibrations_and_pwm_channels_are_configured(
     pump_devices: tuple[pt.PumpCalibrationDevices, ...],
 ) -> None:
-    pumps = pump_registry.read_registry()
-    by_device = {p.role + "_pump": p for p in pumps or [] if p.role}
-    if pumps is not None:
-        pump_registry.validate_ports(pump_registry.read_pwm(), list(by_device.values()))
+    pumps = pump_registry.installed()
+    pwm = pump_registry.read_pwm()
     for pump_device in pump_devices:
-        pump = by_device.get(pump_device)
-        if pumps is not None and not pump:
+        pump = pump_registry.for_device(pumps, pump_device)
+        if pump is None:
             raise exc.CalibrationError(f"No installed pump assigned to `{pump_device}`.")
-        if load_active_pump_calibration_for_role(pump_device) is None:
-            name = pump.name if pump else pump_device.removesuffix("_pump").replace("_", "-").title()
-            raise exc.CalibrationError(f"{name} pump calibration must be performed first.")
-        if pump:
-            continue
-        pump_name = pump_device.removesuffix("_pump")
-        if (
-            not config.has_option("PWM_reverse", pump_name)
-            or not config.get("PWM_reverse", pump_name).strip()
-        ):
-            raise exc.CalibrationError(
-                f"`{pump_name}` must be assigned to a PWM channel in the [PWM] config section first."
-            )
+        pump_registry.validate_ports(pwm, [pump])
+        if not isinstance(load_active_calibration(pump.id), structs.SimplePeristalticPumpCalibration):
+            raise exc.CalibrationError(f"Pump `{pump.name}` must be calibrated first.")
 
 
 class classproperty(property):

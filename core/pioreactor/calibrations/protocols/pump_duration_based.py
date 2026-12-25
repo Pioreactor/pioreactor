@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 import uuid
-from configparser import NoOptionError
+from functools import partial
 from typing import Any
 from typing import Callable
 from typing import ClassVar
@@ -8,7 +8,6 @@ from typing import ClassVar
 from msgspec import to_builtins
 from pioreactor import pump_registry
 from pioreactor import structs
-from pioreactor import types as pt
 from pioreactor.calibrations import list_of_calibrations_by_device
 from pioreactor.calibrations.registry import CalibrationProtocol
 from pioreactor.calibrations.review import column
@@ -23,7 +22,6 @@ from pioreactor.calibrations.session_flow import steps
 from pioreactor.calibrations.structured_session import CalibrationSession
 from pioreactor.calibrations.structured_session import CalibrationStep
 from pioreactor.calibrations.structured_session import utc_iso_timestamp
-from pioreactor.config import config
 from pioreactor.hardware import voltage_in_aux
 from pioreactor.logging import create_logger
 from pioreactor.utils import is_pio_job_running
@@ -62,26 +60,12 @@ def save_results(
 
 
 def _get_execute_pump_for_device(pump_device: str) -> Callable:
-    from pioreactor.actions.pump import add_alt_media
-    from pioreactor.actions.pump import add_media
-    from pioreactor.actions.pump import remove_waste
+    from pioreactor.actions.pump import run_pump
 
-    pumps = pump_registry.read_registry()
-    if pumps is not None:
-        from functools import partial
-        from pioreactor.actions.pump import run_pump
-
-        pump = next((p for p in pumps if p.id == pump_device), None)
-        if not pump:
-            raise ValueError("This pump is no longer installed.")
-        return partial(run_pump, pump.name)
-    if pump_device == "media_pump":
-        return add_media
-    if pump_device == "alt_media_pump":
-        return add_alt_media
-    if pump_device == "waste_pump":
-        return remove_waste
-    raise ValueError(f"Unknown pump device: {pump_device}")
+    pump = next((p for p in pump_registry.installed() if p.id == pump_device), None)
+    if pump is None:
+        raise ValueError("This pump is no longer installed.")
+    return partial(run_pump, pump.name)
 
 
 def _build_transient_calibration(hz: float, dc: float, unit: str) -> structs.SimplePeristalticPumpCalibration:
@@ -155,12 +139,8 @@ def start_duration_based_session(pump_device: str) -> CalibrationSession:
         raise ValueError(f"Stop these jobs before starting pump calibration: {', '.join(running_jobs)}.")
 
     pump = next((p for p in pump_registry.installed() if p.id == pump_device), None)
-    try:
-        channel_pump_is_configured_for = (
-            pump.port if pump else config.get("PWM_reverse", pump_device.removesuffix("_pump"))
-        )
-    except NoOptionError as exc:
-        raise ValueError(f"{pump_device} is not present in config.ini. Add it to the [PWM] section.") from exc
+    if pump is None:
+        raise ValueError("This pump is no longer installed.")
 
     session_id = str(uuid.uuid4())
     now = utc_iso_timestamp()
@@ -171,8 +151,8 @@ def start_duration_based_session(pump_device: str) -> CalibrationSession:
         status="in_progress",
         step_id="intro_confirm_1",
         data={
-            "channel_pump_is_configured_for": channel_pump_is_configured_for,
-            "pump_name": pump.name if pump else pump_device,
+            "channel_pump_is_configured_for": pump.port,
+            "pump_name": pump.name,
         },
         created_at=now,
         updated_at=now,
@@ -673,12 +653,9 @@ def run_pump_calibration(
 
 
 class DurationBasedPumpProtocol(CalibrationProtocol):
-    target_device = list(pt.PUMP_DEVICES)
-
     @classmethod
     def target_devices(cls) -> list[str]:
-        pumps = pump_registry.configured_pumps()
-        return list(cls.target_device) if pumps is None else [p.id for p in pumps]
+        return [p.id for p in pump_registry.installed()]
 
     protocol_name = "duration_based"
     title = "Duration-based pump calibration"

@@ -3,11 +3,37 @@ import time
 from contextlib import contextmanager
 from typing import Any
 from typing import Callable
+from typing import cast
 
 from msgspec.json import decode
+from msgspec.json import encode
 from pioreactor import bioreactor
 from pioreactor import pubsub
 from pioreactor import structs
+from pioreactor import types as pt
+from pioreactor.hardware import get_pwm_to_pin_map
+from pioreactor.pump_registry import for_device
+from pioreactor.pump_registry import installed
+from pioreactor.pump_registry import Pump
+from pioreactor.utils import local_persistent_storage
+
+# These ports differ from the [PWM] section in the dev config, so reading a pump's port from config fails.
+TEST_PUMPS = [
+    Pump(id="media_pump", name="media", port="2", tracking="inflow", role="media"),
+    Pump(id="waste_pump", name="waste", port="3", tracking="outflow", role="waste"),
+    Pump(id="alt_media_pump", name="alt_media", port="4", tracking="inflow", role="alt_media"),
+]
+
+
+def install_pumps(pumps: list[Pump]) -> None:
+    with local_persistent_storage("pumps") as storage:
+        storage["installed"] = encode(pumps)
+
+
+def installed_pump_pin(device: str) -> pt.GpioPin:
+    pump = for_device(installed(), device)
+    assert pump is not None
+    return get_pwm_to_pin_map()[cast(pt.PwmChannel, pump.port)]
 
 
 class FakeMQTTMessageInfo:

@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 import click
 from msgspec.json import encode
+from pioreactor.pump_registry import installed
 from pioreactor.pump_registry import inventory
-from pioreactor.pump_registry import read_registry
 from pioreactor.pump_registry import update_registry
 
 
@@ -22,7 +22,7 @@ def pumps(action: str, pump_name: str | None, **options: str | None) -> None:
             }
             pump_id = ""
             if pump_name:
-                match = next((p for p in read_registry() or [] if p.name == pump_name), None)
+                match = next((p for p in installed() if p.name == pump_name), None)
                 if not match:
                     raise click.ClickException(f"Unknown pump `{pump_name}`.")
                 pump_id = match.id

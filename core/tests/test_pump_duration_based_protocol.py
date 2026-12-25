@@ -27,9 +27,11 @@ def _make_context(data: dict[str, object] | None = None) -> SessionContext:
     return SessionContext(session=session, mode="cli", inputs=SessionInputs(None), collected_calibrations=[])
 
 
-def test_get_execute_pump_for_device_unknown_raises() -> None:
-    with pytest.raises(ValueError, match="Unknown pump device"):
-        pump_duration_based._get_execute_pump_for_device(cast(PumpCalibrationDevices, "unknown"))
+def test_calibrating_a_removed_pump_raises() -> None:
+    with pytest.raises(ValueError, match="no longer installed"):
+        pump_duration_based._get_execute_pump_for_device("pump_removed")
+    with pytest.raises(ValueError, match="no longer installed"):
+        pump_duration_based.start_duration_based_session("pump_removed")
 
 
 @pytest.mark.parametrize("pump_device", ["media_pump", "alt_media_pump", "waste_pump"])
@@ -62,9 +64,8 @@ def test_start_pump_session_rejects_conflicting_jobs(
 
 @pytest.mark.parametrize("pump_device", ["media_pump", "alt_media_pump", "waste_pump"])
 def test_start_pump_session_allows_stopped_pumps_and_unrelated_jobs(
-    pump_device: PumpCalibrationDevices, monkeypatch: pytest.MonkeyPatch
+    pump_device: PumpCalibrationDevices, installed_pumps: None
 ) -> None:
-    monkeypatch.setitem(pump_duration_based.config["PWM_reverse"], pump_device.removesuffix("_pump"), "4")
     with JobManager() as job_manager:
         pump_job_id = job_manager.register_and_set_running(
             unit="unit1",

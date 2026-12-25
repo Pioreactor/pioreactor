@@ -752,10 +752,10 @@ def set_config_value(
     else:
         target_config_path = local_config_path
         if section_name == "PWM":
-            from pioreactor.pump_registry import read_registry, read_pwm, validate_ports
+            from pioreactor.pump_registry import installed, read_pwm, validate_ports
 
             try:
-                validate_ports(read_pwm() | {parameter_name: value}, read_registry() or [])
+                validate_ports(read_pwm() | {parameter_name: value}, installed())
             except ValueError as error:
                 raise click.ClickException(str(error)) from error
 

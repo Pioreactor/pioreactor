@@ -3927,10 +3927,10 @@ def update_specific_config_for_pioreactor_unit(pioreactor_unit: str) -> Response
         if pioreactor_unit == HOSTNAME:
             parser = ConfigParserMod()
             parser.read_string(code)
-            from pioreactor.pump_registry import read_registry, validate_ports
+            from pioreactor.pump_registry import installed, validate_ports
 
             merged = build_config(_read_text(_get_shared_config_path()), code)
-            validate_ports(dict(merged["PWM"]) if "PWM" in merged else {}, read_registry() or [])
+            validate_ports(dict(merged["PWM"]) if "PWM" in merged else {}, installed())
             path = _get_leader_unit_specific_config_path()
             path.write_text(restore_config(code, path), encoding="utf-8")
         else:

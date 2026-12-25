@@ -820,10 +820,10 @@ def update_specific_config() -> ResponseReturnValue:
     try:
         body = decode_request_body(structs.CodePatch)
         code = _validate_ini_text(body.code)
-        from pioreactor.pump_registry import read_registry, validate_ports
+        from pioreactor.pump_registry import installed, validate_ports
 
         merged = _render_merged_config_from_disk(specific_config_text=code)
-        validate_ports(merged.get("PWM", {}), read_registry() or [])
+        validate_ports(merged.get("PWM", {}), installed())
         code = restore_config(code, _get_unit_specific_config_path())
     except configparser.DuplicateSectionError as e:
         abort_with(400, f"Duplicate section [{e.section}] was found. Please fix and try again.")
@@ -1877,15 +1877,13 @@ def get_automation_descriptors(automation_type: str) -> ResponseReturnValue:
             report_error=lambda message: publish_to_error_log(message, "unit_get_automation_descriptors"),
         )
         if automation_type == "dosing":
-            from pioreactor.pump_registry import REQUIRED_ROLES, configured_pumps
+            from pioreactor.pump_registry import REQUIRED_ROLES, installed
 
-            pumps = configured_pumps()
-            if pumps is not None:
-                roles = {p.role for p in pumps}
-                descriptors = [
-                    d for d in descriptors if roles.issuperset(REQUIRED_ROLES.get(d.automation_name, ()))
-                ]
-                return attach_cache_control(jsonify(descriptors), max_age=0)
+            roles = {p.role for p in installed()}
+            descriptors = [
+                d for d in descriptors if roles.issuperset(REQUIRED_ROLES.get(d.automation_name, ()))
+            ]
+            return attach_cache_control(jsonify(descriptors), max_age=0)
         return attach_cache_control(jsonify(descriptors))
     except Exception as e:
         publish_to_error_log(str(e), "unit_get_automation_descriptors")

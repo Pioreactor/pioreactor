@@ -1314,7 +1314,9 @@ def test_valid_patch_replaces_volume_previously_stored_as_null(
     assert len(mqtt.published) == 1
 
 
-def test_run_job_rejects_manual_add_media_that_reaches_safety_threshold(client, monkeypatch) -> None:
+def test_run_job_rejects_manual_add_media_that_reaches_safety_threshold(
+    client, monkeypatch, installed_pumps
+) -> None:
     from pioreactor.unit_model import save_local_model
 
     save_local_model("pioreactor_20ml", "1.5")
@@ -1363,7 +1365,7 @@ def test_run_job_rejects_unknown_request_fields(client, monkeypatch) -> None:
     assert response.get_json()["status"] == 400
 
 
-def test_run_job_allows_manual_add_media_below_safety_threshold(client, monkeypatch) -> None:
+def test_run_job_allows_manual_add_media_below_safety_threshold(client, monkeypatch, installed_pumps) -> None:
     from pioreactor.unit_model import save_local_model
 
     save_local_model("pioreactor_20ml", "1.5")
@@ -1389,7 +1391,9 @@ def test_run_job_allows_manual_add_media_below_safety_threshold(client, monkeypa
     assert response.status_code == 202
 
 
-def test_manual_dosing_ignores_stale_request_model(client, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_manual_dosing_ignores_stale_request_model(
+    client, monkeypatch: pytest.MonkeyPatch, installed_pumps: None
+) -> None:
     from pioreactor.unit_model import save_local_model
 
     save_local_model("pioreactor_20ml", "1.5")

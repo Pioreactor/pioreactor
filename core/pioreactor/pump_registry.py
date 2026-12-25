@@ -40,27 +40,14 @@ class Pump(msgspec.Struct, forbid_unknown_fields=True):
         return self.role or f"pump:{self.name}"
 
 
-def _read(storage: cache) -> list[Pump] | None:
-    # Missing means pre-upgrade. An empty list is a deliberate choice of zero pumps.
-    value = storage.getjson("installed")
-    return None if value is None else msgspec.convert(value, type=list[Pump])
-
-
-def read_registry() -> list[Pump] | None:
-    with local_persistent_storage("pumps") as storage:
-        return _read(storage)
-
-
-def configured_pumps() -> list[Pump] | None:
-    """Only pre-migration units with legacy PWM assignments need the old controls."""
-    pumps = read_registry()
-    if pumps is None and len(missing_roles(ROLES)) == len(ROLES):
-        return []
-    return pumps
+def _read(storage: cache) -> list[Pump]:
+    return msgspec.convert(storage.getjson("installed") or [], type=list[Pump])
 
 
 def installed() -> list[Pump]:
-    return read_registry() or []
+    """This unit's pumps. A unit without a registry has none: only `migrate` reads legacy PWM assignments."""
+    with local_persistent_storage("pumps") as storage:
+        return _read(storage)
 
 
 def device_label(device: str) -> str:
@@ -78,9 +65,7 @@ def for_device(pumps: list[Pump], device: str) -> Pump | None:
 
 
 def missing_roles(roles: tuple[str, ...]) -> list[str]:
-    pumps = read_registry()
-    if pumps is None:
-        return [r for r in roles if not cfg.config.get("PWM_reverse", r, fallback="")]
+    pumps = installed()
     return [r for r in roles if not any(p.role == r for p in pumps)]
 
 
@@ -94,14 +79,11 @@ def read_pwm() -> dict[str, str]:
 
 def apply_pump_assignments(config: cfg.ConfigParserMod) -> None:
     """Project the installed pumps into a fresh runtime config, never a file being validated."""
-    pumps = read_registry()
-    if pumps is None:
-        return
     pwm = dict(config["PWM"]) if "PWM" in config else {}
     for port, load in pwm.items():
         if load in ROLES:
             pwm[port] = ""
-    for pump in pumps:
+    for pump in installed():
         if not pwm.get(pump.port):
             pwm[pump.port] = pump.assignment
     config["PWM"] = pwm
@@ -117,7 +99,7 @@ def available_ports(pwm: dict[str, str]) -> list[str]:
 def inventory() -> dict:
     from pioreactor.version import get_hardware_version
 
-    pumps = read_registry() or []
+    pumps = installed()
     pwm = read_pwm()
     hardware = get_hardware_version()
     ports = [port for port in available_ports(pwm) if all(p.port != port for p in pumps)]
@@ -195,20 +177,18 @@ def update_registry(action: str, pump_id: str = "", values: dict | None = None) 
     pwm = read_pwm()
     ports = available_ports(pwm) if action in ("add", "edit") else []
     with local_persistent_storage("pumps") as storage, storage.transaction():
-        old = _read(storage)
-        if old is not None and action == "migrate":
-            return
-        if old is None:
-            old = legacy_pumps(pwm)
-            imported = old
+        if action == "migrate":
+            # An empty registry is a deliberate choice of zero pumps, so only import when there is none.
+            if "installed" in storage:
+                return
+            pumps = legacy_pumps(pwm)
         else:
-            imported = []
-        pumps = old if action == "migrate" else change_installation(old, ports, action, pump_id, values or {})
-        validate_ports(pwm, pumps)
+            pumps = change_installation(_read(storage), ports, action, pump_id, values or {})
+            validate_ports(pwm, pumps)
         storage["installed"] = msgspec.json.encode(pumps)
 
-    for pump in imported:
-        if pump in pumps:
+    if action == "migrate":
+        for pump in pumps:
             warn_about_import(pump, pwm)
 
     if action == "remove":

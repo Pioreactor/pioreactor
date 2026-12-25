@@ -41,8 +41,14 @@ from pioreactor.whoami import get_unit_name
 from tests.utils import assert_no_retained_message
 from tests.utils import dosing_events_to_bioreactor_projector
 from tests.utils import FakeMQTTClient
+from tests.utils import install_pumps
+from tests.utils import installed_pump_pin
+from tests.utils import TEST_PUMPS
 from tests.utils import wait_for
 from tests.utils import wait_for_broker
+
+
+pytestmark = pytest.mark.usefixtures("installed_pumps")
 
 
 def close(x: float, y: float) -> bool:
@@ -129,12 +135,6 @@ def fast_dosing_timers(monkeypatch):
     )
 
 
-@pytest.fixture(autouse=True)
-def use_expected_alt_media_pwm_channel():
-    with temporary_config_change(config, "PWM_reverse", "alt_media", "4"):
-        yield
-
-
 def set_active_pump_calibrations(ml_per_second: float) -> None:
     cal = structs.SimplePeristalticPumpCalibration(
         calibration_name=f"fast_dosing_test_calibration_{ml_per_second:g}ml_s",
@@ -163,38 +163,34 @@ def fastest_pumps() -> None:
     set_active_pump_calibrations(ml_per_second=100.0)
 
 
-def test_waste_exchanging_automations_require_waste_pwm_channel() -> None:
-    original_waste_pwm_channel = config.get("PWM_reverse", "waste")
-    config.remove_option("PWM_reverse", "waste")
+def test_waste_exchanging_automations_require_a_waste_pump() -> None:
+    install_pumps([pump for pump in TEST_PUMPS if pump.role != "waste"])
 
-    try:
-        with pytest.raises(exc.CalibrationError, match="`waste` must be assigned"):
-            Chemostat(
-                exchange_volume_ml=0.25,
-                duration=60,
-                unit=unit,
-                experiment="test_chemostat_requires_waste_pwm_channel",
-            )
+    with pytest.raises(exc.CalibrationError, match="No installed pump assigned to `waste_pump`"):
+        Chemostat(
+            exchange_volume_ml=0.25,
+            duration=60,
+            unit=unit,
+            experiment="test_chemostat_requires_a_waste_pump",
+        )
 
-        with pytest.raises(exc.CalibrationError, match="`waste` must be assigned"):
-            Turbidostat(
-                exchange_volume_ml=0.25,
-                target_biomass=1.0,
-                biomass_signal="normalized_od",
-                unit=unit,
-                experiment="test_turbidostat_requires_waste_pwm_channel",
-            )
+    with pytest.raises(exc.CalibrationError, match="No installed pump assigned to `waste_pump`"):
+        Turbidostat(
+            exchange_volume_ml=0.25,
+            target_biomass=1.0,
+            biomass_signal="normalized_od",
+            unit=unit,
+            experiment="test_turbidostat_requires_a_waste_pump",
+        )
 
-        with pytest.raises(exc.CalibrationError, match="`waste` must be assigned"):
-            PIDMorbidostat(
-                target_normalized_od=1.0,
-                target_growth_rate=0.09,
-                duration=60,
-                unit=unit,
-                experiment="test_pid_morbidostat_requires_waste_pwm_channel",
-            )
-    finally:
-        config.set("PWM_reverse", "waste", original_waste_pwm_channel)
+    with pytest.raises(exc.CalibrationError, match="No installed pump assigned to `waste_pump`"):
+        PIDMorbidostat(
+            target_normalized_od=1.0,
+            target_growth_rate=0.09,
+            duration=60,
+            unit=unit,
+            experiment="test_pid_morbidostat_requires_a_waste_pump",
+        )
 
 
 def test_silent_automation_updates_cached_readings_without_dosing() -> None:
@@ -2828,7 +2824,6 @@ def test_overflow_check_uses_volume_tracked_during_the_exchange() -> None:
 
 
 def test_pause_resume_does_not_revive_an_existing_exchange(monkeypatch: pytest.MonkeyPatch) -> None:
-    from pioreactor.actions import pump as pumps
     from unittest.mock import MagicMock
 
     with Silent(unit=unit, experiment="pause_resume_exchange", current_volume_ml=10) as job:
@@ -2850,7 +2845,7 @@ def test_pause_resume_does_not_revive_an_existing_exchange(monkeypatch: pytest.M
         assert not start.called
         assert job.state == job.READY
         with local_intermittent_storage("pwm_locks") as cache:
-            assert pumps._get_pin("waste_pump") not in cache
+            assert installed_pump_pin("waste_pump") not in cache
 
 
 def test_pump_failure_pauses_before_further_additions(monkeypatch: pytest.MonkeyPatch) -> None:

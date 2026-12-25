@@ -22,6 +22,9 @@ from pioreactor.exc import PWMError
 from pioreactor.utils import local_intermittent_storage
 from pioreactor.utils.pwm import PWM
 from tests.utils import FakeMQTTClient
+from tests.utils import installed_pump_pin
+
+pytestmark = pytest.mark.usefixtures("installed_pumps")
 
 
 def test_thread_creation_failure_never_enables_output(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -125,7 +128,7 @@ def test_busy_pump_is_an_error_not_zero_volume() -> None:
     from msgspec.structs import replace
 
     calibration = replace(pumps.get_default_calibration(), calibration_name="probe")
-    pin = pumps._get_pin("waste_pump")
+    pin = installed_pump_pin("waste_pump")
     with pumps.PWMPump("probe", "probe", pin, calibration, mqtt_client=FakeMQTTClient(), logger=MagicMock()):
         with pytest.raises(PWMError, match="locked|in use"):
             pumps.remove_waste(
@@ -491,7 +494,7 @@ def test_continuous_inflow_is_bounded_even_without_volume_updates(monkeypatch: p
     )
     assert 0.09 <= moved < 0.2
     with local_intermittent_storage("pwm_locks") as cache:
-        assert pumps._get_pin("media_pump") not in cache
+        assert installed_pump_pin("media_pump") not in cache
     assert all(
         call["kwargs"]["qos"] == 2
         for call in client.publish_calls

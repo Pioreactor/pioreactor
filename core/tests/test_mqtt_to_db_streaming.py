@@ -165,7 +165,7 @@ def test_testing_data_is_filtered() -> None:
 
 
 def test_dosing_and_led_change_events_land_in_db(
-    streaming_database: tuple[sqlite3.Cursor, str], monkeypatch: pytest.MonkeyPatch
+    streaming_database: tuple[sqlite3.Cursor, str], monkeypatch: pytest.MonkeyPatch, installed_pumps: None
 ) -> None:
     from pioreactor.actions.led_intensity import led_intensity
     from pioreactor.actions.pump import add_media

@@ -16,6 +16,7 @@ from pioreactor.background_jobs.dosing_automation import (
 )
 from pioreactor.calibrations.registry import get_calibration_protocols
 from pioreactor.cli.pumps import pumps
+from pioreactor.exc import CalibrationError
 from pioreactor.web import tasks
 from tests.utils import FakeMQTTClient
 
@@ -115,11 +116,10 @@ def test_upgrade_keeps_the_port_in_use_when_a_role_is_assigned_twice(tmp_path: P
         "[PWM]\n1=stirring\n2=media\n3=alt_media\n4=waste\n5=heating\n[cluster.topology]\nleader_hostname=leader\nleader_address=localhost\n"
     )
     (tmp_path / "unit_config.ini").write_text("[PWM]\n2=waste\n")
-    port_in_use = registry.cfg.get_config.__wrapped__().get("PWM_reverse", "waste")
     with patch("pioreactor.logging.create_logger") as logger:
         result = CliRunner().invoke(pumps, ["migrate"])
     assert result.exit_code == 0, result.output
-    assert {p.role: p.port for p in registry.installed()} == {"alt_media": "3", "waste": port_in_use}
+    assert {p.role: p.port for p in registry.installed()} == {"alt_media": "3", "waste": "4"}
     messages = [call.args[0] for call in logger.return_value.warning.call_args_list]
     assert any("`waste`" in message and "ignored port 2" in message for message in messages)
 
@@ -136,6 +136,25 @@ def test_upgrade_warns_about_an_unreadable_calibration(tmp_path: Path, contents:
     assert result.exit_code == 0, result.output
     assert [p.id for p in registry.installed()] == ["media_pump"]
     assert "without a usable active calibration" in logger.return_value.warning.call_args.args[0]
+
+
+def test_new_worker_in_an_older_cluster_starts_without_pumps(client: FlaskClient, tmp_path: Path) -> None:
+    # The cluster's shared config still assigns pumps, but this worker never ran the migration.
+    (tmp_path / "config.ini").write_text(
+        "[PWM]\n1=stirring\n2=media\n3=alt_media\n4=waste\n5=heating\n[cluster.topology]\nleader_hostname=leader\nleader_address=localhost\n"
+    )
+    inventory = client.get("/unit_api/pumps").get_json()
+    assert inventory["pumps"] == []
+    assert inventory["ports"] == ["2", "3", "4"]
+    assert not {"media_pump", "alt_media_pump", "waste_pump"} & get_calibration_protocols().keys()
+    assert "media" not in registry.cfg.get_config.__wrapped__()["PWM_reverse"]
+    assert pump.add_media(ml=1, experiment="new_worker") == 0
+
+    values = {"name": "feed", "port": "2", "tracking": "inflow", "role": "media"}
+    response = client.post("/unit_api/pumps", json={"action": "add", "values": values})
+    assert response.status_code == 200, response.data
+    assert [(p["name"], p["port"]) for p in response.get_json()["pumps"]] == [("feed", "2")]
+    assert response.get_json()["ports"] == ["3", "4"]
 
 
 def test_reject_conflicts_and_placeholders() -> None:
@@ -223,11 +242,11 @@ def test_empty_registry_supersedes_old_defaults_without_writing_config(tmp_path:
     local = tmp_path / "unit_config.ini"
     original = "[PWM]\n3=waste\n4=air_bubbler\n"
     local.write_text(original)
-    assert registry.read_registry() is None
+    assert registry.installed() == []
     registry.update_registry("migrate")
     registry.update_registry("remove", "waste_pump")
     registry.update_registry("migrate")
-    assert registry.read_registry() == []
+    assert registry.installed() == []
     assert registry.inventory()["ports"] == ["2", "3"]
     registry.update_registry("add", values=dict(name="Water", port="3", tracking="inflow"))
     assert local.read_text() == original
@@ -312,7 +331,7 @@ def test_runtime_and_merged_pwm_follow_registry(
     assert registry.read_pwm()["2"] == "media"
 
 
-def test_role_lookup_follows_reassignment_without_moving_calibration(tmp_path: Path) -> None:
+def test_calibration_stays_with_its_pump_after_role_reassignment(tmp_path: Path) -> None:
     (tmp_path / "unit_config.ini").write_text("[PWM]\n2=media\n")
     cal = pump.get_default_calibration()
     cal.calibration_name = "original"
@@ -320,6 +339,7 @@ def test_role_lookup_follows_reassignment_without_moving_calibration(tmp_path: P
     registry.update_registry("migrate")
     registry.update_registry("edit", "media_pump", {"role": "alt_media"})
     registry.update_registry("add", values=dict(name="fresh", port="3", tracking="inflow", role="media"))
-    assert calibrations.load_active_pump_calibration_for_role("media_pump") is None
-    assert calibrations.load_active_pump_calibration_for_role("alt_media_pump") == cal
+    with pytest.raises(CalibrationError, match="`fresh` must be calibrated"):
+        check_pump_calibrations_and_pwm_channels_are_configured(("media_pump",))
+    check_pump_calibrations_and_pwm_channels_are_configured(("alt_media_pump",))
     assert calibrations.load_active_calibration("media_pump") == cal
