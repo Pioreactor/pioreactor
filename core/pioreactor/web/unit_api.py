@@ -1877,7 +1877,7 @@ def get_automation_descriptors(automation_type: str) -> ResponseReturnValue:
 
             pumps = configured_pumps()
             if pumps is not None:
-                roles = {p.role for p in pumps if p.confirmed}
+                roles = {p.role for p in pumps}
                 descriptors = [
                     d for d in descriptors if roles.issuperset(REQUIRED_ROLES.get(d.automation_name, ()))
                 ]

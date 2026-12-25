@@ -333,7 +333,7 @@ test("shows the four pump designs and installs only v1.0 on the selected worker"
   expect(screen.getByText(/run this pump manually or by name in profiles/)).toBeInTheDocument();
   fireEvent.change(screen.getByLabelText(/Pump name/), {target: {value: "glucose"}});
   const values = {name: "glucose", port: "2", tracking: "inflow", role: null};
-  global.fetch.mockResolvedValueOnce(response({pumps: [{...values, id: "pump_1", confirmed: true}], ports: ["3","4"], hat:"1.5"}));
+  global.fetch.mockResolvedValueOnce(response({pumps: [{...values, id: "pump_1"}], ports: ["3","4"], hat:"1.5"}));
   fireEvent.click(screen.getByRole("button", {name: "Add pump"}));
   expect(await screen.findByText("glucose")).toBeInTheDocument();
   expect(screen.getByText("Peristaltic v1.0 · PWM port 2")).toBeInTheDocument();

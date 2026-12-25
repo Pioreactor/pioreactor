@@ -20,7 +20,7 @@ for chart in 03_alt_media_fraction.yaml 08_current_volume_ml.yaml; do
     fi
 done
 
-# Preserve calibrated assignments and leave other legacy ports for review.
+# Import legacy PWM assignments and warn about pumps without active calibrations.
 if [ -f /home/pioreactor/.pioreactor/config.ini ]; then
     sudo -u pioreactor -i pio pumps migrate
 fi

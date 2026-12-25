@@ -79,7 +79,7 @@ function Editor({ unit, pumps, current, close, save, saving, error }) {
   const available = roles[tracking].filter((r) => !others.some((p) => labels[p.role] === r));
   const duplicate = others.some((p) => p.name.toLowerCase() === name.trim().toLowerCase());
   const restricted = unit.hat !== "2.0";
-  const title = current ? (current.confirmed ? "Edit pump" : "Confirm pump") : "Add pump";
+  const title = current ? "Edit pump" : "Add pump";
   const valid = name.trim() && !duplicate;
   return (
     <Dialog
@@ -250,7 +250,7 @@ function Editor({ unit, pumps, current, close, save, saving, error }) {
               variant="contained"
               disabled={!valid || saving || model !== models[0]}
             >
-              {saving ? "Saving..." : current?.confirmed ? "Save changes" : title}
+              {saving ? "Saving..." : current ? "Save changes" : title}
             </Button>
           </DialogActions>
         </>
@@ -312,11 +312,6 @@ export default function PumpInventory({ unit }) {
       )}
       {message && !editing && <Alert severity="error">{message}</Alert>}
       {!pumps.length && <EmptyState>No pumps installed.</EmptyState>}
-      {pumps.some((p) => !p.confirmed) && (
-        <Alert severity="warning">
-          Review the pumps from your previous configuration. Confirm each installed pump or remove it.
-        </Alert>
-      )}
       {pumps.map((p, index) => (
         <Box key={p.id} sx={{ py: 1, borderTop: index ? 1 : 0, borderColor: "divider" }}>
           <Stack direction="row" spacing={1.5} sx={{ alignItems: "center" }}>
@@ -332,22 +327,20 @@ export default function PumpInventory({ unit }) {
             </Box>
           </Stack>
           <Stack direction="row" sx={{ justifyContent: "flex-end", flexWrap: "wrap" }}>
-            {p.confirmed && (
-              <Button
-                disabled={saving}
-                onClick={() =>
-                  setProtocol({
-                    target_device: p.id,
-                    protocol_name: "duration_based",
-                    title: "Calibrate " + p.name,
-                  })
-                }
-              >
-                Calibrate
-              </Button>
-            )}
+            <Button
+              disabled={saving}
+              onClick={() =>
+                setProtocol({
+                  target_device: p.id,
+                  protocol_name: "duration_based",
+                  title: "Calibrate " + p.name,
+                })
+              }
+            >
+              Calibrate
+            </Button>
             <Button disabled={saving} onClick={() => edit(p)}>
-              {p.confirmed ? "Edit" : "Confirm pump"}
+              Edit
             </Button>
             <Button disabled={saving} color="secondary" onClick={() => save("remove", p)}>
               Remove

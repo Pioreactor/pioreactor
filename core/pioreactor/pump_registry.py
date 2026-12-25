@@ -26,7 +26,6 @@ class Pump(msgspec.Struct, forbid_unknown_fields=True):
     tracking: Literal["inflow", "outflow", "untracked"]
     role: Literal["media", "alt_media", "waste"] | None = None
     model: Literal["peristaltic-v1.0"] = "peristaltic-v1.0"
-    confirmed: bool = True
 
     def __post_init__(self) -> None:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_. -]{0,63}", self.name) or self.name != self.name.strip():
@@ -36,7 +35,7 @@ class Pump(msgspec.Struct, forbid_unknown_fields=True):
 
     @property
     def assignment(self) -> str:
-        return (self.role or f"pump:{self.name}") if self.confirmed else ""
+        return self.role or f"pump:{self.name}"
 
 
 def _read(storage: cache) -> list[Pump] | None:
@@ -59,7 +58,7 @@ def configured_pumps() -> list[Pump] | None:
 
 
 def installed() -> list[Pump]:
-    return [p for p in read_registry() or [] if p.confirmed]
+    return read_registry() or []
 
 
 def device_label(device: str) -> str:
@@ -80,7 +79,7 @@ def missing_roles(roles: tuple[str, ...]) -> list[str]:
     pumps = read_registry()
     if pumps is None:
         return [r for r in roles if not cfg.config.get("PWM_reverse", r, fallback="")]
-    return [r for r in roles if not any(p.confirmed and p.role == r for p in pumps)]
+    return [r for r in roles if not any(p.role == r for p in pumps)]
 
 
 def read_pwm() -> dict[str, str]:
@@ -112,9 +111,6 @@ def inventory() -> dict:
 
 
 def legacy_pumps(pwm: dict[str, str]) -> list[Pump]:
-    from pioreactor.calibrations import load_active_calibration
-    from pioreactor.structs import SimplePeristalticPumpCalibration
-
     pumps: list[Pump] = []
     for port, role in pwm.items():
         if role not in ROLES:
@@ -122,10 +118,6 @@ def legacy_pumps(pwm: dict[str, str]) -> list[Pump]:
         if any(p.role == role for p in pumps):
             raise ValueError(f"Multiple PWM ports for {role}. Resolve the duplicate before migration.")
         device = role + "_pump"
-        try:
-            active = load_active_calibration(device)
-        except FileNotFoundError:
-            active = None
         # The existing device key becomes an immutable installation ID, even after role changes.
         pumps.append(
             msgspec.convert(
@@ -135,8 +127,6 @@ def legacy_pumps(pwm: dict[str, str]) -> list[Pump]:
                     port=port,
                     role=role,
                     tracking="outflow" if role == "waste" else "inflow",
-                    confirmed=isinstance(active, SimplePeristalticPumpCalibration)
-                    and active.calibration_name != "__default_pump_calibration",
                 ),
                 type=Pump,
             )
@@ -157,7 +147,7 @@ def validate_ports(pwm: dict[str, str], pumps: list[Pump]) -> None:
 def change_installation(
     pumps: list[Pump], ports: list[str], action: str, pump_id: str, values: dict
 ) -> list[Pump]:
-    if action not in ("add", "edit", "remove", "confirm"):
+    if action not in ("add", "edit", "remove"):
         raise ValueError("Unknown pump operation.")
     if any(
         is_pio_job_running(["dosing_automation", "add_media", "add_alt_media", "remove_waste", "run_pump"])
@@ -177,7 +167,7 @@ def change_installation(
         return others
     if values.keys() - {"name", "role", "tracking", "port", "model"}:
         raise ValueError("Unknown pump field.")
-    candidate = msgspec.convert(data | values | {"confirmed": True}, type=Pump)
+    candidate = msgspec.convert(data | values, type=Pump)
     if any(p.name.casefold() == candidate.name.casefold() for p in others):
         raise ValueError("This pump name is already in use.")
     if candidate.role and any(p.role == candidate.role for p in others):
@@ -191,20 +181,44 @@ def change_installation(
 
 def update_registry(action: str, pump_id: str = "", values: dict | None = None) -> None:
     pwm = read_pwm()
-    # Legacy calibration lookup uses the same SQLite database. Finish it before
-    # taking the write lock, then check again in case another writer migrated.
-    legacy = legacy_pumps(pwm) if read_registry() is None else []
     ports = available_ports(pwm) if action in ("add", "edit") else []
     with local_persistent_storage("pumps") as storage, storage.transaction():
         old = _read(storage)
         if old is not None and action == "migrate":
             return
         if old is None:
-            old = legacy
+            old = legacy_pumps(pwm)
+            imported = old
+        else:
+            imported = []
         pumps = old if action == "migrate" else change_installation(old, ports, action, pump_id, values or {})
         validate_ports(pwm, pumps)
         storage["installed"] = msgspec.json.encode(pumps)
 
+    for pump in imported:
+        if pump in pumps:
+            warn_if_uncalibrated(pump)
+
     if action == "remove":
         with local_persistent_storage("active_calibrations") as active:
             active.pop(pump_id, None)
+
+
+def warn_if_uncalibrated(pump: Pump) -> None:
+    from pioreactor.calibrations import load_active_calibration
+    from pioreactor.logging import create_logger
+    from pioreactor.structs import SimplePeristalticPumpCalibration
+    from pioreactor.whoami import UNIVERSAL_EXPERIMENT
+
+    try:
+        active = load_active_calibration(pump.id)
+    except FileNotFoundError:
+        active = None
+    if (
+        not isinstance(active, SimplePeristalticPumpCalibration)
+        or active.calibration_name == "__default_pump_calibration"
+    ):
+        create_logger("pumps", experiment=UNIVERSAL_EXPERIMENT).warning(
+            f"Imported pump `{pump.name}` on PWM port {pump.port} without an active user calibration. "
+            "Check the connection and calibrate the pump in Inventory, or remove it if unused."
+        )

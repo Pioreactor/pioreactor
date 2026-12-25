@@ -677,7 +677,7 @@ class DurationBasedPumpProtocol(CalibrationProtocol):
     @classmethod
     def target_devices(cls) -> list[str]:
         pumps = pump_registry.configured_pumps()
-        return list(cls.target_device) if pumps is None else [p.id for p in pumps if p.confirmed]
+        return list(cls.target_device) if pumps is None else [p.id for p in pumps]
 
     protocol_name = "duration_based"
     title = "Duration-based pump calibration"

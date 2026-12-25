@@ -95,7 +95,7 @@ import {
   runPioreactorJob,
   updatePublishedSettingValue,
 } from "./utils/jobs";
-import { experimentPathSegment, inventoryPath } from "./utils/url";
+import { experimentPathSegment } from "./utils/url";
 import { byUnit, compareNatural, sortNatural } from "./utils/naturalSort";
 import {
   disabledColor,
@@ -497,7 +497,7 @@ function SettingsActionsDialog({
 }) {
   const [open, setOpen] = useState(false);
   const {data: pumpData} = usePumps(open ? unit : null);
-  const installedPumps = pumpData?.pumps.filter(p => p.confirmed) ?? [];
+  const installedPumps = pumpData?.pumps ?? [];
   const [config, setConfig] = useState({})
   const [snackbarOpen, setSnackbarOpen] = useState(false);
   const [snackbarMessage, setSnackbarMessage] = useState("");
@@ -879,11 +879,6 @@ function SettingsActionsDialog({
       </Tabs>
       </DialogTitle>
       <DialogContent>
-        {pumpData?.pumps.some(p => !p.confirmed) && (
-          <Alert severity="info" sx={{mb: 2}}>
-            <Link to={inventoryPath(unit)}>Review your pumps in Inventory</Link> to enable their controls.
-          </Alert>
-        )}
         <TabPanel value={tabValue} index={0} render={() => <>
           {/* Unit Specific Activites */}
           {Object.entries(jobs)

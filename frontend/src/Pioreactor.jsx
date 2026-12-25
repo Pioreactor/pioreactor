@@ -265,7 +265,7 @@ function PioreactorHeader({unit, assignedExperiment, isActive, selectExperiment,
 function SettingsActionsDialog(props) {
   const [open, setOpen] = useState(false);
   const {data: pumpData} = usePumps(open ? props.unit : null);
-  const installedPumps = pumpData?.pumps.filter(p => p.confirmed) ?? [];
+  const installedPumps = pumpData?.pumps ?? [];
   const [snackbarOpen, setSnackbarOpen] = useState(false);
   const [snackbarMessage, setSnackbarMessage] = useState("");
   const [tabValue, setTabValue] = useState(0);
@@ -625,11 +625,6 @@ function SettingsActionsDialog(props) {
       </Tabs>
       </DialogTitle>
       <DialogContent>
-        {pumpData?.pumps.some(p => !p.confirmed) && (
-          <Alert severity="info" sx={{mb: 2}}>
-            <Link to={inventoryPath(props.unit)}>Review your pumps in Inventory</Link> to enable their controls.
-          </Alert>
-        )}
         <TabPanel value={tabValue} index={0}>
           {/* Unit Specific Activites */}
           {Object.entries(props.jobs)

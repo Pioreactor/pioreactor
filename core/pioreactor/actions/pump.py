@@ -601,7 +601,7 @@ def click_add_media(
 
 
 def run_pump(name: str, **kwargs: Any) -> pt.mL:
-    """Run a confirmed installation by its user-facing name."""
+    """Run an installed pump by its user-facing name."""
     pump = next((p for p in pump_registry.installed() if p.name == name), None)
     if not pump:
         create_logger("run_pump").warning(f"Skipping missing pump `{name}`.")

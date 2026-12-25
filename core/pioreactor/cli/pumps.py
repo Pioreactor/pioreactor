@@ -7,14 +7,14 @@ from pioreactor.pump_registry import update_registry
 
 
 @click.command("pumps")
-@click.argument("action", type=click.Choice(["list", "add", "edit", "remove", "confirm", "migrate"]))
+@click.argument("action", type=click.Choice(["list", "add", "edit", "remove", "migrate"]))
 @click.argument("pump_name", required=False)
 @click.option("--name")
 @click.option("--port")
 @click.option("--tracking", type=click.Choice(["inflow", "outflow", "untracked"]))
 @click.option("--role", type=click.Choice(["media", "alt_media", "waste", "none"]))
 def pumps(action: str, pump_name: str | None, **options: str | None) -> None:
-    """Manage this unit's pumps. Use the current name for edit, confirm or remove. Calibrate with --device pump:NAME."""
+    """Manage this unit's pumps. Use the current name for edit or remove. Calibrate with --device pump:NAME."""
     try:
         if action != "list":
             values = {

@@ -917,6 +917,6 @@ class SelfTestResult(Struct):
 
 
 class PumpChange(Struct, forbid_unknown_fields=True):
-    action: t.Literal["add", "edit", "confirm", "remove"]
+    action: t.Literal["add", "edit", "remove"]
     pump_id: str = ""
     values: dict[str, str | None] = {}

@@ -98,11 +98,12 @@ def test_upgrade(tmp_path: Path) -> None:
     cal.calibration_name = "legacy"
     cal.set_as_active_calibration_for_device("media_pump")
     cal.save_to_disk_for_device("waste_pump")
-    registry.update_registry("migrate")
-    assert [p.role for p in registry.installed()] == ["media"]
-    assert registry.read_pwm()["4"] == "waste"
-    registry.update_registry("confirm", "waste_pump")
-    registry.update_registry("migrate")
+    with patch("pioreactor.logging.create_logger") as logger:
+        registry.update_registry("migrate")
+        registry.update_registry("migrate")
+        logger.return_value.warning.assert_called_once()
+        assert "pump `waste` on PWM port 4" in logger.return_value.warning.call_args.args[0]
+    assert [p.role for p in registry.installed()] == ["media", "waste"]
     assert registry.read_pwm()["4"] == "waste"
     assert len(registry.installed()) == 2
     assert "key=value" in (tmp_path / "unit_config.ini").read_text()

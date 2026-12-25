@@ -27,7 +27,7 @@ def check_pump_calibrations_and_pwm_channels_are_configured(
     pump_devices: tuple[pt.PumpCalibrationDevices, ...],
 ) -> None:
     pumps = pump_registry.read_registry()
-    by_device = {p.role + "_pump": p for p in pumps or [] if p.confirmed and p.role}
+    by_device = {p.role + "_pump": p for p in pumps or [] if p.role}
     if pumps is not None:
         pump_registry.validate_ports(pump_registry.read_pwm(), list(by_device.values()))
     with local_persistent_storage("active_calibrations") as cache:
