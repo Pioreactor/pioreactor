@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 from copy import deepcopy as copy
+from shlex import quote
 
 import click
 from msgspec import ValidationError
@@ -16,6 +17,23 @@ from pioreactor.calibrations.utils import crunch_data_and_confirm_with_user
 from pioreactor.calibrations.utils import curve_to_callable
 from pioreactor.calibrations.utils import plot_data
 from pioreactor.plugin_management import load_plugins
+from pioreactor.pump_registry import device_label
+from pioreactor.pump_registry import installed
+
+
+def _resolve_device(ctx: click.Context, param: click.Parameter, value: str | None) -> str | None:
+    if value is None or not value.startswith("pump:"):
+        return value
+    name = value.removeprefix("pump:")
+    for pump in installed():
+        if pump.name == name:
+            return pump.id
+    raise click.BadParameter(f"Unknown pump `{name}`.")
+
+
+def _device_option(device: str) -> str:
+    pump = next((p for p in installed() if p.id == device), None)
+    return "pump:" + pump.name if pump else device_label(device)
 
 
 def green(string: str) -> str:
@@ -35,7 +53,7 @@ def calibration() -> None:
 
 
 @calibration.command(name="list")
-@click.option("--device", required=False)
+@click.option("--device", callback=_resolve_device, required=False)
 def list_calibrations(device: str | None) -> None:
     """
     List existing calibrations for the given device if provided, else all.
@@ -56,7 +74,7 @@ def _display_calibrations_by_device(device: str) -> None:
     calibration_dir = CALIBRATION_PATH / device
     if not calibration_dir.is_dir():
         click.echo(
-            f"No calibrations found for device '{device}'. Directory does not exist.",
+            f"No calibrations found for device '{device_label(device)}'. Directory does not exist.",
             err=True,
         )
         return
@@ -70,15 +88,19 @@ def _display_calibrations_by_device(device: str) -> None:
         try:
             location = (calibration_dir / name).with_suffix(".yaml")
             data = yaml_decode(location.read_bytes(), type=structs.subclass_union(structs.CalibrationBase))
-            row = f"{device:<25}{data.calibration_name:<50}{data.calibration_type:<50}{data.created_at.strftime('%Y-%m-%d %H:%M:%S'):<25}{'✅' if data.is_active(device) else '':<10}"
+            row = f"{device_label(device):<25}{data.calibration_name:<50}{data.calibration_type:<50}{data.created_at.strftime('%Y-%m-%d %H:%M:%S'):<25}{'✅' if data.is_active(device) else '':<10}"
             click.echo(row)
         except Exception as e:
-            click.echo(f"Error reading {device} calibration `{name}`: {e}", err=True)
+            click.echo(f"Error reading {device_label(device)} calibration `{name}`: {e}", err=True)
 
 
 @calibration.command(name="run", context_settings=dict(ignore_unknown_options=True, allow_extra_args=True))
 @click.option(
-    "--device", "device", required=True, help="Target device of calibration (e.g. od, pump, stirring)."
+    "--device",
+    "device",
+    callback=_resolve_device,
+    required=True,
+    help="Target device, e.g. od, stirring or pump:Water.",
 )
 @click.option("--protocol-name", required=False, help="name of protocol, defaults to basic builtin protocol")
 @click.option("-y", is_flag=True, help="Skip asking for confirmation for active.")
@@ -97,7 +119,7 @@ def run_calibration(ctx: click.Context, device: str, protocol_name: str | None, 
         protocols_by_device = get_calibration_protocols().get(device, {})
         if len(protocols_by_device.keys()) == 0:
             click.echo(
-                f"No protocols found for device '{device}'. Try `pio calibrations protocols` to see available protocols."
+                f"No protocols found for device '{device_label(device)}'. Try `pio calibrations protocols` to see available protocols."
             )
             raise click.Abort()
         protocols_sorted = sorted(
@@ -111,7 +133,7 @@ def run_calibration(ctx: click.Context, device: str, protocol_name: str | None, 
             # user will choose using click.prompt and click.Choice
             click.clear()
             click.echo()
-            click.echo(f"Available protocols for {device}:")
+            click.echo(f"Available protocols for {device_label(device)}:")
             click.echo()
             for protocol in protocols_sorted:
                 click.echo(bold(f"  • {protocol.protocol_name}"))
@@ -126,7 +148,7 @@ def run_calibration(ctx: click.Context, device: str, protocol_name: str | None, 
     if assistant is None:
         available_protocols = list(get_calibration_protocols().get(device, {}).keys())
         click.echo(
-            f"No protocols found for device '{device}'. Available {device} protocols: {available_protocols}"
+            f"No protocols found for device '{device_label(device)}'. Available {device_label(device)} protocols: {available_protocols}"
         )
         raise click.Abort()
 
@@ -162,13 +184,13 @@ def run_calibration(ctx: click.Context, device: str, protocol_name: str | None, 
             for calibration, calibration_device, _ in output_rows:
                 calibration.set_as_active_calibration_for_device(calibration_device)
                 click.echo(
-                    f"Set {calibration.calibration_name} as the active calibration for {calibration_device}."
+                    f"Set {calibration.calibration_name} as the active calibration for {device_label(calibration_device)}."
                 )
         else:
             if len(output_rows) == 1:
                 for calibration, calibration_device, _ in output_rows:
                     click.echo(
-                        f"Okay. You can use 'pio calibrations set-active --device {calibration_device} --name {calibration.calibration_name}' to set this calibration as the active one."
+                        f"Okay. You can use 'pio calibrations set-active --device {quote(_device_option(calibration_device))} --name {quote(calibration.calibration_name)}' to set this calibration as the active one."
                     )
             else:
                 click.echo(
@@ -180,9 +202,9 @@ def run_calibration(ctx: click.Context, device: str, protocol_name: str | None, 
 
     click.echo()
     for calibration, calibration_device, out_file in output_rows:
-        click.echo(
-            f"Calibration '{calibration.calibration_name}' of device '{calibration_device}' saved to {out_file}"
-        )
+        label = device_label(calibration_device)
+        location = f" to {out_file}" if label == calibration_device else ""
+        click.echo(f"Calibration '{calibration.calibration_name}' of device '{label}' saved{location}")
 
 
 @calibration.command(name="protocols")
@@ -193,11 +215,11 @@ def list_protocols() -> None:
     for device, protocols in get_calibration_protocols().items():
         sorted_protocols = sorted(protocols.values(), key=lambda protocol: protocol.priority)
         protocol_names = [protocol.protocol_name for protocol in sorted_protocols]
-        click.echo(f"{bold(device)}: {', '.join(protocol_names)}")
+        click.echo(f"{bold(_device_option(device))}: {', '.join(protocol_names)}")
 
 
 @calibration.command(name="display")
-@click.option("--device", required=True, help="Calibration device.")
+@click.option("--device", callback=_resolve_device, required=True, help="Calibration device.")
 @click.option("--name", "calibration_name", required=True, help="Name of calibration to display.")
 def display_calibration(device: str, calibration_name: str) -> None:
     """
@@ -228,7 +250,9 @@ def display_calibration(device: str, calibration_name: str) -> None:
 
 
 @calibration.command(name="set-active")
-@click.option("--device", required=True, help="Which calibration device to set as active.")
+@click.option(
+    "--device", callback=_resolve_device, required=True, help="Which calibration device to set as active."
+)
 @click.option("--name", "calibration_name", required=False, help="Which calibration name to set as active.")
 def set_active_calibration(device: str, calibration_name: str | None) -> None:
     """
@@ -242,10 +266,10 @@ def set_active_calibration(device: str, calibration_name: str | None) -> None:
             present = None
 
         if present is not None:
-            click.echo(f"Clearing active calibration for {device}.")
+            click.echo(f"Clearing active calibration for {device_label(device)}.")
             present.remove_as_active_calibration_for_device(device)
         else:
-            click.echo(f"Tried clearing active calibration for {device}, but didn't find one.")
+            click.echo(f"Tried clearing active calibration for {device_label(device)}, but didn't find one.")
 
     else:
         data = load_calibration(device, calibration_name)
@@ -253,7 +277,9 @@ def set_active_calibration(device: str, calibration_name: str | None) -> None:
 
 
 @calibration.command(name="delete")
-@click.option("--device", required=True, help="Which calibration device to delete from.")
+@click.option(
+    "--device", callback=_resolve_device, required=True, help="Which calibration device to delete from."
+)
 @click.option("--name", "calibration_name", required=True, help="Which calibration name to delete.")
 @click.confirmation_option(prompt=green("Are you sure you want to delete this calibration?"))
 def delete_calibration(device: str, calibration_name: str) -> None:
@@ -266,7 +292,7 @@ def delete_calibration(device: str, calibration_name: str) -> None:
     target_file = CALIBRATION_PATH / device / f"{calibration_name}.yaml"
 
     if not target_file.is_file():
-        click.echo(f"No such calibration file: {target_file}")
+        click.echo(f"No calibration {calibration_name} for {device_label(device)}")
         raise click.Abort()
 
     cal = load_calibration(device, calibration_name)
@@ -274,11 +300,13 @@ def delete_calibration(device: str, calibration_name: str) -> None:
 
     target_file.unlink()
 
-    click.echo(f"Deleted calibration '{calibration_name}' of device '{device}'.")
+    click.echo(f"Deleted calibration '{calibration_name}' of device '{device_label(device)}'.")
 
 
 @calibration.command(name="analyze")
-@click.option("--device", required=True, help="Which calibration device to delete from.")
+@click.option(
+    "--device", callback=_resolve_device, required=True, help="Which calibration device to delete from."
+)
 @click.option("--name", "calibration_name", required=True, help="Which calibration name to delete.")
 @click.option(
     "--fit",
@@ -294,7 +322,7 @@ def analyze_calibration(device: str, calibration_name: str, fit: str) -> None:
     """
     target_file = CALIBRATION_PATH / device / f"{calibration_name}.yaml"
     if not target_file.is_file():
-        click.echo(f"No such calibration file: {target_file}")
+        click.echo(f"No calibration {calibration_name} for {device_label(device)}")
         raise click.Abort()
 
     calibration = load_calibration(device, calibration_name)

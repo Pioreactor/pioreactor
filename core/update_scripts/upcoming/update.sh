@@ -23,5 +23,4 @@ done
 # Preserve calibrated assignments and leave other legacy ports for review.
 if [ -f /home/pioreactor/.pioreactor/config.ini ]; then
     sudo -u pioreactor -i pio pumps migrate
-    chown pioreactor:www-data /home/pioreactor/.pioreactor/storage/pumps.{json,lock}
 fi

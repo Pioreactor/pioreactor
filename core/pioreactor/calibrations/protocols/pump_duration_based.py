@@ -182,11 +182,14 @@ def _get_pump_device(ctx: SessionContext) -> str:
     return ctx.session.target_device
 
 
+def _pump_name(ctx: SessionContext) -> str:
+    return ctx.data.get("pump_name") or pump_registry.device_label(_get_pump_device(ctx))
+
+
 def _get_default_calibration_name(ctx: SessionContext) -> str:
-    pump_device = _get_pump_device(ctx)
     default_name = ctx.data.get("default_name")
     if default_name is None:
-        default_name = f"{pump_device}-{current_utc_datestamp()}"
+        default_name = f"{_pump_name(ctx)}-{current_utc_datestamp()}"
         ctx.data["default_name"] = default_name
     return default_name
 
@@ -195,7 +198,7 @@ class IntroConfirm1(SessionStep):
     step_id = "intro_confirm_1"
 
     def render(self, ctx: SessionContext) -> CalibrationStep:
-        pump_device = ctx.data.get("pump_name", _get_pump_device(ctx))
+        pump_device = _pump_name(ctx)
         channel = ctx.data["channel_pump_is_configured_for"]
         return steps.info(
             "Pump calibration",
@@ -204,7 +207,7 @@ class IntroConfirm1(SessionStep):
                 "1. Pioreactor hardware.\n"
                 "2. A vial on a scale (0.1g resolution) or a graduated cylinder.\n"
                 "3. A larger container filled with water.\n"
-                f"4. {pump_device} connected to PWM channel {channel}.\n\n"
+                f"4. {pump_device} connected to PWM port {channel}.\n\n"
                 "We will dose for set durations, you will measure the volume expelled, "
                 "and record it to build a calibration curve."
             ),
@@ -358,7 +361,7 @@ class TubingIntoWater(SessionStep):
     step_id = "tubing_into_water"
 
     def render(self, ctx: SessionContext) -> CalibrationStep:
-        pump_device = _get_pump_device(ctx)
+        pump_device = _pump_name(ctx)
         step = steps.info(
             f"Place tubing ends of {pump_device} in water",
             f"Place both ends of the {pump_device} tubing into the container of water to prime.",

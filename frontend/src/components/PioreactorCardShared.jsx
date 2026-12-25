@@ -362,7 +362,7 @@ export function CalibrateDialog({
                     return (
                       <TableRow key={`${calName}-${device}`}>
                         <TableCell align="left" sx={{ padding: "6px 0px" }}>
-                          {device}
+                          {calibration.device_label ?? device}
                         </TableCell>
                         <TableCell align="left" sx={{ padding: "6px 0px" }}>
                           <Chip

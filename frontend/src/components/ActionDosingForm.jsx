@@ -42,7 +42,7 @@ export default function ActionPumpForm(props) {
   const fieldId = props.pump?.id ?? action
   const named = action === "run_pump"
   const isAddAction = named ? props.pump.tracking === "inflow" : action.startsWith("add")
-  const description = named ? "Running " + props.pump.name : actionToAct[action]
+  const description = props.pump ? "Running " + props.pump.name : actionToAct[action]
   const isVolumeMode = dosingMethod === "volume";
   const isDurationMode = dosingMethod === "duration";
   const hasVolumeInput = mL !== EMPTYSTATE;
@@ -166,7 +166,7 @@ export default function ActionPumpForm(props) {
               }}
               />
           </Box>
-          {!named && <FormControlLabel value="continuously" control={<Radio />} label={isAddAction ? `Fill to max` : "Run continuously"} />}
+          {(!named || isAddAction) && <FormControlLabel value="continuously" control={<Radio />} label={isAddAction ? `Fill to max` : "Run continuously"} />}
         </RadioGroup>
       </FormControl>
 

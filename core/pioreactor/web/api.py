@@ -2334,9 +2334,8 @@ def start_calibration_session(pioreactor_unit: str) -> ResponseReturnValue:
     payload = to_builtins(body)
 
     logger.debug(
-        "Starting browser protocol session on %s: target_device=%s, protocol_name=%s",
+        "Starting browser protocol session on %s: protocol_name=%s",
         pioreactor_unit,
-        body.target_device,
         body.protocol_name,
     )
 
@@ -3925,10 +3924,10 @@ def update_specific_config_for_pioreactor_unit(pioreactor_unit: str) -> Response
         if pioreactor_unit == HOSTNAME:
             parser = ConfigParserMod()
             parser.read_string(code)
-            from pioreactor.pump_registry import read_registry, validate_mirror
+            from pioreactor.pump_registry import read_registry, validate_ports
 
             merged = build_config(_read_text(_get_shared_config_path()), code)
-            validate_mirror(dict(merged["PWM"]) if "PWM" in merged else {}, read_registry() or [])
+            validate_ports(dict(merged["PWM"]) if "PWM" in merged else {}, read_registry() or [])
             path = _get_leader_unit_specific_config_path()
             path.write_text(restore_config(code, path), encoding="utf-8")
         else:

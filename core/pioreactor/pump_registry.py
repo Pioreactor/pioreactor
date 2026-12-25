@@ -1,17 +1,14 @@
 # -*- coding: utf-8 -*-
 """Unit-local pump installations. Only the registry assigns identity and roles."""
-import fcntl
 import re
-from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
 import msgspec
 from pioreactor import config as cfg
-from pioreactor.paths import get_dot_pioreactor_path
+from pioreactor.utils import cache
 from pioreactor.utils import is_pio_job_running
 from pioreactor.utils import local_persistent_storage
-from pioreactor.utils.files import write_file_atomically
 
 ROLES = ("media", "alt_media", "waste")
 REQUIRED_ROLES = {
@@ -39,20 +36,18 @@ class Pump(msgspec.Struct, forbid_unknown_fields=True):
 
     @property
     def assignment(self) -> str:
-        return (self.role or self.id) if self.confirmed else ""
+        return (self.role or f"pump:{self.name}") if self.confirmed else ""
 
 
-def registry_path() -> Path:
-    return get_dot_pioreactor_path() / "storage" / "pumps.json"
+def _read(storage: cache) -> list[Pump] | None:
+    # Missing means pre-upgrade. An empty list is a deliberate choice of zero pumps.
+    value = storage.getjson("installed")
+    return None if value is None else msgspec.convert(value, type=list[Pump])
 
 
 def read_registry() -> list[Pump] | None:
-    # An empty registry means the unit has explicitly configured zero pumps.
-    try:
-        raw = registry_path().read_bytes()
-    except FileNotFoundError:
-        return None
-    return msgspec.json.decode(raw, type=list[Pump])
+    with local_persistent_storage("pumps") as storage:
+        return _read(storage)
 
 
 def configured_pumps() -> list[Pump] | None:
@@ -65,6 +60,16 @@ def configured_pumps() -> list[Pump] | None:
 
 def installed() -> list[Pump]:
     return [p for p in read_registry() or [] if p.confirmed]
+
+
+def device_label(device: str) -> str:
+    """Return a unit-local display label without exposing a pump storage key."""
+    if device not in ("media_pump", "alt_media_pump", "waste_pump") and not device.startswith("pump_"):
+        return device
+    for pump in installed():
+        if pump.id == device:
+            return pump.name
+    return "Removed pump" if re.fullmatch(r"pump_[0-9a-f]{32}", device) else device
 
 
 def for_device(device: str) -> Pump | None:
@@ -89,7 +94,7 @@ def read_pwm() -> dict[str, str]:
 def available_ports(pwm: dict[str, str]) -> list[str]:
     from pioreactor.hardware import get_pwm_to_pin_map
 
-    return sorted(port for port in get_pwm_to_pin_map() if not pwm.get(port))
+    return sorted(port for port in get_pwm_to_pin_map() if not pwm.get(port) or pwm[port] in ROLES)
 
 
 def inventory() -> dict:
@@ -139,19 +144,18 @@ def legacy_pumps(pwm: dict[str, str]) -> list[Pump]:
     return pumps
 
 
-def validate_mirror(pwm: dict[str, str], pumps: list[Pump]) -> None:
-    """A pump must never silently take over another peripheral's output."""
+def validate_ports(pwm: dict[str, str], pumps: list[Pump]) -> None:
+    """Legacy role assignments are superseded by the registry. Other loads still own their ports."""
     for pump in pumps:
-        if pwm.get(pump.port, "") != pump.assignment:
-            raise ValueError(f"PWM {pump.port} belongs to pump `{pump.name}`. Change it in Inventory first.")
-        if pump.assignment and any(
-            value == pump.assignment and key != pump.port for key, value in pwm.items()
-        ):
-            raise ValueError(f"Multiple PWM ports assigned to `{pump.assignment}`.")
+        load = pwm.get(pump.port)
+        if load and load not in ROLES:
+            raise ValueError(
+                f"PWM port {pump.port} belongs to pump `{pump.name}`. Change it in Inventory first."
+            )
 
 
 def change_installation(
-    pumps: list[Pump], pwm: dict[str, str], action: str, pump_id: str, values: dict
+    pumps: list[Pump], ports: list[str], action: str, pump_id: str, values: dict
 ) -> list[Pump]:
     if action not in ("add", "edit", "remove", "confirm"):
         raise ValueError("Unknown pump operation.")
@@ -179,55 +183,28 @@ def change_installation(
     if candidate.role and any(p.role == candidate.role for p in others):
         raise ValueError("This role is already in use.")
     if any(p.port == candidate.port for p in others) or (
-        (not current or candidate.port != current.port) and candidate.port not in available_ports(pwm)
+        (not current or candidate.port != current.port) and candidate.port not in ports
     ):
         raise ValueError("This PWM port is unavailable.")
     return sorted([*others, candidate], key=lambda p: p.port)
 
 
 def update_registry(action: str, pump_id: str = "", values: dict | None = None) -> None:
-    path = registry_path()
-    path.parent.mkdir(exist_ok=True, parents=True)
-    with path.with_suffix(".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        old = read_registry()
-        pwm = read_pwm()
-        if old is None:
-            old = legacy_pumps(pwm)
-        elif action != "migrate":
-            validate_mirror(pwm, old)
-        elif any(
-            pwm.get(p.port, "") not in (p.assignment, p.role if not p.confirmed else p.assignment)
-            for p in old
-        ):
-            raise ValueError("Resolve PWM conflicts before retrying pump migration.")
-        pumps = old if action == "migrate" else change_installation(old, pwm, action, pump_id, values or {})
-        touched = {p.port for p in old + pumps}
-        local = cfg.resolve_local_config_path()
-        previous = local.read_text() if local.exists() else ""
-        text = previous
-        assignments = {p.port: p.assignment for p in pumps}
-        for port in sorted(touched):
-            pwm[port] = assignments.get(port, "")
-            text = cfg.replace_or_append_config_entry(text, "PWM", port, pwm[port])
-        validate_mirror(pwm, pumps)
-        # Persist migration candidates before clearing inherited PWM defaults. On
-        # interruption a retry can complete the mirror without losing pending rows.
-        if action == "migrate":
-            if not path.exists():
-                write_file_atomically(path, msgspec.json.encode(pumps), new_file_mode=0o664)
-            if text != previous:
-                cfg.write_config_text(local, text)
+    pwm = read_pwm()
+    # Legacy calibration lookup uses the same SQLite database. Finish it before
+    # taking the write lock, then check again in case another writer migrated.
+    legacy = legacy_pumps(pwm) if read_registry() is None else []
+    ports = available_ports(pwm) if action in ("add", "edit") else []
+    with local_persistent_storage("pumps") as storage, storage.transaction():
+        old = _read(storage)
+        if old is not None and action == "migrate":
             return
-        if text != previous:
-            cfg.write_config_text(local, text)
-        try:
-            write_file_atomically(path, msgspec.json.encode(pumps), new_file_mode=0o664)
-        except OSError:
-            if text != previous:
-                cfg.write_config_text(local, previous)
-            raise
-        if action == "remove":
-            with local_persistent_storage("active_calibrations") as cache:
-                if pump_id in cache:
-                    del cache[pump_id]
+        if old is None:
+            old = legacy
+        pumps = old if action == "migrate" else change_installation(old, ports, action, pump_id, values or {})
+        validate_ports(pwm, pumps)
+        storage["installed"] = msgspec.json.encode(pumps)
+
+    if action == "remove":
+        with local_persistent_storage("active_calibrations") as active:
+            active.pop(pump_id, None)

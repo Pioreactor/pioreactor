@@ -490,7 +490,7 @@ function Protocols(props) {
                 >
                   {deviceOptions.map((targetDevice) => (
                     <MenuItem key={targetDevice} value={targetDevice}>
-                      {targetDevice}
+                      {protocols.find((p) => p.target_device === targetDevice)?.device_label ?? targetDevice}
                     </MenuItem>
                   ))}
                   {!isLoadingProtocols && protocols.length === 0 && (

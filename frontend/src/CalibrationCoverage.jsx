@@ -120,7 +120,15 @@ function CalibrationCoverage(props) {
 
         const activeByUnit = getSuccessfulUnitTaskResults(activeResult);
         const availableByUnit = getSuccessfulUnitTaskResults(availableResult);
-        setMatrix(deriveCalibrationCoverageMatrix(availableByUnit, activeByUnit));
+        const matrix = deriveCalibrationCoverageMatrix(availableByUnit, activeByUnit);
+        const labels = {};
+        for (const unit of matrix.units) {
+          for (const device of matrix.devices) {
+            const label = activeByUnit[unit]?.[device]?.device_label ?? availableByUnit[unit]?.[device]?.[0]?.device_label;
+            if (label) labels[device] = label;
+          }
+        }
+        setMatrix({ ...matrix, labels });
       } catch (err) {
         setError(err.message || "Failed to load calibration coverage matrix.");
       } finally {
@@ -179,7 +187,7 @@ function CalibrationCoverage(props) {
                   </TableCell>
                   {matrix.devices.map((device) => (
                     <TableCell key={device} align="left" sx={{ minWidth: 140 }}>
-                      {device}
+                      {matrix.labels[device] ?? device}
                     </TableCell>
                   ))}
                 </TableRow>

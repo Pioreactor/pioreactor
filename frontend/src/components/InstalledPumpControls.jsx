@@ -22,10 +22,6 @@ export default function InstalledPumpControls({
         return (
           <Box key={p.id} sx={{ my: 2 }}>
             <Typography>{p.name}</Typography>
-            <Typography variant="body2" color="text.secondary">
-              Port {p.port} · {p.tracking}
-              {p.role ? " · " + p.role.replace("_", " ") : ""}
-            </Typography>
             <ActionDosingForm
               action={action}
               pump={p}

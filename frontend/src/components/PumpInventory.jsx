@@ -38,6 +38,7 @@ const models = [
   { name: "Peristaltic v2.0", src: "/static/svgs/peristaltic-v2.0.svg", requiresV2: true },
   { name: "Syringe", src: "/static/svgs/syringe-pump.svg", requiresV2: true },
 ];
+const noRole = "Not assigned";
 const roles = { Inflow: ["Media", "Alternate media"], Outflow: ["Waste"], Untracked: [] };
 function image(model, width, height) {
   return (
@@ -74,7 +75,7 @@ function Editor({ unit, pumps, current, close, save, saving, error }) {
   const [port, setPort] = useState(current?.port ?? ports[0]);
   const [name, setName] = useState(current?.name ?? "");
   const [tracking, setTracking] = useState(current ? labels[current.tracking] : "Inflow");
-  const [role, setRole] = useState(labels[current?.role] ?? "None");
+  const [role, setRole] = useState(labels[current?.role] ?? noRole);
   const available = roles[tracking].filter((r) => !others.some((p) => labels[p.role] === r));
   const duplicate = others.some((p) => p.name.toLowerCase() === name.trim().toLowerCase());
   const restricted = unit.hat !== "2.0";
@@ -169,7 +170,7 @@ function Editor({ unit, pumps, current, close, save, saving, error }) {
                     port,
                     name: name.trim(),
                     tracking: tracking.toLowerCase(),
-                    role: role === "None" ? null : Object.keys(labels).find((key) => labels[key] === role),
+                    role: role === noRole ? null : Object.keys(labels).find((key) => labels[key] === role),
                   });
               }}
             >
@@ -201,7 +202,7 @@ function Editor({ unit, pumps, current, close, save, saving, error }) {
                       }
                     />
                     <Box sx={{ minWidth: 140 }}>
-                      <Choice label="Port" value={port} options={ports} onChange={setPort} />
+                      <Choice label="PWM port" value={port} options={ports} onChange={setPort} />
                     </Box>
                   </Stack>
                   <Choice
@@ -210,7 +211,7 @@ function Editor({ unit, pumps, current, close, save, saving, error }) {
                     options={Object.keys(roles)}
                     onChange={(t) => {
                       setTracking(t);
-                      setRole("None");
+                      setRole(noRole);
                     }}
                     helperText={
                       {
@@ -221,16 +222,18 @@ function Editor({ unit, pumps, current, close, save, saving, error }) {
                     }
                   />
                   <Choice
-                    label="Automation role"
+                    label="Role in built-in automations"
                     value={role}
-                    options={["None", ...available]}
+                    options={[noRole, ...available]}
                     onChange={setRole}
                     helperText={
                       tracking === "Untracked"
                         ? "Untracked pumps have no automation role."
-                        : available.length
-                          ? "Built-in automations use this role to select a pump."
-                          : "All compatible roles are in use."
+                        : !available.length
+                          ? "All compatible roles are in use."
+                          : role === noRole
+                            ? "You can still run this pump manually or by name in profiles."
+                            : `Built-in automations will use this pump for ${role.toLowerCase()}.`
                     }
                   />
                 </>
@@ -273,7 +276,7 @@ export default function PumpInventory({ unit }) {
     if (action === "remove") {
       const { confirmed } = await confirm({
         title: `Remove ${pump.name}?`,
-        description: "The port will be freed. Calibration history will remain available.",
+        description: "The PWM port will be freed. Calibration history will remain available.",
         confirmationText: "Remove pump",
         confirmationButtonProps: { color: "primary", variant: "contained" },
         cancellationButtonProps: { color: "secondary" },
@@ -314,17 +317,17 @@ export default function PumpInventory({ unit }) {
           Review the pumps from your previous configuration. Confirm each installed pump or remove it.
         </Alert>
       )}
-      {pumps.map((p) => (
-        <Box key={p.id} sx={{ py: 1, borderTop: 1, borderColor: "divider" }}>
+      {pumps.map((p, index) => (
+        <Box key={p.id} sx={{ py: 1, borderTop: index ? 1 : 0, borderColor: "divider" }}>
           <Stack direction="row" spacing={1.5} sx={{ alignItems: "center" }}>
             {image(models[0], 64, 54)}
             <Box sx={{ minWidth: 0, overflowWrap: "anywhere" }}>
               <Typography sx={{ fontWeight: 500 }}>{p.name}</Typography>
               <Typography variant="body2" color="text.secondary">
-                Peristaltic v1.0 · Port {p.port}
+                Peristaltic v1.0 · PWM port {p.port}
               </Typography>
               <Typography variant="body2" color="text.secondary">
-                {labels[p.tracking]} · {p.role ? labels[p.role] + " role" : "No automation role"}
+                {labels[p.tracking]}{p.role && ` · ${labels[p.role]} role`}
               </Typography>
             </Box>
           </Stack>

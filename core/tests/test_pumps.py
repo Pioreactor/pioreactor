@@ -768,3 +768,17 @@ def test_can_provide_mqtt_client() -> None:
         info.wait_for_publish()
     finally:
         client.shutdown()
+
+
+@pytest.mark.parametrize("hat, controller", [((2, 0), None), ((1, 2), "hat_mcu")])
+def test_firmware_pumps_never_use_pi_gpio(
+    monkeypatch: pytest.MonkeyPatch, hat: tuple[int, int], controller: str | None
+) -> None:
+    from pioreactor.actions import pump
+    from pioreactor.exc import HardwareError
+
+    monkeypatch.setattr(pump, "hardware_version_info", hat)
+    monkeypatch.setattr(pump, "get_pwm_controller", lambda: controller)
+    monkeypatch.setattr(pump, "get_pwm_to_pin_map", lambda: pytest.fail("Unexpected GPIO lookup"))
+    with pytest.raises(HardwareError, match="Firmware-controlled"):
+        add_media(unit=unit, experiment="firmware_dispatch", duration=1.0)

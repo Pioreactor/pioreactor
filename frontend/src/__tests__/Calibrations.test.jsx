@@ -32,7 +32,7 @@ const {
 describe("UploadCalibrationDialog", () => {
   const uploadTask = jest.fn();
   const protocolsByUnit = {
-    xr1: [{ target_device: "od90" }, { target_device: "od" }, { target_device: "plugin_sensor" }],
+    xr1: [{ target_device: "od90" }, { target_device: "od" }, { target_device: "plugin_sensor" }, { target_device: "pump_123", device_label: "Water" }],
     xr2: [{ target_device: "od90" }, { target_device: "od" }],
   };
   beforeEach(() => {
@@ -84,6 +84,8 @@ describe("UploadCalibrationDialog", () => {
     expect(screen.getByRole("combobox", { name: /Device/ })).toHaveTextContent("od90");
     await user.click(screen.getByRole("combobox", { name: /Device/ }));
     expect(screen.getByRole("option", { name: "plugin_sensor" })).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: "Water" })).toBeInTheDocument();
+    expect(screen.queryByText("pump_123")).not.toBeInTheDocument();
     expect(screen.queryByRole("option", { name: "od", exact: true })).not.toBeInTheDocument();
     await user.keyboard("{Escape}");
     await user.click(screen.getAllByRole("combobox")[0]);

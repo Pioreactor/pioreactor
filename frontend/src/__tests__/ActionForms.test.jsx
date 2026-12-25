@@ -37,6 +37,28 @@ describe("Hardware action forms", () => {
     expect(JSON.parse(request.body).options).toEqual({name: "harvest", duration: 2, source_of_event: "UI"});
   });
 
+  test("a named inflow can fill to max without an automation role", () => {
+    global.fetch.mockResolvedValue({ ok: true });
+    const controls = (volume) => (
+      <SnackbarProvider>
+        <InstalledPumpControls
+          unit="worker1" experiment="experiment1" jobs={{}}
+          currentVolumeMl={volume} thresholdMl={18}
+          pumps={[{id: "pump_1", name: "Water", port: "2", tracking: "inflow"}]}
+        />
+      </SnackbarProvider>
+    );
+    const {rerender} = render(controls(17));
+    expect(screen.queryByText(/port 2|inflow/i)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("radio", {name: "Fill to max"}));
+    fireEvent.click(screen.getByRole("button", {name: "Start"}));
+    const [url, request] = global.fetch.mock.calls[0];
+    expect(url).toContain("/jobs/run/job_name/run_pump/");
+    expect(JSON.parse(request.body).options).toEqual({name: "Water", continuously: null, source_of_event: "UI"});
+    rerender(controls(18));
+    expect(screen.getByRole("button", {name: "Start"})).toBeDisabled();
+  });
+
   test("rejects malformed LED decimals and submits a valid intensity", () => {
     global.fetch.mockResolvedValue({ ok: true });
     render(

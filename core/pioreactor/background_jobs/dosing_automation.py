@@ -29,16 +29,15 @@ def check_pump_calibrations_and_pwm_channels_are_configured(
     pumps = pump_registry.read_registry()
     by_device = {p.role + "_pump": p for p in pumps or [] if p.confirmed and p.role}
     if pumps is not None:
-        pump_registry.validate_mirror(pump_registry.read_pwm(), list(by_device.values()))
+        pump_registry.validate_ports(pump_registry.read_pwm(), list(by_device.values()))
     with local_persistent_storage("active_calibrations") as cache:
         for pump_device in pump_devices:
             pump = by_device.get(pump_device)
             if pumps is not None and not pump:
                 raise exc.CalibrationError(f"No installed pump assigned to `{pump_device}`.")
             if (pump.id if pump else pump_device) not in cache:
-                raise exc.CalibrationError(
-                    f"{pump_device.removesuffix('_pump').replace('_', '-').title()} pump calibration must be performed first."
-                )
+                name = pump.name if pump else pump_device.removesuffix("_pump").replace("_", "-").title()
+                raise exc.CalibrationError(f"{name} pump calibration must be performed first.")
 
     for pump_device in pump_devices:
         if pump_device in by_device:

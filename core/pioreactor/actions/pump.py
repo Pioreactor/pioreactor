@@ -20,6 +20,7 @@ from pioreactor import utils
 from pioreactor.actions.pump_execution import PumpRun
 from pioreactor.calibrations import load_active_calibration
 from pioreactor.config import config
+from pioreactor.hardware import get_pwm_controller
 from pioreactor.hardware import get_pwm_to_pin_map
 from pioreactor.logging import create_logger
 from pioreactor.logging import CustomLogger
@@ -30,6 +31,7 @@ from pioreactor.utils import clamp
 from pioreactor.utils.pwm import PWM
 from pioreactor.utils.timing import current_utc_datetime
 from pioreactor.utils.timing import default_datetime_for_pioreactor
+from pioreactor.version import hardware_version_info
 from pioreactor.whoami import get_assigned_experiment_name
 from pioreactor.whoami import get_pioreactor_model
 from pioreactor.whoami import get_unit_name
@@ -56,6 +58,12 @@ def is_default_calibration(cal: structs.SimplePeristalticPumpCalibration) -> boo
 
 
 class PWMPump:
+    """Direct Raspberry Pi GPIO driver for HAT v1.2 and earlier v1.x boards.
+
+    PumpRun times these pulses on the Pi. The next HAT must dispatch motor
+    commands and their stop deadlines to firmware, even for a v1.0 pump.
+    """
+
     def __init__(
         self,
         unit: pt.Unit,
@@ -198,7 +206,9 @@ def _get_calibration(pump_device: str) -> structs.SimplePeristalticPumpCalibrati
     if cal is None:
         return get_default_calibration()
     if not isinstance(cal, structs.SimplePeristalticPumpCalibration):
-        raise exc.CalibrationError(f"Invalid calibration for pump `{pump_device}`.")
+        raise exc.CalibrationError(
+            f"Invalid calibration for pump `{pump_registry.device_label(pump_device)}`."
+        )
     return cal
 
 
@@ -292,17 +302,20 @@ def _pump_action(
             logger.warning(f"Skipping {action_name}: no pump assigned to `{pump_device}`.")
             return 0.0
     if installation:
-        if pump_registry.read_pwm().get(installation.port) != installation.assignment:
-            raise exc.PWMError("Pump port assignment has changed. Check the unit configuration.")
+        try:
+            pump_registry.validate_ports(pump_registry.read_pwm(), [installation])
+        except ValueError as error:
+            raise exc.PWMError(str(error)) from error
         if calibration is None:
             calibration = _get_calibration(installation.id)
+    pump_label = f"pump `{installation.name}`" if installation else pump_device
     continuous_inflow = continuously and pump_device in ("media_pump", "alt_media_pump")
     max_fill_volume_ml = None
     if continuous_inflow:
         max_fill_volume_ml = get_pioreactor_model().reactor_max_fill_volume_ml
         if bioreactor.get_bioreactor_value(experiment, "current_volume_ml") >= max_fill_volume_ml:
             logger.warning(
-                f"Skipping continuous {pump_device} because the vial is already at the maximum safe volume."
+                f"Skipping continuous {pump_label} because the vial is already at the maximum safe volume."
             )
             return 0.0
 
@@ -318,6 +331,13 @@ def _pump_action(
             logger.error("seconds must be >= 0")
             raise ValueError("seconds must be >= 0")
 
+    # Select execution by HAT, not pump model. Legacy PWM YAML omits controller.
+    # Firmware-controlled ports must never be interpreted as Raspberry Pi GPIOs.
+    if hardware_version_info is None:
+        raise exc.HardwareNotFoundError("HAT not found")
+    if hardware_version_info[:2] > (1, 2) or get_pwm_controller() not in (None, "rpi_gpio"):
+        raise exc.HardwareError("Firmware-controlled pump execution is not implemented for this HAT.")
+
     try:
         pin = (
             get_pwm_to_pin_map()[cast(pt.PwmChannel, installation.port)]
@@ -330,12 +350,11 @@ def _pump_action(
 
     if calibration is None:
         calibration = _get_calibration(pump_device)
-    calibration_device = installation.id if installation else pump_device
 
     if is_default_calibration(calibration):
-        logger.debug(f"Using default calibration for {pump_device}.")
+        logger.debug(f"Using default calibration for {pump_label}.")
     else:
-        logger.debug(f"Using {pump_device} calibration `{calibration.calibration_name}`.")
+        logger.debug(f"Using {pump_label} calibration `{calibration.calibration_name}`.")
 
     with ExitStack() as stack:
         if cancel_event is None:
@@ -359,7 +378,11 @@ def _pump_action(
         assert mqtt_client is not None
 
         if (continuous_inflow or ml is not None) and is_default_calibration(calibration):
-            message = f"Active calibration not found. Run `pio calibrations run --device {calibration_device}` or use `pio calibrations set-active`."
+            message = (
+                f"Active calibration not found for {pump_label}. Calibrate it in Inventory."
+                if installation
+                else f"Active calibration not found. Run `pio calibrations run --device {pump_device}` or use `pio calibrations set-active`."
+            )
             logger.error(message)
             raise exc.CalibrationError(message)
         if ml is not None:
@@ -378,7 +401,7 @@ def _pump_action(
                 else _to_human_readable_action(None, duration, pump_device)
             )
         elif continuously:
-            logger.info(f"Running {pump_device} continuously.")
+            logger.info(f"Running {pump_label} continuously.")
 
         try:
             pump_instance = PWMPump(
@@ -391,7 +414,7 @@ def _pump_action(
                 cancel_events=(cancel_event,),
             )
         except exc.PWMLockedError as error:
-            raise exc.PWMLockedError(f"Cannot run {pump_device}: {error}") from error
+            raise exc.PWMLockedError(f"Cannot run {pump_label}: {error}") from error
 
         with pump_instance as pump:
             empty_dosing_event = structs.DosingEvent(
@@ -460,7 +483,7 @@ def _pump_action(
             moved_ml = estimated_volume(calibration, pump.elapsed, completed=pump.completed, requested_ml=ml)
             report_volume(moved_ml)
             if continuously or not pump.completed:
-                logger.info(f"Stopped {pump_device}{' early' if not continuously else ''}.")
+                logger.info(f"Stopped {pump_label}{' early' if not continuously else ''}.")
             return moved_ml
 
 

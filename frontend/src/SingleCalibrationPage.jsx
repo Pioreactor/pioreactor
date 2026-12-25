@@ -145,6 +145,7 @@ function calibrationToYaml(calibration, pioreactorUnit, calibrationName) {
     ...calibration,
   };
   delete yamlObj["is_active"];
+  delete yamlObj["device_label"];
 
   return yaml.dump(yamlObj, { schema: yaml.JSON_SCHEMA }).replace(/^(\s*)'y':/gm, '$1y:');
 }
@@ -420,7 +421,7 @@ function SingleCalibrationPage(props) {
             underline="hover"
             sx={{ fontWeight: 500 }}
           >
-            {device}
+            {calibration?.device_label ?? (loading ? "" : device)}
           </MuiLink>
         </Typography>
       </Box>
@@ -478,7 +479,7 @@ function SingleCalibrationPageCard({ pioreactorUnit, device, calibrationName, ca
       <Grid size={12} sx={{mb: 2}}>
         <Card>
           <CardContent sx={{p: 2}}>
-            <CalibrationChart calibrations={[calibration]} deviceName={device} unitsColorMap={unitsColorMap} highlightedModel={{pioreactorUnit: null, calbrationName: null}} title={`Calibration curve for ${calibrationName}`} />
+            <CalibrationChart calibrations={[calibration]} deviceName={calibration.device_label ?? device} unitsColorMap={unitsColorMap} highlightedModel={{pioreactorUnit: null, calbrationName: null}} title={`Calibration curve for ${calibrationName}`} />
 
               <Box sx={{px: 5, mt: 1}}>
                 <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 1 }}>
@@ -538,7 +539,7 @@ function SingleCalibrationPageCard({ pioreactorUnit, device, calibrationName, ca
                       </TableRow>
                       <TableRow>
                         <TableCell><strong>Device</strong></TableCell>
-                        <TableCell>{device}</TableCell>
+                        <TableCell>{calibration.device_label ?? device}</TableCell>
                       </TableRow>
                       <TableRow>
                         <TableCell><strong>Calibration type</strong></TableCell>

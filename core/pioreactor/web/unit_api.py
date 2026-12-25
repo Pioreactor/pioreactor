@@ -70,6 +70,7 @@ from pioreactor.models import get_registered_models
 from pioreactor.paths import get_dot_pioreactor_path
 from pioreactor.pubsub import create_client
 from pioreactor.pubsub import TARGET_UNIT_HEADER
+from pioreactor.pump_registry import device_label
 from pioreactor.structs import CalibrationBase
 from pioreactor.structs import subclass_union
 from pioreactor.unit_active import is_locally_active
@@ -647,8 +648,7 @@ def _normalize_task_error_message(message: str) -> str:
 def _format_protocol_text(value: str, device: str) -> str:
     if not value:
         return value
-    device_label = device.replace("_", " ")
-    return value.replace("{device}", device_label)
+    return value.replace("{device}", device)
 
 
 def _build_calibration_protocol_payloads() -> list[dict[str, Any]]:
@@ -661,6 +661,7 @@ def _build_calibration_protocol_payloads() -> list[dict[str, Any]]:
             if not hasattr(protocol, "step_registry"):
                 continue
             title = getattr(protocol, "title", "") or f"{protocol_name.replace('_', ' ').title()} calibration"
+            label = names.get(device, device.replace("_", " "))
             if device in names and protocol_name == "duration_based":
                 title = f"Calibrate pump {names[device]}"
             description = getattr(protocol, "description", "")
@@ -670,12 +671,13 @@ def _build_calibration_protocol_payloads() -> list[dict[str, Any]]:
                 {
                     "id": f"{device}_{protocol_name}",
                     "target_device": device,
+                    **({"device_label": label} if device in names else {}),
                     "protocol_name": protocol_name,
                     "priority": priority,
-                    "title": _format_protocol_text(title, device),
-                    "description": _format_protocol_text(description, device),
+                    "title": _format_protocol_text(title, label),
+                    "description": _format_protocol_text(description, label),
                     "requirements": [
-                        _format_protocol_text(requirement, device) for requirement in requirements
+                        _format_protocol_text(requirement, label) for requirement in requirements
                     ],
                 }
             )
@@ -814,10 +816,10 @@ def update_specific_config() -> ResponseReturnValue:
     try:
         body = decode_request_body(structs.CodePatch)
         code = _validate_ini_text(body.code)
-        from pioreactor.pump_registry import read_registry, validate_mirror
+        from pioreactor.pump_registry import read_registry, validate_ports
 
         merged = _render_merged_config_from_disk(specific_config_text=code)
-        validate_mirror(merged.get("PWM", {}), read_registry() or [])
+        validate_ports(merged.get("PWM", {}), read_registry() or [])
         code = restore_config(code, _get_unit_specific_config_path())
     except configparser.DuplicateSectionError as e:
         abort_with(400, f"Duplicate section [{e.section}] was found. Please fix and try again.")
@@ -1902,6 +1904,12 @@ def get_calibration_protocols() -> ResponseReturnValue:
     return attach_cache_control(jsonify(_build_calibration_protocol_payloads()), max_age=10)
 
 
+def _label_calibration(cal: dict, device: str) -> None:
+    label = device_label(device)
+    if label != device:
+        cal["device_label"] = label
+
+
 def _require_calibration_directory() -> Path:
     calibration_dir = CALIBRATION_PATH
 
@@ -2006,7 +2014,7 @@ def delete_calibration(device: str, calibration_name: str) -> ResponseReturnValu
     if not calibration_path.exists():
         abort_with(
             404,
-            description=f"Calibration '{calibration_name}' not found for device '{device}'.",
+            description=f"Calibration '{calibration_name}' not found for device '{device_label(device)}'.",
             cause="Calibration file is missing from disk.",
             remediation="List available calibrations for this device and retry.",
         )
@@ -2018,7 +2026,9 @@ def delete_calibration(device: str, calibration_name: str) -> ResponseReturnValu
                 cache.pop(device)
 
         response = jsonify(
-            {"msg": f"Calibration '{calibration_name}' for device '{device}' deleted successfully."}
+            {
+                "msg": f"Calibration '{calibration_name}' for device '{device_label(device)}' deleted successfully."
+            }
         )
         response.status_code = 200
         return response
@@ -2050,13 +2060,15 @@ def get_all_calibrations() -> ResponseReturnValue:
                     active_names[device] = cache.get(device)
                 cal["is_active"] = active_names[device] == cal["calibration_name"]
                 cal["pioreactor_unit"] = HOSTNAME
+                _label_calibration(cal, device)
                 if device in all_calibrations:
                     all_calibrations[device].append(cal)
                 else:
                     all_calibrations[device] = [cal]
             except Exception as e:
                 publish_to_error_log(
-                    f"Error reading {device} calibration `{file.stem}`: {e}", "get_all_calibrations"
+                    f"Error reading {device_label(device)} calibration `{file.stem}`: {e}",
+                    "get_all_calibrations",
                 )
 
     return attach_cache_control(jsonify(all_calibrations), max_age=10)
@@ -2077,10 +2089,11 @@ def get_all_active_calibrations() -> ResponseReturnValue:
                 cal = to_builtins(yaml_decode(cal_file_path.read_bytes(), type=AllCalibrations))
                 cal["is_active"] = True
                 cal["pioreactor_unit"] = HOSTNAME
+                _label_calibration(cal, device)
                 all_calibrations[device] = cal
             except Exception as e:
                 publish_to_error_log(
-                    f"Error reading {device} calibration `{cal_file_path.stem}`: {e}",
+                    f"Error reading {device_label(device)} calibration `{cal_file_path.stem}`: {e}",
                     "get_all_active_calibrations",
                 )
 
@@ -2403,10 +2416,12 @@ def get_calibrations_by_device(device: str) -> ResponseReturnValue:
                 cal = to_builtins(yaml_decode(file.read_bytes(), type=AllCalibrations))
                 cal["is_active"] = active_calibration_name == cal["calibration_name"]
                 cal["pioreactor_unit"] = HOSTNAME
+                _label_calibration(cal, device)
                 calibrations.append(cal)
             except Exception as e:
                 publish_to_error_log(
-                    f"Error reading {device} calibration `{file.stem}`: {e}", "get_calibrations_by_device"
+                    f"Error reading {device_label(device)} calibration `{file.stem}`: {e}",
+                    "get_calibrations_by_device",
                 )
 
     return attach_cache_control(jsonify(calibrations), max_age=10)
@@ -2422,7 +2437,7 @@ def get_calibration(device: str, calibration_name: str) -> ResponseReturnValue:
         abort_with(
             404,
             "Calibration file does not exist.",
-            cause=f"Calibration '{calibration_name}' missing for device '{device}'.",
+            cause=f"Calibration '{calibration_name}' missing for device '{device_label(device)}'.",
             remediation="List available calibrations for the device and retry.",
         )
 
@@ -2431,10 +2446,12 @@ def get_calibration(device: str, calibration_name: str) -> ResponseReturnValue:
             cal = to_builtins(yaml_decode(calibration_path.read_bytes(), type=AllCalibrations))
             cal["is_active"] = c.get(device) == cal["calibration_name"]
             cal["pioreactor_unit"] = HOSTNAME
+            _label_calibration(cal, device)
             return attach_cache_control(jsonify(cal), max_age=10)
         except Exception as e:
             publish_to_error_log(
-                f"Error reading {device} calibration `{calibration_path.stem}`: {e}", "get_calibration"
+                f"Error reading {device_label(device)} calibration `{calibration_path.stem}`: {e}",
+                "get_calibration",
             )
             abort_with(
                 500,
@@ -2503,7 +2520,7 @@ def set_active_calibration(device: str, calibration_name: str) -> ResponseReturn
     if not calibration_path.is_file():
         abort_with(
             404,
-            description=f"Calibration '{calibration_name}' not found for device '{device}'.",
+            description=f"Calibration '{calibration_name}' not found for device '{device_label(device)}'.",
             cause="Calibration file is missing from disk.",
             remediation="List available calibrations for this device and retry.",
         )

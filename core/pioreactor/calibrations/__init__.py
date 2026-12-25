@@ -66,8 +66,10 @@ def load_calibration(device: Device, calibration_name: str) -> structs.AnyCalibr
     target_file = CALIBRATION_PATH / valid_device / f"{valid_calibration_name}.yaml"
 
     if not target_file.is_file():
+        from pioreactor.pump_registry import device_label
+
         raise FileNotFoundError(
-            f"Calibration {calibration_name} was not found in {CALIBRATION_PATH / valid_device}"
+            f"Calibration {calibration_name} was not found for {device_label(valid_device)}"
         )
     elif target_file.stat().st_size == 0:
         raise FileNotFoundError(f"Calibration {calibration_name} is empty")

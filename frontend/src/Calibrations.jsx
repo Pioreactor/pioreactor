@@ -104,7 +104,8 @@ export function UploadCalibrationDialog({
         const devices = [...(devicesByUnit[0] || [])]
           .filter((name) => devicesByUnit.every((unitDevices) => unitDevices.has(name)))
           .sort();
-        if (!cancelled) setDeviceRegistry({ unit: selectedWorker, devices });
+        const labels = Object.fromEntries((registries[0] ?? []).map((p) => [p.target_device, p.device_label]));
+        if (!cancelled) setDeviceRegistry({ unit: selectedWorker, devices, labels });
       } catch (err) {
         if (!cancelled) setDeviceRegistry({ unit: selectedWorker, devices: [], error: err.message });
       }
@@ -262,7 +263,7 @@ export function UploadCalibrationDialog({
             >
               <MenuItem value="" disabled>{registryReady ? "Select a device" : "Loading devices..."}</MenuItem>
               {uploadDevices.map((name) => (
-                <MenuItem key={name} value={name}>{name}</MenuItem>
+                <MenuItem key={name} value={name}>{deviceRegistry.labels[name] ?? name}</MenuItem>
               ))}
             </Select>
           </FormControl>
@@ -491,6 +492,12 @@ function CalibrationData({ loading, rawData }) {
   }, [getCalibrationKey]);
 
 
+  const deviceLabels = Object.fromEntries(devices.map((key) => {
+    const rows = calibrationDataByDevice[key] ?? [];
+    const row = rows.find((cal) => cal.pioreactor_unit === selectedUnit) ?? rows[0];
+    return [key, row?.device_label ?? key];
+  }));
+  const selectedLabel = deviceLabels[selectedDevice] ?? "";
   const isDataComplete = rawData && rawData.status === 'succeeded';
 
   const filteredCalibrations = React.useMemo(() => {
@@ -566,6 +573,7 @@ function CalibrationData({ loading, rawData }) {
         selectedUnit={selectedUnit}
         onUnitChange={handleSelectUnitChange}
         devices={devices}
+        deviceLabels={deviceLabels}
         selectedDevice={selectedDevice}
         onDeviceChange={handleSelectDeviceChange}
         onlyActive={onlyActive}
@@ -575,9 +583,9 @@ function CalibrationData({ loading, rawData }) {
       <CalibrationChart
         highlightedModel={highlightedModel}
         calibrations={visibleCalibrations}
-        deviceName={selectedDevice}
+        deviceName={selectedLabel}
         unitsColorMap={unitsColorMap}
-        title={`Calibrations for ${selectedDevice}`}
+        title={`Calibrations for ${selectedLabel}`}
       />
 
       <TableContainer onCopy={copySelectedTableRowsAsTsv} sx={{ px: { xs: 0, sm: 5 }, my: 1 }}>
@@ -646,7 +654,7 @@ function CalibrationData({ loading, rawData }) {
                       // to={leaderHostname === unitName ? "/leader" : "/pioreactors/" + unitName}
                       />
                   </TableCell>
-                  <TableCell align="left" sx={{padding: "6px 0px"}}>{selectedDevice}</TableCell>
+                  <TableCell align="left" sx={{padding: "6px 0px"}}>{cal.device_label ?? selectedDevice}</TableCell>
                   <TableCell align="left" data-copy-value={calName} sx={{padding: "6px 0px"}}>
 
                       <Chip
