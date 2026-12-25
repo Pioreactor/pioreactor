@@ -39,6 +39,7 @@ import ListSubheader from '@mui/material/ListSubheader';
 import Button from "@mui/material/Button";
 import CloseIcon from '@mui/icons-material/Close';
 import ArrowBackIcon from '@mui/icons-material/ArrowBack';
+import ArrowForwardIcon from '@mui/icons-material/ArrowForward';
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 import FlareIcon from '@mui/icons-material/Flare';
 import ControlIcon from './components/ControlIcon';
@@ -85,7 +86,7 @@ import {
   runPioreactorJob,
   updatePublishedSettingValue,
 } from "./utils/jobs";
-import { experimentPathSegment } from "./utils/url";
+import { experimentPathSegment, inventoryPath } from "./utils/url";
 import {
   colors,
   disabledColor,
@@ -197,7 +198,7 @@ export function PastExperimentNotice({unit, experiment, assignedExperiment, sele
 }
 
 
-function PioreactorHeader({assignedExperiment, isActive, selectExperiment, modelDisplayName}) {
+function PioreactorHeader({unit, assignedExperiment, isActive, selectExperiment, modelDisplayName}) {
   const onExperimentClick = () => {
     selectExperiment(assignedExperiment);
   }
@@ -208,6 +209,11 @@ function PioreactorHeader({assignedExperiment, isActive, selectExperiment, model
         navigation={(
           <Button component={Link} to="/pioreactors">
             <ArrowBackIcon fontSize="small" sx={textIcon} /> Back to Pioreactors
+          </Button>
+        )}
+        actions={(
+          <Button component={Link} to={inventoryPath(unit)}>
+            System and hardware <ArrowForwardIcon fontSize="small" sx={textIcon} />
           </Button>
         )}
       />
@@ -2199,7 +2205,7 @@ function Pioreactor({title}) {
               md: 12,
               xs: 12
             }}>
-            <PioreactorHeader assignedExperiment={assignedExperiment} isActive={isActive} selectExperiment={selectExperiment} modelDisplayName={modelDetails.display_name} />
+            <PioreactorHeader unit={unit} assignedExperiment={assignedExperiment} isActive={isActive} selectExperiment={selectExperiment} modelDisplayName={modelDetails.display_name} />
             {isViewingPastExperiment &&
               <PastExperimentNotice
                 unit={unit}

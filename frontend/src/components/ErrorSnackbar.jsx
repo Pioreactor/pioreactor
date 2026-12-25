@@ -10,6 +10,7 @@ import { useExperiment } from '../providers/ExperimentContext';
 import { Box, Chip } from "@mui/material";
 import PioreactorIcon from "./PioreactorIcon";
 import PioreactorsIcon from "./PioreactorsIcon";
+import { logUnitPath } from "../utils/url";
 import LogMessage, { useClusterUnits } from "./LogMessage";
 import { splitTraceback } from "../utils/logMessage";
 
@@ -142,7 +143,7 @@ const LogAlertContent = React.forwardRef(function LogAlertContent({
             label={displayUnit}
             clickable
             component={RouterLink}
-            to={unit === "$broadcast" ? "/pioreactors" : `/pioreactors/${unit}`}
+            to={logUnitPath(unit, experiment)}
             {...(unit === "$broadcast" ? {} : { "data-pioreactor-unit": unit })}
           />
         </AlertTitle>

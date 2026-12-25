@@ -18,12 +18,13 @@ import TableRow from "@mui/material/TableRow";
 import TextField from "@mui/material/TextField";
 import { Link } from "react-router";
 import PioreactorIcon from "./PioreactorIcon";
+import { inventoryPath } from "../utils/url";
 import { checkTaskCallback, getSuccessfulUnitTaskResults } from "../utils/tasks";
 import DialogCloseButton from "./DialogCloseButton";
 
 dayjs.extend(utc);
 
-function ClusterClockDialog({open, onClose, leaderHostname}) {
+function ClusterClockDialog({open, onClose}) {
   const [clockData, setClockData] = React.useState(null);
   const [loading, setLoading] = React.useState(true);
   const [updatingClock, setUpdatingClock] = React.useState(false);
@@ -166,7 +167,8 @@ function ClusterClockDialog({open, onClose, leaderHostname}) {
                           label={unitName}
                           clickable
                           component={Link}
-                          to={leaderHostname === unitName ? "/leader" : "/pioreactors/" + unitName}
+                          onClick={onClose}
+                          to={inventoryPath(unitName)}
                         />
                       </TableCell>
                       <TableCell align="right" sx={{padding: "6px 0px"}}>{info?.clock_time_ms ? dayjs(info.clock_time_ms).format("MMM D, YYYY HH:mm:ss") : "No data received"}</TableCell>

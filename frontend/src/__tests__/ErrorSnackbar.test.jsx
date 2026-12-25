@@ -138,11 +138,22 @@ describe("ErrorSnackbar", () => {
     const firstCallOptions = mockEnqueueSnackbar.mock.calls[0][1];
     render(<MemoryRouter>{firstCallOptions.content("snackbar-1")}</MemoryRouter>);
 
+    expect(screen.getByRole("link", { name: "xr1" })).toHaveAttribute("href", "/inventory/xr1");
     expect(screen.getByRole("link", { name: "View system logs" })).toHaveAttribute(
       "href",
       "/system-logs/xr1",
     );
   });
+
+  test.each([["$experiment", "/inventory"], ["exp1", "/pioreactors"]])(
+    "links broadcast alerts for %s to the collection",
+    (experiment, href) => {
+      renderErrorSnackbar();
+      publishLog(mockSubscribeToTopic.mock.calls[0][1], {unit: "$broadcast", experiment, message: "Warning"});
+      render(<MemoryRouter>{mockEnqueueSnackbar.mock.calls[0][1].content("snackbar-1")}</MemoryRouter>);
+      expect(screen.getByRole("link", {name: "All Pioreactors"})).toHaveAttribute("href", href);
+    }
+  );
 
   test("updates repeated alerts from the same unit without replacing the snackbar", () => {
     const { unmount } = renderErrorSnackbar();

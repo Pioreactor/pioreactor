@@ -128,6 +128,14 @@ describe("Pioreactor page for a worker outside the selected experiment", () => {
     expect(lastCameraPanelProps().controlsDisabled).toBe(false);
   });
 
+  test("links to system and hardware even for an inactive, unassigned worker", async () => {
+    mockApi({ assignment: null, worker: { pioreactor_unit: "unit1", is_active: 0 } });
+    renderPage();
+
+    await screen.findByText(/isn't assigned to an experiment/);
+    expect(screen.getByRole("link", { name: "System and hardware" })).toHaveAttribute("href", "/inventory/unit1");
+  });
+
   test("still reports an unknown worker as an error", async () => {
     mockApi({ assignment: null, worker: null });
     renderPage();

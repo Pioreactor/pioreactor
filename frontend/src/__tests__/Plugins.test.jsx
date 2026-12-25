@@ -1,3 +1,4 @@
+import { SnackbarProvider } from "notistack";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
@@ -25,7 +26,7 @@ const Plugins = require("../Plugins").default;
 function renderPlugins() {
   return render(
     <MemoryRouter>
-      <Plugins title="Pioreactor ~ Plugins" />
+      <SnackbarProvider><Plugins title="Pioreactor ~ Plugins" /></SnackbarProvider>
     </MemoryRouter>,
   );
 }
@@ -130,7 +131,7 @@ describe("Plugins", () => {
     },
   );
 
-  test("lists plugins found on a mounted USB drive", async () => {
+  test("links overlapping USB installation results to their original units", async () => {
     usbStatus = {
       status: "mounted",
       active_mount: { mountpoint: "/media/pioreactor-usb/sda1", display_name: "MyDrive" },
@@ -144,5 +145,16 @@ describe("Plugins", () => {
 
     expect(await screen.findByText("my-plugin")).toBeVisible();
     expect(screen.queryByText(/No plugins found/)).not.toBeInTheDocument();
+    const user = userEvent.setup();
+    const firstInstall = Promise.withResolvers();
+    mockFetchTaskResult.mockReturnValueOnce(firstInstall.promise);
+    await user.click(screen.getByRole("button", {name: /install USB plugin/i}));
+    await user.click(screen.getByRole("combobox", {name: "Pioreactor"}));
+    await user.click(screen.getByRole("option", {name: "unit-2"}));
+    await user.click(screen.getByRole("button", {name: /install USB plugin/i}));
+    expect(await screen.findByRole("link", {name: "unit-2"})).toHaveAttribute("href", "/inventory/unit-2");
+
+    firstInstall.resolve({result: {"unit-1": true}});
+    expect(await screen.findByRole("link", {name: "unit-1"})).toHaveAttribute("href", "/inventory/unit-1");
   });
 });

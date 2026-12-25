@@ -1,5 +1,4 @@
 import { getIndicatorDotColor, getIndicatorLabel } from "./utils/unitStatus";
-import { downloadBlob } from "./utils/download";
 import useDocumentTitle from "./hooks/useDocumentTitle";
 import PageHeader from "./components/PageHeader";
 import { uiColors } from "./theme/colors";
@@ -20,81 +19,40 @@ import Typography from '@mui/material/Typography';
 import { useMQTT } from './providers/MQTTContext';
 import ManageInventoryMenu from './components/ManageInventoryMenu';
 import Box from '@mui/material/Box';
-import FormControlLabel from '@mui/material/FormControlLabel';
 import FormControl from '@mui/material/FormControl';
 import Button from '@mui/material/Button';
-import Switch from '@mui/material/Switch';
 import AddIcon from '@mui/icons-material/Add';
 import ErrorOutlineOutlinedIcon from '@mui/icons-material/ErrorOutlineOutlined';
-import FlareIcon from '@mui/icons-material/Flare';
+import IdentifyButton from "./components/IdentifyButton";
 import TextField from '@mui/material/TextField';
 import Tooltip from '@mui/material/Tooltip';
 import CheckIcon from '@mui/icons-material/Check';
 import Divider from '@mui/material/Divider';
 import RemoveCircleOutlineRoundedIcon from '@mui/icons-material/RemoveCircleOutlineRounded';
 import CircularProgress from '@mui/material/CircularProgress';
-import Backdrop from '@mui/material/Backdrop';
-import { useConfirm } from 'material-ui-confirm';
 import { useNavigate, Link } from 'react-router';
 import UnderlineSpan from "./components/UnderlineSpan";
 import PioreactorIcon from "./components/PioreactorIcon";
-import PioreactorIconWithModel from "./components/PioreactorIconWithModel";
+import ManageUnitMenu from "./components/ManageUnitMenu";
+import useAvailableModels from "./hooks/useAvailableModels";
+import WorkerModelSelect from "./components/WorkerModelSelect";
+import PioreactorIconWithModel, { modelBadgeContent } from "./components/PioreactorIconWithModel";
 import { getConfig } from "./utils/config";
 import { byUnit, compareNatural, sortNatural } from "./utils/naturalSort";
 import { lostRed, inactiveGrey, readyGreen } from "./utils/color";
 import PlayCircleOutlinedIcon from '@mui/icons-material/PlayCircleOutlined';
-import Snackbar from './components/Snackbar';
-import Menu from "@mui/material/Menu";
-import ListItemText from "@mui/material/ListItemText";
-import ArrowDropDownIcon from '@mui/icons-material/ArrowDropDown';
+import ArrowForwardIcon from '@mui/icons-material/ArrowForward';
 import Alert from '@mui/material/Alert';
 import RefreshIcon from '@mui/icons-material/Refresh';
-import SelfTestDialog from "./components/SelfTestDialog";
-import { checkTaskCallback, fetchTaskResult, getUnitTaskResult } from "./utils/tasks";
-import { experimentPathSegment } from "./utils/url";
-import { getJobDescriptor } from "./utils/jobs";
+import WorkerSelfTest from "./components/WorkerSelfTest";
+import { checkTaskCallback } from "./utils/tasks";
+import { experimentPathSegment, inventoryPath } from "./utils/url";
 
 
 
 import { useExperiment } from './providers/ExperimentContext';
 import DialogCloseButton from "./components/DialogCloseButton";
 import { textIcon } from "./theme";
-
-function useSelfTestJobDefinition() {
-  const [definition, setDefinition] = useState(null);
-
-  useEffect(() => {
-    let isActive = true;
-    getJobDescriptor("self_test")
-      .then((job) => {
-        if (!isActive) {
-          return;
-        }
-        setDefinition(job);
-      })
-      .catch(() => {});
-
-    return () => {
-      isActive = false;
-    };
-  }, []);
-
-  return definition;
-}
-
-function parsePayloadToType(payloadString, typeOfSetting) {
-  if (typeOfSetting === "numeric") {
-    return [null, ""].includes(payloadString) ? payloadString : parseFloat(payloadString);
-  }
-  if (typeOfSetting === "boolean") {
-    if ([null, ""].includes(payloadString)) {
-      return null;
-    }
-    return (["1", "true", "True", 1].includes(payloadString));
-  }
-  return payloadString;
-}
-
 
 function Header(props) {
   const leaderHostname = props.config?.["cluster.topology"]?.leader_hostname ?? null;
@@ -104,9 +62,14 @@ function Header(props) {
       title="Inventory"
       actions={(
         <>
+          {leaderHostname && props.showLeaderLink && (
+            <Button component={Link} to={inventoryPath(leaderHostname)}>
+              <ArrowForwardIcon fontSize="small" sx={textIcon} /> View leader
+            </Button>
+          )}
           <AddNewPioreactor setWorkers={props.setWorkers} availableModels={props.availableModels}/>
           <Divider orientation="vertical" flexItem variant="middle"/>
-          <ManageInventoryMenu showSyncClocks leaderHostname={leaderHostname}/>
+          <ManageInventoryMenu showSyncClocks/>
         </>
       )}
     />
@@ -407,101 +370,17 @@ function WorkerCard({
 }) {
   const unit = worker.pioreactor_unit
   const isLeader = (config['cluster.topology']?.leader_hostname === unit)
-  const [activeStatus, setActiveStatus] = React.useState(worker.is_active ? "active" : "inactive")
-  const [model, setModel] = React.useState([worker.model_name, worker.model_version])
-
-  const currentModelDetails =
-    availableModels.find(
-      ({model_name, model_version}) => model_name === model[0] && model_version === model[1]
-    );
-  const currentModelCapacity = currentModelDetails ? currentModelDetails.reactor_capacity_ml : "";
-  const modelBadgeContent = model[0]?.endsWith("XR") ? "XR" : currentModelCapacity;
-
+  const [isActive, setIsActive] = useState(Boolean(worker.is_active));
+  const [model, setModel] = useState(worker)
 
   const {client, subscribeToTopic, unsubscribeFromTopic} = useMQTT();
-  const selfTestDefinition = useSelfTestJobDefinition();
   const [state, setState] = React.useState(null)
   const [versions, setVersions] = React.useState({})
   const [ipv4, setIpv4] = React.useState(worker.ipv4_address || null)
   const [WLANaddress, setWLANaddress] = React.useState(null)
   const [ETHAddress, setETHAddress] = React.useState(null)
-  const [selfTestJob, setSelfTestJob] = React.useState(null)
   const { selectExperiment } = useExperiment();
   const navigate = useNavigate()
-  const [snackbarOpen, setSnackbarOpen] = useState(false);
-  const [snackbarMessage, setSnackbarMessage] = useState('');
-  const selfTestExperiment = "$experiment";
-
-
-  const isActive = () => {
-    return activeStatus === "active"
-  }
-
-  const handleSnackbarClose = (e, reason) => {
-    if (reason === 'clickaway') {
-      return;
-    }
-    setSnackbarOpen(false)
-  }
-  const showSnackbar = (message) => {
-    setSnackbarMessage(message);
-    setSnackbarOpen(true);
-  };
-
-  const selfTestSettingTypes = React.useMemo(() => {
-    if (!selfTestDefinition) {
-      return {};
-    }
-    return selfTestDefinition.published_settings.reduce((acc, field) => {
-      acc[field.key] = field.type;
-      return acc;
-    }, {});
-  }, [selfTestDefinition]);
-
-  React.useEffect(() => {
-    if (!selfTestDefinition) {
-      return;
-    }
-    const publishedSettings = {};
-    for (const field of selfTestDefinition.published_settings) {
-      publishedSettings[field.key] = {
-        value: field.default || null,
-        type: field.type,
-      };
-    }
-    setSelfTestJob({ state: null, publishedSettings });
-  }, [selfTestDefinition]);
-
-  const onSelfTestData = React.useCallback((topic, message, _packet) => {
-    if (!message || !topic) return;
-
-    const [job, setting] = topic.toString().split('/').slice(-2);
-    if (job !== "self_test") {
-      return;
-    }
-    if (setting === "$state") {
-      setSelfTestJob((prev) => (prev ? { ...prev, state: message.toString() } : prev));
-      return;
-    }
-    const payload = parsePayloadToType(message.toString(), selfTestSettingTypes[setting]);
-    setSelfTestJob((prev) => {
-      if (!prev) {
-        return prev;
-      }
-      const previousSetting = prev.publishedSettings[setting] || { type: selfTestSettingTypes[setting] };
-      return {
-        ...prev,
-        publishedSettings: {
-          ...prev.publishedSettings,
-          [setting]: {
-            ...previousSetting,
-            value: payload,
-          },
-        },
-      };
-    });
-  }, [selfTestSettingTypes]);
-
   const onMonitorData = (topic, message, _packet) => {
     if (!message || !topic) return;
 
@@ -533,45 +412,9 @@ function WorkerCard({
 
 
 
-  const handleModelChange = async (event) => {
-    const [modelName, modelVersion] = event.target.value.split(',');
-    const selectedModel = availableModels.find(
-      ({model_name, model_version}) => model_name === modelName && String(model_version) === String(modelVersion)
-    );
-    const displayName = selectedModel ? selectedModel.display_name : `${modelName}, v${modelVersion}`;
-    try {
-      const response = await fetch(`/api/workers/${unit}/model`, {
-        method: "PUT",
-        body: JSON.stringify({model_name: modelName, model_version: modelVersion}),
-        headers: {
-          'Accept': 'application/json',
-          'Content-Type': 'application/json'
-        }
-      });
-
-      if (!response.ok) {
-        let errorMessage = `HTTP ${response.status}`;
-        try {
-          const payload = await response.json();
-          if (payload?.error) {
-            errorMessage = payload.error;
-          }
-        } catch (_error) {
-          // use default HTTP status message
-        }
-        throw new Error(errorMessage);
-      }
-
-      setModel([modelName, modelVersion]);
-      showSnackbar(`Updated ${unit} to ${displayName}`);
-    } catch (error) {
-      showSnackbar(`Failed to update ${unit}: ${error.message}`);
-    }
-  }
-
   const indicatorDotColor = getIndicatorDotColor(state)
   const indicatorDotShadow = 2
-  const indicatorLabel = getIndicatorLabel(state, isActive())
+  const indicatorLabel = getIndicatorLabel(state, isActive)
 
 
   React.useEffect(() => {
@@ -585,54 +428,6 @@ function WorkerCard({
       unsubscribeFromTopic(topic, "WorkerCard");
     };
   }, [unit, client, subscribeToTopic, unsubscribeFromTopic]);
-
-  React.useEffect(() => {
-    if (!client || !selfTestDefinition) {
-      return undefined;
-    }
-    const baseTopic = `pioreactor/${unit}/${selfTestExperiment}/self_test`;
-    const topics = [
-      `${baseTopic}/$state`,
-      ...selfTestDefinition.published_settings.map((setting) => `${baseTopic}/${setting.key}`),
-    ];
-    subscribeToTopic(topics, onSelfTestData, "WorkerCard-self-test");
-    return () => {
-      unsubscribeFromTopic(topics, "WorkerCard-self-test");
-    };
-  }, [client, onSelfTestData, selfTestDefinition, subscribeToTopic, unsubscribeFromTopic, unit]);
-
-  const handleStatusChange = async (event) => {
-    const newStatus = event.target.checked ? "active" : "inactive";
-
-    try {
-      const response = await fetch(`/api/workers/${unit}/is_active`, {
-        method: "PUT",
-        body: JSON.stringify({is_active: Number(event.target.checked) }),
-        headers: {
-          'Accept': 'application/json',
-          'Content-Type': 'application/json'
-        }
-      });
-
-      if (!response.ok) {
-        let errorMessage = `HTTP ${response.status}`;
-        try {
-          const payload = await response.json();
-          if (payload?.error) {
-            errorMessage = payload.error;
-          }
-        } catch (_error) {
-          // use default HTTP status message
-        }
-        throw new Error(errorMessage);
-      }
-
-      setActiveStatus(newStatus);
-      showSnackbar(`Set ${unit} to ${newStatus}.`);
-    } catch (error) {
-      showSnackbar(`Failed to update ${unit}: ${error.message}`);
-    }
-  };
 
   const onExperimentClick = () => {
     selectExperiment(experimentAssigned)
@@ -656,121 +451,58 @@ function WorkerCard({
     return workerVersion;
   };
 
-  const standard = availableModels.filter(m => !(m.is_contrib) && !(m.is_legacy));
-  const contrib = availableModels.filter(m => (m.is_contrib));
-  const legacy = availableModels.filter(m => (m.is_legacy));
-  const modelValue = `${model[0]},${model[1]}`;
-  const hasSelectedModel = Boolean(model[0] && model[1]);
-  const hasAvailableModel = availableModels.some(
-    ({model_name, model_version}) => model_name === model[0] && String(model_version) === String(model[1])
-  );
-  const selectValue = hasAvailableModel ? modelValue : "";
-  const showModelError = !hasSelectedModel || (availableModels.length > 0 && !hasAvailableModel);
-  const selectedModelDisplayName = availableModels.find(
-    ({model_name, model_version}) => `${model_name},${model_version}` === selectValue
-  )?.display_name;
   return (
-    <>
     <Card sx={{ minWidth: 275 }}>
       <CardContent>
 
-        <Box sx={{display: "flex", justifyContent: "space-between"}}>
+        <Box sx={{display: "flex", alignItems: "center", flexWrap: "wrap"}}>
+          <PioreactorIconWithModel badgeContent={modelBadgeContent(model, availableModels)} color={isActive ? "inherit" : inactiveGrey} />
+          <Typography sx={{
+              fontSize: 20,
+              color: uiColors.text,
+              fontWeight: 500,
+              ...(isActive ? {} : { color: inactiveGrey }),
+            }}
+            gutterBottom>
 
-          <Box sx={{display: "flex", justifyContent: "left"}}>
-            <PioreactorIconWithModel badgeContent={modelBadgeContent} color={isActive() ? "inherit" : inactiveGrey} />
-            <Typography sx={{
-                fontSize: 20,
-                color: uiColors.text,
-                fontWeight: 500,
-                ...(isActive() ? {} : { color: inactiveGrey }),
-              }}
-              gutterBottom>
+            {unit}
 
-              {unit}
-
-            </Typography>
-            <Tooltip title={indicatorLabel} placement="right">
-              <div>
-                <div className="indicator-dot" style={{boxShadow: `0 0 ${indicatorDotShadow}px ${indicatorDotColor}, inset 0 0 12px  ${indicatorDotColor}`}}/>
-              </div>
-            </Tooltip>
-          </Box>
-
-          <div>
-          <FormControl component="fieldset">
-            <FormControlLabel
-              checked={isActive()}
-              control={<Switch color="primary" onChange={handleStatusChange}  size="small" />}
-              label={activeStatus ==="active" ? "Active" : "Inactive"}
-              labelPlacement="start"
-            />
-          </FormControl>
-          </div>
-
-
+          </Typography>
+          <Tooltip title={indicatorLabel} placement="right">
+            <div>
+              <div className="indicator-dot" style={{boxShadow: `0 0 ${indicatorDotShadow}px ${indicatorDotColor}, inset 0 0 12px  ${indicatorDotColor}`}}/>
+            </div>
+          </Tooltip>
+          <Button component={Link} to={inventoryPath(unit)} sx={{px: 1, py: 0, mb: 1, ml: "auto"}}>
+            <ArrowForwardIcon fontSize="small" sx={textIcon} /> System and hardware
+          </Button>
         </Box>
 
         <Box sx={{display: "flex", justifyContent: "left", ml: .5}}>
           {experimentAssigned ? (
             <>
-            <Typography variant="subtitle2" sx={{color: isActive() ? "inherit" : inactiveGrey}}> Assigned to <Chip icon=<PlayCircleOutlinedIcon/> disabled={!isActive()} size="small" label={experimentAssigned} component={Link} clickable onClick={onExperimentClick} data-experiment-name={experimentAssigned} /> </Typography>
+            <Typography variant="subtitle2" sx={{color: isActive ? "inherit" : inactiveGrey}}> Assigned to <Chip icon=<PlayCircleOutlinedIcon/> disabled={!isActive} size="small" label={experimentAssigned} component={Link} clickable onClick={onExperimentClick} data-experiment-name={experimentAssigned} /> </Typography>
             </>)
-          : <Typography variant="subtitle2" sx={{color: isActive() ? "inherit" : inactiveGrey}}> Unassigned </Typography>
+          : <Typography variant="subtitle2" sx={{color: isActive ? "inherit" : inactiveGrey}}> Unassigned </Typography>
         }
         </Box>
 
         <Divider sx={{m: "5px 0px"}}/>
 
         <Box component="table" sx={{borderCollapse: "separate", borderSpacing: "5px", fontSize: "0.90rem"}}>
-          <Box component="tbody" sx={{color: isActive() ? "inherit" : inactiveGrey}}>
+          <Box component="tbody" sx={{color: isActive ? "inherit" : inactiveGrey}}>
           <tr>
             <Box component="td" sx={{textAlign: "left", minWidth: "120px", color: ""}}>
                 Model
             </Box>
             <td >
-              <FormControl variant="standard" error={showModelError}>
-                <Select
-                  inputProps={{ "aria-label": "Model" }}
-                  variant="standard"
-                  value={selectValue}
-                  onChange={handleModelChange}
-                  label="Model"
-                  displayEmpty
-                  renderValue={() => selectedModelDisplayName || (
-                    <Box component="span" sx={{ display: "inline-flex", alignItems: "center", gap: 0.5, color: lostRed }}>
-                      <ErrorOutlineOutlinedIcon fontSize="small" />
-                      No model selected
-                    </Box>
-                  )}
-                  disableUnderline={true}
-                  sx={{
-                    "& .MuiSelect-standard": {
-                      color: isActive() ? "inherit" : inactiveGrey
-                    }
-                  }}
-                >
-
-                  {standard.length > 0 && <ListSubheader disableSticky>Latest</ListSubheader>}
-                  {standard.map(({ model_name, model_version, display_name }) => (
-                    <MenuItem key={`${model_name}-${model_version}`} value={`${model_name},${model_version}`}>
-                      {display_name}
-                    </MenuItem>
-                  ))}
-                  {contrib.length > 0 && <ListSubheader disableSticky>Custom</ListSubheader>}
-                  {contrib.map(({ model_name, model_version, display_name }) => (
-                    <MenuItem key={`${model_name}-${model_version}`} value={`${model_name},${model_version}`}>
-                      {display_name}
-                    </MenuItem>
-                  ))}
-                  {legacy.length > 0 && <ListSubheader disableSticky>Legacy</ListSubheader>}
-                  {legacy.map(({ model_name, model_version, display_name }) => (
-                    <MenuItem key={`${model_name}-${model_version}`} value={`${model_name},${model_version}`}>
-                      {display_name}
-                    </MenuItem>
-                  ))}
-
-                </Select>
-              </FormControl>
+              <WorkerModelSelect
+                unit={unit}
+                model={model}
+                models={availableModels}
+                onChange={setModel}
+                inactive={!isActive}
+              />
             </td>
           </tr>
           <tr>
@@ -819,16 +551,8 @@ function WorkerCard({
       </CardContent>
       <CardActions sx={{display: "flex", justifyContent: "space-between"}}>
         <Box>
-          <Blink unit={unit}/>
-          <SelfTestDialog
-            client={client}
-            disabled={!isActive()}
-            experiment={selfTestExperiment}
-            unit={unit}
-            label={null}
-            selfTestState={selfTestJob ? selfTestJob.state : null}
-            selfTestTests={selfTestJob}
-          />
+          <IdentifyButton unit={unit} />
+          <WorkerSelfTest unit={unit} disabled={!isActive} />
           <Unassign
             unit={unit}
             experimentAssigned={experimentAssigned}
@@ -836,36 +560,16 @@ function WorkerCard({
           />
         </Box>
         <Box>
-          <ManagePioreactorMenu unit={unit} isLeader={isLeader} showSnackbar={showSnackbar} />
+          <ManageUnitMenu
+            unit={unit}
+            isLeader={isLeader}
+            isActive={isActive}
+            onStatusChange={setIsActive}
+            showInventoryActions
+          />
         </Box>
       </CardActions>
     </Card>
-    <Snackbar
-      open={snackbarOpen}
-      onClose={handleSnackbarClose}
-      message={snackbarMessage}
-      autoHideDuration={2500}
-      key={"snackbar" + unit + "model"}
-    />
-    </>
-)}
-
-
-function Blink({unit}){
-
-  const [flashing, setFlashing] = useState(false)
-
-
-  const onClick = () => {
-    setFlashing(false)
-    requestAnimationFrame(() => setFlashing(true))
-    fetch(`/api/workers/${unit}/blink`, {method: "POST"})
-  }
-
-  return (
-    <Button className={flashing ? 'blinkled' : ''} onClick={onClick} onAnimationEnd={() => setFlashing(false)} color="primary">
-      <FlareIcon color="primary" fontSize="small" sx={textIcon}/> Identify
-    </Button>
 )}
 
 
@@ -977,7 +681,7 @@ function InventoryDisplay({
 
 function Inventory({title}) {
   const [workers, setWorkers] = useState([]);
-  const [availableModels, setAvailableModels] = useState([]);
+  const availableModels = useAvailableModels() ?? [];
   const [assignmentsByWorker, setAssignmentsByWorker] = useState({});
   const [config, setConfig] = useState({})
   const [isLoading, setIsLoading] = useState(true);
@@ -1013,21 +717,6 @@ function Inventory({title}) {
       }
     };
 
-    const fetchAvailableModels = async () => {
-      try {
-        const response = await fetch('/api/models');
-        if (!response.ok) {
-          throw new Error(response.statusText);
-        }
-        const data = await response.json();
-        if (isActive) {
-          setAvailableModels(data.models || []);
-        }
-      } catch (error) {
-        console.error('Error fetching models:', error);
-      }
-    };
-
     const fetchAssignments = async () => {
       try {
         const response = await fetch('/api/workers/assignments');
@@ -1052,7 +741,6 @@ function Inventory({title}) {
     };
 
     fetchWorkers();
-    fetchAvailableModels();
     fetchAssignments();
 
     return () => {
@@ -1076,7 +764,12 @@ function Inventory({title}) {
             md: 12,
             xs: 12
           }}>
-          <Header setWorkers={setWorkers} config={config} availableModels={availableModels}/>
+          <Header
+            setWorkers={setWorkers}
+            config={config}
+            availableModels={availableModels}
+            showLeaderLink={!isLoading && !workers.some(worker => worker.pioreactor_unit === config["cluster.topology"]?.leader_hostname)}
+          />
           <InventoryDisplay
             isLoading={isLoading}
             workers={workers}
@@ -1095,266 +788,5 @@ function Inventory({title}) {
 }
 
 
-function ManagePioreactorMenu({unit, isLeader, showSnackbar}){
-  const [anchorEl, setAnchorEl] = React.useState(null);
-  const open = Boolean(anchorEl);
-  const confirm = useConfirm();
-  const navigate = useNavigate();
-  const [isExporting, setIsExporting] = React.useState(false);
-  const [isImporting, setIsImporting] = React.useState(false);
-  const [isRepairing, setIsRepairing] = React.useState(false);
-
-  const handleClick = (event) => {
-    setAnchorEl(event.currentTarget);
-  };
-  const handleClose = () => {
-    setAnchorEl(null);
-  };
-
-  const handleReboot = () => {
-    confirm({
-      description: 'Rebooting this Pioreactor will halt all activity and make the Pioreactor inaccessible for a few minutes.',
-      title: `Reboot ${unit}?`,
-      confirmationText: "Confirm",
-      confirmationButtonProps: {color: "primary", variant: "contained"},
-      cancellationButtonProps: {color: "secondary"},
-    }).then(({ confirmed }) => {
-      if (!confirmed) return;
-      fetch(`/api/units/${unit}/system/reboot`, {method: "POST"})
-    }).catch(() => {});
-  };
-
-  const handleShutdown = () => {
-    confirm({
-      description: 'Shutting down this Pioreactor will halt all activity and require a power-cycle to bring it back up.',
-      title: `Shutdown ${unit}?`,
-      confirmationText: "Confirm",
-      confirmationButtonProps: {color: "primary", variant: "contained"},
-      cancellationButtonProps: {color: "secondary"},
-    }).then(({ confirmed }) => {
-      if (!confirmed) return;
-      fetch(`/api/units/${unit}/system/shutdown`, {method: "POST"})
-    }).catch(() => {});
-  };
-
-  const handleRepair = async () => {
-    let dialogResult;
-    try {
-      dialogResult = await confirm({
-        description: `Repair file permissions on ${unit} and run a system status check. This does not reboot the Pioreactor or stop running jobs.`,
-        title: `Repair system on ${unit}?`,
-        confirmationText: "Repair system",
-        confirmationButtonProps: {color: "primary", variant: "contained"},
-        cancellationButtonProps: {color: "secondary"},
-      });
-    } catch (_) {
-      return;
-    }
-
-    if (!dialogResult.confirmed) {
-      return;
-    }
-
-    handleClose();
-    setIsRepairing(true);
-    try {
-      const payload = await fetchTaskResult(`/api/units/${unit}/system/repair`, {
-        fetchOptions: {method: "POST"},
-        maxRetries: 300,
-        delayMs: 200,
-      });
-      const repairResult = getUnitTaskResult(payload, unit, `Repair failed on ${unit}.`);
-      if (repairResult?.success) {
-        showSnackbar(`Repair completed on ${unit}.`);
-      } else {
-        showSnackbar(`Repair completed with warnings on ${unit}. Check system logs for details.`);
-        console.warn("Repair system result:", repairResult);
-      }
-    } catch (err) {
-      console.error('Repair failed:', err);
-      showSnackbar(`Repair failed on ${unit}. Please try again.`);
-    } finally {
-      setIsRepairing(false);
-    }
-  };
-
-  const handleExport = async () => {
-    let dialogResult;
-    try {
-      dialogResult = await confirm({
-        description: 'Export an archive containing this Pioreactor\'s DOT_PIOREACTOR data, including configuration, calibration, estimator, plugin, and other unit data, so you can back up or migrate it.',
-        title: `Export system archive from ${unit}?`,
-        confirmationText: "Export",
-        confirmationButtonProps: {color: "primary", variant: "contained"},
-        cancellationButtonProps: {color: "secondary"},
-      });
-    } catch (_) {
-      return;
-    }
-
-    if (!dialogResult.confirmed) {
-      return;
-    }
-
-    handleClose();
-    setIsExporting(true);
-    try {
-      const response = await fetch(`/api/units/${unit}/zipped_dot_pioreactor`);
-      if (!response.ok) {
-        throw new Error(`HTTP error! Status: ${response.status}`);
-      }
-      const blob = await response.blob();
-      downloadBlob(blob, `${unit}_dot_pioreactor.zip`);
-    } catch (err) {
-      console.error('Export failed:', err);
-      if (showSnackbar) {
-        showSnackbar('Export failed. Please try again.');
-      }
-    } finally {
-      setIsExporting(false);
-    }
-  };
-
-  const handleImport = async (event) => {
-    const file = event.target.files && event.target.files[0];
-    if (!file) {
-      return;
-    }
-
-    const formData = new FormData();
-    formData.append('archive', file);
-
-    setIsImporting(true);
-    try {
-      const response = await fetch(`/api/units/${unit}/import_zipped_dot_pioreactor`, {
-        method: 'POST',
-        body: formData,
-      });
-
-      if (!response.ok) {
-        let errorMessage = `Import failed with status ${response.status}`;
-        try {
-          const error = await response.json();
-          if (error && error.error) {
-            errorMessage = error.error;
-          }
-        } catch (_) {
-        }
-        showSnackbar(`${errorMessage}`);
-        return;
-      }
-      showSnackbar(`Import succeeded. The Pioreactor ${unit} will reboot now.`);
-    } catch (err) {
-      console.error('Import failed:', err);
-      showSnackbar('Import failed. Please try again.');
-    } finally {
-      setIsImporting(false);
-      event.target.value = null;
-    }
-  };
-
-  const handleImportClick = async () => {
-    let dialogResult;
-    try {
-      dialogResult = await confirm({
-        description: <><p>Import a previously exported system archive and overwrite this Pioreactor's DOT_PIOREACTOR data (including configuration, calibration, estimator, plugin, and other unit data). The Pioreactor will reboot after the import.</p><p>The name of the Pioreactor you exported from and the name of this Pioreactor must be identical.</p><Alert severity="warning">This will overwrite the existing DOT_PIOREACTOR data on {unit}.</Alert></>,
-        title: `Import a system archive into ${unit}?`,
-        confirmationText: "Select system archive file",
-        confirmationButtonProps: {color: "primary", variant: "contained"},
-        cancellationButtonProps: {color: "secondary"},
-      });
-    } catch (_) {
-      return;
-    }
-
-    if (!dialogResult.confirmed) {
-      return;
-    }
-
-    handleClose();
-    const fileInput = document.getElementById(`import-dot-pioreactor-${unit}`);
-    if (fileInput) {
-      fileInput.click();
-    }
-  };
-
-  const handleRemove = () => {
-    confirm({
-      description: 'Removing this Pioreactor will unassign it from any experiments, halt all activity running, remove shared configuration, and reboot. No experiment data is removed, and unit-local calibration and estimator artifacts remain on the worker.',
-      title: `Remove ${unit} from inventory?`,
-      confirmationText: "Confirm",
-      confirmationButtonProps: {color: "primary", variant: "contained"},
-      cancellationButtonProps: {color: "secondary"},
-    }).then(({ confirmed }) => {
-      if (!confirmed) return;
-      fetch(`/api/workers/${unit}`, {method: "DELETE"})
-      .then((response) => {
-        if (response.ok){
-           navigate(0)
-        }
-      })
-    }).catch(() => {});
-  };
-
-  return (
-    <div>
-      <Button
-        aria-controls={open ? 'manage-pioreactor-menu' : undefined}
-        aria-haspopup="true"
-        aria-expanded={open ? 'true' : undefined}
-        onClick={handleClick}
-      >
-        Manage<ArrowDropDownIcon/>
-      </Button>
-      <Menu
-        id="manage-pioreactor-menu"
-        anchorEl={anchorEl}
-        open={open}
-        onClose={handleClose}
-        slotProps={{
-          list: {
-            'aria-labelledby': 'manage-pioreactor-button',
-          },
-        }}
-      >
-        <MenuItem onClick={handleReboot}>
-          <ListItemText>Reboot</ListItemText>
-        </MenuItem>
-        <MenuItem onClick={handleShutdown}>
-          <ListItemText>Shutdown</ListItemText>
-        </MenuItem>
-        <Divider/>
-        <MenuItem onClick={handleRepair}>
-          <ListItemText>Repair system</ListItemText>
-        </MenuItem>
-        <MenuItem onClick={handleExport}>
-          <ListItemText>Export system archive</ListItemText>
-        </MenuItem>
-        <MenuItem onClick={handleImportClick}>
-          <ListItemText>Import system archive</ListItemText>
-        </MenuItem>
-        <Divider/>
-        <MenuItem onClick={handleRemove} disabled={isLeader} sx={{ color: 'secondary.main' }}>
-          <ListItemText>Remove</ListItemText>
-        </MenuItem>
-      </Menu>
-      <Box
-        component="input"
-        id={`import-dot-pioreactor-${unit}`}
-        type="file"
-        accept="application/zip"
-        sx={{display: 'none'}}
-        onChange={handleImport}
-      />
-      <Backdrop
-        sx={{ color: '#fff', zIndex: (theme) => theme.zIndex.modal + 1 }}
-        open={isExporting || isImporting || isRepairing}
-      >
-        <CircularProgress color="inherit" />
-      </Backdrop>
-    </div>
-  );
-}
-
-export { AddNewPioreactor, Blink, WorkerCard };
+export { AddNewPioreactor, WorkerCard };
 export default Inventory;

@@ -2,6 +2,14 @@ import { uiColors } from "../theme/colors";
 import { Badge } from "@mui/material";
 import PioreactorIcon from "./PioreactorIcon"; // Adjust the import path as needed
 
+export function modelBadgeContent(model, models) {
+  if (!model) return null;
+  if (model.model_name?.endsWith("XR")) return "XR";
+  return models?.find(item =>
+    item.model_name === model.model_name && String(item.model_version) === String(model.model_version)
+  )?.reactor_capacity_ml ?? null;
+}
+
 const PioreactorIconWithModel = ({ badgeContent, color }) => {
 
   return (

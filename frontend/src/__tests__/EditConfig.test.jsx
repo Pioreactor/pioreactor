@@ -123,6 +123,7 @@ describe("EditConfig downloads", () => {
     await userEvent.click(screen.getByRole("combobox", { name: "Config:" }));
     await userEvent.click(await screen.findByRole("option", { name: "unit1 unit config" }));
     await waitFor(() => expect(editor).toHaveValue("unit config"));
+    expect(screen.getByRole("link", {name: "System and hardware"})).toHaveAttribute("href", "/inventory/unit1");
     await userEvent.type(editor, " edited");
 
     await act(async () => {

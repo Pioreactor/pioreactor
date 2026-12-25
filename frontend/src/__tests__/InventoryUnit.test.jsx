@@ -1,0 +1,317 @@
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { TextDecoder, TextEncoder } from "util";
+import { EventEmitter } from "events";
+
+global.TextEncoder = TextEncoder;
+global.TextDecoder = TextDecoder;
+
+const mockMQTT = {client: new EventEmitter(), subscribeToTopic: jest.fn(), unsubscribeFromTopic: jest.fn()};
+jest.mock("../providers/MQTTContext", () => ({
+  useMQTT: () => mockMQTT,
+}));
+
+jest.mock("material-ui-confirm", () => ({
+  useConfirm: () => jest.fn(() => Promise.resolve({ confirmed: true, reason: "confirm" })),
+}));
+
+jest.mock("../components/LogTableByUnit", () => ({unit}) => <div>Logs for {unit}</div>);
+
+jest.mock("../utils/download", () => ({downloadBlob: jest.fn()}));
+const {downloadBlob} = require("../utils/download");
+const {MemoryRouter, Routes, Route, useLocation} = require("react-router");
+const InventoryUnit = require("../InventoryUnit").default;
+
+function Location() {
+  const {pathname, search, hash} = useLocation();
+  return <span>{pathname}{search}{hash}</span>;
+}
+
+function renderPage(path) {
+  const config = {"cluster.topology": {leader_hostname: "leader"}};
+  const page = <InventoryUnit config={config}/>;
+  render(
+    <MemoryRouter initialEntries={[path]}>
+      <Location/>
+      <Routes>
+        <Route path="/leader" element={page}/>
+        <Route path="/inventory/:pioreactorUnit" element={page}/>
+      </Routes>
+    </MemoryRouter>
+  );
+}
+
+function response(value) {
+  return {ok: true, json: async () => value};
+}
+
+function setupLeader(workers) {
+  global.fetch = jest.fn(async url => {
+    if (url === "/api/workers") return response(workers);
+    if (url === "/api/models") return response({models});
+    if (url === "/api/jobs/descriptors") return response([]);
+    if (url === "/unit_api/system/path/") return response({dirs: [], files: ["leader.ini"]});
+    if (url === "/unit_api/system/ipv4") return response({ipv4_address: "192.168.1.5"});
+    if (url === "/unit_api/long_running_jobs/running") return response([]);
+    if (url === "/unit_api/system/web_server/status") return response({state: "ready"});
+    return response({});
+  });
+  renderPage("/leader?source=test#usb-card");
+}
+
+test("shows the model selector when the leader is also a worker", async () => {
+  setupLeader([{pioreactor_unit: "leader", is_active: 1, ...models[0]}]);
+  expect(await screen.findByRole("combobox", {name: "Model"})).toHaveTextContent("Pioreactor 40ml v1.5");
+  expect(screen.getByRole("heading", {level: 1})).toHaveTextContent("40");
+  fireEvent.click(screen.getByRole("button", {name: "Manage"}));
+  expect(await screen.findByRole("menuitem", {name: "Set inactive"})).toBeInTheDocument();
+});
+
+test("redirects the leader shortcut and preserves USB deep links", async () => {
+  setupLeader([]);
+  expect(await screen.findByText("192.168.1.5")).toBeInTheDocument();
+  expect(screen.getByText("/inventory/leader?source=test#usb-card")).toBeInTheDocument();
+  expect(screen.queryByText("Manage inventory")).toBeNull();
+  expect(screen.queryByText("Model and hardware")).toBeNull();
+  expect(screen.queryByRole("button", {name: "Self-test"})).toBeNull();
+  fireEvent.click(screen.getByRole("button", {name: "Identify"}));
+  expect(global.fetch).toHaveBeenCalledWith("/api/workers/leader/blink", {method: "POST"});
+  expect(screen.getByText("USB drive")).toBeInTheDocument();
+  expect(await screen.findByRole("link", {name: "leader.ini"})).toHaveAttribute("href", "/unit_api/system/path/leader.ini");
+  expect(await screen.findByText("mqtt_to_db_streaming")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", {name: "Manage"}));
+  expect(await screen.findByRole("menuitem", {name: "Reboot"})).toBeInTheDocument();
+  expect(screen.getByRole("menuitem", {name: "Edit configuration"})).toHaveAttribute("href", "/config/leader");
+  expect(screen.getByRole("menuitem", {name: "Manage plugins"})).toHaveAttribute("href", "/plugins/leader");
+  expect(screen.queryByRole("menuitem", {name: "View calibrations"})).toBeNull();
+  expect(screen.queryByRole("menuitem", {name: /Set (in)?active/})).toBeNull();
+});
+
+const models = [
+  {model_name: "pioreactor_40ml", model_version: "1.5", display_name: "Pioreactor 40ml v1.5", reactor_capacity_ml: 40},
+  {model_name: "custom", model_version: "2.0", display_name: "Custom reactor", reactor_capacity_ml: 25, is_contrib: true},
+];
+
+function setupWorker(camera = response({detection_status: "detected"})) {
+  global.fetch = jest.fn(async url => {
+    if (url === "/api/workers") return response([{pioreactor_unit: "worker1", is_active: 1, ...models[0]}]);
+    if (url === "/api/models") return response({models});
+    if (url === "/api/jobs/descriptors") return response([]);
+    if (url === "/api/workers/worker1/camera/experiments/%24experiment/status") return camera;
+    if (url === "/api/workers/worker1/is_active") return response({status: "success"});
+    if (url === "/api/workers/worker1/model") return response({status: "success"});
+    if (url === "/api/units/worker1/system/path/") return response({dirs: ["a #", "restricted"], files: []});
+    if (url === "/api/units/worker1/system/path/a%20%23") return response({dirs: [], files: ["test?%.txt"]});
+    if (url === "/api/units/worker1/system/path/restricted") return {ok: false, status: 403};
+    if (url === "/api/units/worker1/zipped_dot_pioreactor") return {ok: true, blob: async () => new Blob()};
+    if (url === "/api/units/worker1/import_zipped_dot_pioreactor") return {ok: true, status: 202};
+    if (url.startsWith("/api/units/worker1/")) return response({result_url_path: "/task" + url});
+    let value = {total_bytes: 100, available_bytes: 50};
+    if (url.endsWith("/ipv4")) value = {ipv4_address: "192.168.1.6"};
+    if (url.endsWith("/running")) value = [{job_name: "monitor", experiment: "$experiment"}];
+    return response({status: "succeeded", result: {worker1: {ok: true, value}}});
+  });
+  renderPage("/inventory/worker1");
+}
+
+test("links system and hardware shortcuts to the selected worker", async () => {
+  setupWorker();
+  fireEvent.click(await screen.findByRole("button", {name: "Manage"}));
+  expect(await screen.findByRole("menuitem", {name: "Edit configuration"})).toHaveAttribute("href", "/config/worker1");
+  expect(screen.getByRole("menuitem", {name: "Manage plugins"})).toHaveAttribute("href", "/plugins/worker1");
+  expect(screen.getByRole("menuitem", {name: "View calibrations"})).toHaveAttribute("href", "/calibrations/worker1");
+});
+
+test("shows HAT details from the selected unit’s monitor and clears unavailable values", async () => {
+  mockMQTT.subscribeToTopic.mockClear();
+  setupWorker();
+  await screen.findByText("HAT version");
+  const [, onMonitor] = mockMQTT.subscribeToTopic.mock.calls.find(
+    ([topic]) => topic === "pioreactor/worker1/$experiment/monitor/+",
+  );
+  const topic = "pioreactor/worker1/$experiment/monitor/versions";
+  const serial = "073e1eb4-89ec-4afa-bf8a-c0b4ada1d511";
+  act(() => onMonitor(topic, JSON.stringify({hat: "1.3", firmware: "0.6", hat_serial: serial})));
+  expect(screen.getByText("1.3")).toBeInTheDocument();
+  expect(screen.getByText("0.6")).toBeInTheDocument();
+  expect(screen.getByText(serial)).toBeInTheDocument();
+
+  const missing = "00000000-0000-0000-0000-000000000000";
+  act(() => onMonitor(topic, JSON.stringify({hat: "", firmware: "", hat_serial: missing})));
+  expect(screen.queryByText(missing)).toBeNull();
+  expect(screen.queryByText(serial)).toBeNull();
+});
+
+test.each([
+  [response({detection_status: "detected"}), "Detected"],
+  [response({detection_status: "detected", mock: true}), "Simulated"],
+])("shows a camera when detected or simulated", async (camera, label) => {
+  setupWorker(camera);
+  expect(await screen.findByText(label)).toBeInTheDocument();
+  expect(screen.getByText("Camera")).toBeInTheDocument();
+  expect(screen.queryByText("View snapshots")).toBeNull();
+  expect(screen.queryByText("Precision temperature sensor")).toBeNull();
+  expect(screen.queryByText("OLED display")).toBeNull();
+});
+
+test.each([
+  response({detection_status: "configured_camera_not_detected"}),
+  response({detection_status: "unknown"}),
+  {...response({error: "Offline"}), ok: false},
+])("hides Accessories without a camera or self-test results", async camera => {
+  setupWorker(camera);
+  await screen.findByRole("combobox", {name: "Model"});
+  expect(screen.queryByText("Camera")).toBeNull();
+  expect(screen.queryByRole("heading", {name: "Accessories"})).toBeNull();
+});
+
+test("shows only retained accessory results for this worker and removes cleared results", async () => {
+  mockMQTT.subscribeToTopic.mockClear();
+  setupWorker(response({detection_status: "unknown"}));
+  await screen.findByRole("combobox", {name: "Model"});
+  const sensor = "pioreactor/worker1/$experiment/self_test/test_mlx90632_is_present";
+  const oled = "pioreactor/worker1/$experiment/self_test/test_oled_display_is_present";
+  const [topics, publish] = mockMQTT.subscribeToTopic.mock.calls.find(
+    ([topics]) => Array.isArray(topics) && topics.includes(sensor),
+  );
+  expect(topics).toContain(oled);
+  act(() => publish(sensor, "1"));
+  expect(screen.getByText("Precision temperature sensor")).toBeInTheDocument();
+  expect(screen.getByText("Passed")).toBeInTheDocument();
+  expect(screen.queryByText("OLED display")).toBeNull();
+  act(() => publish(oled, "0"));
+  expect(screen.getByText("OLED display")).toBeInTheDocument();
+  expect(screen.getByText("Failed")).toBeInTheDocument();
+  expect(screen.queryByText("Camera")).toBeNull();
+  act(() => publish(sensor, ""));
+  expect(screen.queryByText("Precision temperature sensor")).toBeNull();
+  expect(screen.getByText("Failed")).toBeInTheDocument();
+  act(() => mockMQTT.client.emit("connect"));
+  expect(screen.queryByText("Accessories")).toBeNull();
+  act(() => publish(oled, "1"));
+  expect(screen.getByText("Passed")).toBeInTheDocument();
+  act(() => publish(oled, ""));
+  expect(screen.queryByText("Accessories")).toBeNull();
+});
+
+test("shows one loading indicator per pending card", async () => {
+  global.fetch = jest.fn(url => url === "/api/workers"
+    ? Promise.resolve(response([{pioreactor_unit: "worker1"}]))
+    : new Promise(() => {}));
+  renderPage("/inventory/worker1");
+  await screen.findByRole("progressbar", {name: "Loading models"});
+  expect(screen.getAllByRole("progressbar").map(bar => bar.getAttribute("aria-label")).sort()).toEqual([
+    "Loading USB drives",
+    "Loading directory",
+    "Loading long-running jobs",
+    "Loading models",
+    "Loading system space",
+  ]);
+});
+
+test("identifies the selected worker and opens its self-test dialog", async () => {
+  setupWorker();
+  fireEvent.click(await screen.findByRole("button", {name: "Identify"}));
+  expect(global.fetch).toHaveBeenCalledWith("/api/workers/worker1/blink", {method: "POST"});
+  fireEvent.click(screen.getByRole("button", {name: "Self-test"}));
+  expect(await screen.findByRole("dialog")).toHaveTextContent("worker1");
+  expect(global.fetch).toHaveBeenCalledWith(
+    "/api/workers/worker1/camera/experiments/%24experiment/status",
+    expect.objectContaining({signal: expect.any(AbortSignal)}),
+  );
+});
+
+test("changes worker status from Manage in either direction", async () => {
+  setupWorker();
+  for (const [label, value] of [["Set inactive", 0], ["Set active", 1]]) {
+    const selfTest = await screen.findByRole("button", {name: "Self-test"});
+    await waitFor(() => expect(selfTest.disabled).toBe(Boolean(value)));
+    fireEvent.click(await screen.findByRole("button", {name: "Manage"}));
+    fireEvent.click(await screen.findByRole("menuitem", {name: label}));
+    await waitFor(() => expect(global.fetch).toHaveBeenCalledWith("/api/workers/worker1/is_active", expect.objectContaining({
+      method: "PUT",
+      body: JSON.stringify({is_active: value}),
+    })));
+  }
+});
+
+test("changes the model for the selected worker", async () => {
+  setupWorker();
+  expect(await screen.findByRole("heading", {name: "Model and hardware"})).toBeInTheDocument();
+  const model = await screen.findByRole("combobox", {name: "Model"});
+  expect(model).toHaveTextContent("Pioreactor 40ml v1.5");
+  fireEvent.mouseDown(model);
+  fireEvent.click(await screen.findByRole("option", {name: "Custom reactor"}));
+  await waitFor(() => expect(model).toHaveTextContent("Custom reactor"));
+  expect(screen.getByRole("heading", {level: 1})).toHaveTextContent("25");
+  expect(global.fetch).toHaveBeenCalledWith("/api/workers/worker1/model", expect.objectContaining({
+    method: "PUT",
+    body: JSON.stringify({model_name: "custom", model_version: "2.0"}),
+  }));
+});
+
+test("keeps the previous model when a model change fails", async () => {
+  setupWorker();
+  const model = await screen.findByRole("combobox", {name: "Model"});
+  fireEvent.mouseDown(model);
+  global.fetch.mockResolvedValueOnce({ok: false, json: async () => ({error: "Stop activities first."})});
+  fireEvent.click(await screen.findByRole("option", {name: "Custom reactor"}));
+  await waitFor(() => expect(model).toHaveTextContent("Pioreactor 40ml v1.5"));
+});
+
+test("browses worker directories and clears stale files when access is denied", async () => {
+  setupWorker();
+  fireEvent.click(await screen.findByText("a #"));
+  expect(await screen.findByRole("link", {name: "test?%.txt"})).toHaveAttribute(
+    "href", "/api/units/worker1/system/path/a%20%23/test%3F%25.txt",
+  );
+  fireEvent.click(screen.getByText("Parent directory"));
+  fireEvent.click(await screen.findByText("restricted"));
+  expect(await screen.findByRole("alert")).toHaveTextContent("File access denied on worker1");
+  expect(screen.queryByText("test?%.txt")).toBeNull();
+  expect(screen.queryByText("Directory is empty.")).toBeNull();
+});
+
+test("exports and imports archives on the selected worker", async () => {
+  setupWorker();
+  fireEvent.click(await screen.findByText("Export system archive"));
+  await waitFor(() => expect(downloadBlob).toHaveBeenCalledWith(expect.any(Blob), "worker1_dot_pioreactor.zip"));
+  const alert = jest.spyOn(window, "alert").mockImplementation(() => {});
+  const input = document.querySelector('input[type="file"]');
+  const select = jest.spyOn(input, "click");
+  fireEvent.click(screen.getByText("Import system archive"));
+  await waitFor(() => expect(select).toHaveBeenCalled());
+  const archive = new File(["data"], "worker1.zip", {type: "application/zip"});
+  fireEvent.change(input, {target: {files: [archive]}});
+  await waitFor(() => expect(alert).toHaveBeenCalledWith(expect.stringContaining("Import queued on worker1")));
+  const [, options] = global.fetch.mock.calls.find(([url]) => url === "/api/units/worker1/import_zipped_dot_pioreactor");
+  expect(options.method).toBe("POST");
+  expect(options.body.get("archive")).toBe(archive);
+  alert.mockRestore();
+});
+
+test("reads and restarts jobs only on the selected worker", async () => {
+  setupWorker();
+  expect(await screen.findByText("192.168.1.6")).toBeInTheDocument();
+  expect(screen.getByText("Logs for worker1")).toBeInTheDocument();
+  expect(screen.getByRole("link", {name: "Back to inventory"})).toHaveAttribute("href", "/inventory");
+  expect(await screen.findByText("Disk")).toBeInTheDocument();
+  expect(screen.getByText("Memory")).toBeInTheDocument();
+  fireEvent.click(await screen.findByLabelText("More actions for monitor"));
+  fireEvent.click(await screen.findByText("Restart"));
+  await waitFor(() => expect(global.fetch).toHaveBeenCalledWith(
+    "/api/units/worker1/jobs/stop/job_name/monitor/experiments/%24experiment", {method: "POST"},
+  ));
+  expect(screen.queryByText("mqtt_to_db_streaming")).toBeNull();
+  expect(screen.queryByText("web server and queue")).toBeNull();
+  expect(await screen.findByText("No USB drives detected.")).toBeInTheDocument();
+  expect(global.fetch).toHaveBeenCalledWith("/api/units/worker1/usb", {});
+  expect(screen.getByText("System file browser")).toBeInTheDocument();
+  expect(global.fetch.mock.calls.some(([url]) => url.startsWith("/unit_api/"))).toBe(false);
+});
+
+test("does not mount controls for an unknown or broadcast target", async () => {
+  global.fetch = jest.fn(async () => response([{pioreactor_unit: "worker1"}]));
+  renderPage("/inventory/$broadcast");
+  expect(await screen.findByRole("alert")).toHaveTextContent("Could not find");
+  expect(global.fetch).toHaveBeenCalledTimes(1);
+});

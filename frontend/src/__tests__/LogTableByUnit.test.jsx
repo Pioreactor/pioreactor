@@ -52,6 +52,21 @@ describe("LogTableByUnit", () => {
     jest.clearAllMocks();
   });
 
+  test.each([["$experiment", "/inventory/unit1"], ["exp1", "/pioreactors/unit1"]])(
+    "links paginated log rows for %s to the corresponding unit page",
+    async (experiment, href) => {
+      useMQTT.mockReturnValue({client: null});
+      const log = {timestamp: "2026-03-20T17:14:00Z", pioreactor_unit: "unit1", level: "INFO", task: "app", message: "Ready"};
+      global.fetch = jest.fn(async () => ({ok: true, json: async () => [log]}));
+      render(
+        <MemoryRouter>
+          <PaginatedLogsTable pioreactorUnit="unit1" experiment={experiment} logLevel="INFO" />
+        </MemoryRouter>
+      );
+      expect(await screen.findByRole("link", {name: "unit1"})).toHaveAttribute("href", href);
+    }
+  );
+
   test("subscribes to live debug log topics when level is debug", async () => {
     const subscribeToTopic = jest.fn();
     const unsubscribeFromTopic = jest.fn();

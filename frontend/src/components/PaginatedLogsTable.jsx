@@ -22,7 +22,7 @@ import TableRow from '@mui/material/TableRow';
 import Chip from '@mui/material/Chip';
 import PioreactorIcon from "./PioreactorIcon"
 import { Link } from 'react-router';
-import { experimentPathSegment } from "../utils/url";
+import { experimentPathSegment, logUnitPath } from "../utils/url";
 import LogMessage, { useClusterUnits } from "./LogMessage";
 
 // Activate the UTC plugin
@@ -86,7 +86,7 @@ const LogRow = memo(function LogRow({ log, unitLabel, experiment, clusterUnits }
           label={unitLabel ? `${unitLabel} / ${unit}` : unit}
           clickable
           component={Link}
-          to={"/pioreactors/" + unit}
+          to={logUnitPath(unit, experiment)}
           data-pioreactor-unit={unit}
           sx={HIGHLIGHTABLE_CHIP_SX}
         />

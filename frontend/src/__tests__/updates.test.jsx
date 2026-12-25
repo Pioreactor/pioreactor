@@ -1,3 +1,5 @@
+import { MemoryRouter } from "react-router";
+import { SnackbarProvider } from "notistack";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
@@ -292,7 +294,11 @@ describe("Updates page", () => {
     });
 
     try {
-      render(<Updates title="Pioreactor ~ Updates" />);
+      render(
+        <MemoryRouter>
+          <SnackbarProvider><Updates title="Pioreactor ~ Updates" /></SnackbarProvider>
+        </MemoryRouter>
+      );
 
       await user.click(screen.getByRole("button", { name: /update from zip file/i }));
       const dropTarget = await screen.findByText(/drop a/i);
@@ -332,6 +338,7 @@ describe("Updates page", () => {
         ),
       );
       await waitFor(() => expect(screen.queryByText(/drop a/i)).not.toBeInTheDocument());
+      expect(await screen.findByRole("link", {name: "All Pioreactors"})).toHaveAttribute("href", "/inventory");
     } finally {
       global.XMLHttpRequest = originalXMLHttpRequest;
     }
@@ -431,7 +438,7 @@ describe("Updates page", () => {
       ),
     );
     expect(onClose).toHaveBeenCalledTimes(1);
-    expect(onSuccess).toHaveBeenCalledTimes(1);
+    expect(onSuccess).toHaveBeenCalledWith("$broadcast");
   });
 
   test("shows internet update failures and re-enables the update button", async () => {

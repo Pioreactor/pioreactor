@@ -26,11 +26,12 @@ jest.mock("material-ui-confirm", () => ({
 }));
 
 jest.mock("react-router", () => ({
-  Link: ({ children, to: _to, ...props }) => <a {...props}>{children}</a>,
+  Link: ({ children, to, ...props }) => <a href={to} {...props}>{children}</a>,
   useNavigate: () => jest.fn(),
 }));
 
-const { AddNewPioreactor, Blink, WorkerCard, default: Inventory } = require("../Inventory");
+const IdentifyButton = require("../components/IdentifyButton").default;
+const { AddNewPioreactor, WorkerCard, default: Inventory } = require("../Inventory");
 const { resetDescriptorCaches } = require("../utils/jobs");
 
 const modelsResponse = {
@@ -185,6 +186,13 @@ describe("Inventory bootstrap", () => {
     expect(requestedUrls.filter((url) => url === "/api/workers/assignments")).toHaveLength(1);
     expect(requestedUrls.some((url) => /\/api\/workers\/[^/]+\/experiment$/.test(url))).toBe(false);
     expect(mockSubscribeToTopic).not.toHaveBeenCalled();
+  });
+
+  test("links to each worker and the dedicated leader", async () => {
+    render(<Inventory title="Inventory" />);
+    const links = await screen.findAllByRole("link", {name: "System and hardware"});
+    expect(links.map(link => link.getAttribute("href"))).toEqual(["/inventory/unit1", "/inventory/unit2"]);
+    expect(screen.getByRole("link", {name: "View leader"})).toHaveAttribute("href", "/inventory/leader");
   });
 
   test.each([
@@ -347,6 +355,30 @@ describe("WorkerCard", () => {
     mockSubscribeToTopic.mockReset();
   });
 
+  test.each([
+    [true, "Set inactive", 0, "Set active"],
+    [false, "Set active", 1, "Set inactive"],
+  ])("changes active status from Manage when is_active is %s", async (active, action, value, nextAction) => {
+    render(
+      <WorkerCard
+        worker={{pioreactor_unit: "unit1", is_active: active, model_name: "pioreactor_40ml", model_version: "1.5"}}
+        config={{}}
+        availableModels={modelsResponse.models}
+      />,
+    );
+
+    expect(screen.queryByRole("switch")).toBeNull();
+    fireEvent.click(screen.getByRole("button", {name: "Manage"}));
+    global.fetch.mockResolvedValueOnce({ok: true});
+    fireEvent.click(await screen.findByRole("menuitem", {name: action}));
+    fireEvent.click(await screen.findByRole("button", {name: "Manage"}));
+    expect(await screen.findByRole("menuitem", {name: nextAction})).toBeInTheDocument();
+    expect(global.fetch).toHaveBeenCalledWith("/api/workers/unit1/is_active", expect.objectContaining({
+      method: "PUT",
+      body: JSON.stringify({is_active: value}),
+    }));
+  });
+
   test("renders backend-provided IPv4 before MQTT data arrives", async () => {
     render(
       <WorkerCard
@@ -447,7 +479,7 @@ describe("WorkerCard", () => {
   });
 });
 
-describe("Blink", () => {
+describe("IdentifyButton", () => {
   let animationFrameCallback;
   let originalRequestAnimationFrame;
 
@@ -466,7 +498,7 @@ describe("Blink", () => {
   });
 
   test("restarts the feedback animation after every completed blink", () => {
-    render(<Blink unit="unit1" />);
+    render(<IdentifyButton unit="unit1" />);
     const button = screen.getByRole("button", { name: /identify/i });
 
     fireEvent.click(button);

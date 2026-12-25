@@ -202,7 +202,7 @@ function CalibrationCoverage(props) {
                         data-pioreactor-unit={unit}
                         clickable
                         component={Link}
-                        to={`/pioreactors/${unit}`}
+                        to={`/calibrations/${encodeURIComponent(unit)}`}
                         sx={HIGHLIGHTABLE_CHIP_SX}
                       />
                     </TableCell>

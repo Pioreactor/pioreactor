@@ -35,6 +35,7 @@
  - **Add Pioreactors** no longer lists units that already belong to another cluster on the same network. Units that are offline or on older software are still listed.
    - `GET /unit_api/health` now also returns `leader_hostname`, and `has_workers`, which is `true` on a leader with other Pioreactors in its cluster.
  - Added local experiment history for leader-capable workers with the MQTT bridge enabled. They keep their last confirmed assignment through disconnections and reboots. After leaving the cluster with `pio cluster leave`, you can use **Export Data** on the standalone Pioreactor to download its own readings with elapsed experiment times.
+ - Added a **System and hardware** page in **Inventory** for the leader and each worker. Check system status, browse files, and review logs for any unit. On workers, you can also change the model, check connected accessories, and run a self-test.
 
 #### Bug fixes
 

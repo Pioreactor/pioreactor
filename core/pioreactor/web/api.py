@@ -63,6 +63,7 @@ from pioreactor.pubsub import post_into_unit
 from pioreactor.pubsub import publish
 from pioreactor.pubsub import put_into_unit
 from pioreactor.pubsub import QOS
+from pioreactor.pubsub import TARGET_UNIT_HEADER
 from pioreactor.release_archive import ReleaseArchiveVerificationError
 from pioreactor.release_archive import verify_release_archive
 from pioreactor.structs import CalibrationBase
@@ -1030,16 +1031,42 @@ def get_zipped_camera_stills_for_worker_experiment(
             remediation="Specify a concrete pioreactor_unit in the URL.",
         )
 
+    return stream_unit_response(
+        registered_worker_or_abort(pioreactor_unit),
+        f"/unit_api/camera/experiments/{quote(experiment, safe="")}/stills.zip",
+        error_message=f"Downloading camera stills failed on {pioreactor_unit}.",
+        default_content_type="application/zip",
+    )
+
+
+@api_bp.get("/units/<pioreactor_unit>/system/path/", defaults={"req_path": ""})
+@api_bp.get("/units/<pioreactor_unit>/system/path/<path:req_path>")
+def get_unit_system_path(pioreactor_unit: str, req_path: str) -> Response:
+    # Keep the forwarded URL under system/path even if an intermediary normalizes dot segments.
+    if ".." in req_path.split("/"):
+        abort_with(400, "Use a path relative to the Pioreactor directory.")
+
+    return stream_unit_response(
+        registered_unit_or_abort(pioreactor_unit),
+        f"/unit_api/system/path/{quote(req_path)}",
+        error_message=f"Could not read files on {pioreactor_unit}.",
+        default_content_type="text/plain",
+    )
+
+
+def stream_unit_response(
+    pioreactor_unit: str, worker_endpoint: str, *, error_message: str, default_content_type: str
+) -> Response:
     response_stack = ExitStack()
     error_response: MureqResponse | None = None
 
     try:
-        worker_address = resolve_registered_worker_address(pioreactor_unit)
-        worker_endpoint = f"/unit_api/camera/experiments/{quote(experiment, safe="")}/stills.zip"
+        worker_address = resolve_to_address(pioreactor_unit)
         worker_response = response_stack.enter_context(
             yield_response(
                 "GET",
                 create_webserver_path(worker_address, worker_endpoint),
+                headers={TARGET_UNIT_HEADER: pioreactor_unit},
                 timeout=60,
             )
         )
@@ -1055,29 +1082,29 @@ def get_zipped_camera_stills_for_worker_experiment(
         response_stack.close()
         abort_with_worker_error(
             error_response,
-            f"Downloading camera stills failed on {pioreactor_unit}.",
+            error_message,
         )
     except Exception:
         response_stack.close()
         raise
 
-    def stream_worker_archive() -> t.Iterator[bytes]:
+    def stream_unit_content() -> t.Iterator[bytes]:
         try:
             while chunk := worker_response.read(64 * 1024):
                 yield chunk
         finally:
             response_stack.close()
 
-    response_headers = {
-        "Content-Disposition": worker_response.headers.get("Content-Disposition", "attachment"),
-    }
+    response_headers = {"X-Content-Type-Options": "nosniff"}
+    if disposition := worker_response.headers.get("Content-Disposition"):
+        response_headers["Content-Disposition"] = disposition
     if content_length := worker_response.headers.get("Content-Length"):
         response_headers["Content-Length"] = content_length
 
     streaming_response = Response(
-        stream_worker_archive(),
+        stream_unit_content(),
         status=worker_response.status,
-        content_type=worker_response.headers.get("Content-Type", "application/zip"),
+        content_type=worker_response.headers.get("Content-Type", default_content_type),
         headers=response_headers,
     )
     streaming_response.call_on_close(response_stack.close)
@@ -1407,6 +1434,18 @@ def update_bioreactor_on_unit(pioreactor_unit: str, experiment: str) -> DelayedR
         )
 
     return create_task_response(task)
+
+
+@api_bp.get("/units/<pioreactor_unit>/system/<any(ipv4,disk_space,memory):metric>")
+def get_unit_system_metric(pioreactor_unit: str, metric: str) -> DelayedResponseReturnValue:
+    return create_task_response(multicast_to_unit("GET", pioreactor_unit, f"/unit_api/system/{metric}"))
+
+
+@api_bp.get("/units/<pioreactor_unit>/long_running_jobs/running")
+def get_unit_long_running_jobs(pioreactor_unit: str) -> DelayedResponseReturnValue:
+    return create_task_response(
+        multicast_to_unit("GET", pioreactor_unit, "/unit_api/long_running_jobs/running")
+    )
 
 
 @api_bp.route("/units/<pioreactor_unit>/system/reboot", methods=["POST"])

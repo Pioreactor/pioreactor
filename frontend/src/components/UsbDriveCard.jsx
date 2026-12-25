@@ -6,7 +6,7 @@ import Button from "@mui/material/Button";
 import Card from "@mui/material/Card";
 import CardActions from "@mui/material/CardActions";
 import CardContent from "@mui/material/CardContent";
-import CircularProgress from "@mui/material/CircularProgress";
+import Divider from "@mui/material/Divider";
 import Table from "@mui/material/Table";
 import TableBody from "@mui/material/TableBody";
 import TableCell from "@mui/material/TableCell";
@@ -17,6 +17,7 @@ import Typography from "@mui/material/Typography";
 import RefreshIcon from "@mui/icons-material/Refresh";
 import UsbIcon from "@mui/icons-material/Usb";
 
+import LoadingState from "./LoadingState";
 import Snackbar from "./Snackbar";
 import { assertUnitTaskResultSucceeded, fetchTaskResult, getUnitTaskResult } from "../utils/tasks";
 
@@ -239,11 +240,7 @@ export default function UsbDriveCard({unit}) {
           </Box>
         </Typography>
 
-        {isLoading && (
-          <Box sx={{textAlign: "center", mt: 2}}>
-            <CircularProgress size={33}/>
-          </Box>
-        )}
+        {isLoading && <LoadingState label="Loading USB drives" />}
 
         {!isLoading && error && (
           <Alert severity="error" sx={{mt: 2}}>{error}</Alert>
@@ -302,6 +299,7 @@ export default function UsbDriveCard({unit}) {
             )}
           </React.Fragment>
         )}
+        <Divider sx={{my: "5px"}} />
       </CardContent>
 
       <CardActions sx={{display: "flex", justifyContent: "flex-end"}}>
@@ -309,7 +307,7 @@ export default function UsbDriveCard({unit}) {
           size="small"
           onClick={refreshUsbStatus}
           disabled={isBusy || isLoading}
-          loading={isRefreshing}
+          loading={isRefreshing && !isLoading}
           loadingPosition="start"
           startIcon={<RefreshIcon fontSize="small" />}
         >

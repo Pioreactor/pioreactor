@@ -13,6 +13,7 @@ import EstimatorIcon from "./EstimatorIcon";
 import PluginIcon from "./PluginIcon";
 import { useExperiment } from "../providers/ExperimentContext";
 import { parseLogMessage, splitTraceback } from "../utils/logMessage";
+import { logUnitPath } from "../utils/url";
 import { textIcon } from "../theme";
 
 const ENTITY_ICONS = {
@@ -47,9 +48,9 @@ let clusterUnitsPromise = null;
 
 function fetchClusterUnits() {
   if (clusterUnitsPromise === null) {
-    clusterUnitsPromise = fetch("/api/workers")
+    clusterUnitsPromise = fetch("/api/units")
       .then((response) => response.json())
-      .then((workers) => new Set(workers.map((worker) => worker.pioreactor_unit)))
+      .then((units) => new Set(units.map((unit) => unit.pioreactor_unit)))
       .catch(() => {
         clusterUnitsPromise = null;
         return new Set();
@@ -77,7 +78,7 @@ export function useClusterUnits() {
   return units;
 }
 
-function EntityChip({ type, label, unit, device }) {
+function EntityChip({ type, label, unit, device, experiment }) {
   const { allExperiments, selectExperiment } = useExperiment() ?? {};
   const Icon = ENTITY_ICONS[type];
   const dataProps = {
@@ -96,7 +97,7 @@ function EntityChip({ type, label, unit, device }) {
         label={label}
         clickable
         component={Link}
-        to={`/pioreactors/${label}`}
+        to={logUnitPath(label, experiment)}
         sx={{ ...INLINE_CHIP_SX, maxWidth: "none" }}
         {...dataProps}
       />
@@ -172,7 +173,7 @@ function MessageSegments({ text, units, experiment, unit }) {
         </Box>
       );
     }
-    return <EntityChip key={index} type={segment.type} label={segment.text} unit={unit} device={segment.device} />;
+    return <EntityChip key={index} type={segment.type} label={segment.text} unit={unit} device={segment.device} experiment={experiment} />;
   });
 }
 

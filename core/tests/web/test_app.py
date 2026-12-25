@@ -3,6 +3,7 @@ import gzip
 import json
 import sqlite3
 import zipfile
+from contextlib import nullcontext
 from datetime import datetime
 from datetime import UTC
 from email.message import Message
@@ -42,6 +43,21 @@ def assignment_sync(monkeypatch: MonkeyPatch) -> Mock:
     sync = Mock(s=tasks.request_unit_task.s)
     monkeypatch.setattr(tasks, "request_unit_task", sync)
     return sync
+
+
+@pytest.mark.parametrize(
+    "path", ["system/ipv4", "system/disk_space", "system/memory", "long_running_jobs/running"]
+)
+def test_inventory_reads_target_one_registered_unit(
+    client: FlaskClient, monkeypatch: MonkeyPatch, path: str
+) -> None:
+    multicast = Mock(return_value=Mock(id="task-id"))
+    monkeypatch.setattr("pioreactor.web.api.tasks.multicast", multicast)
+
+    assert client.get(f"/api/units/unit1/{path}").status_code == 202
+    assert client.get(f"/api/units/$broadcast/{path}").status_code == 400
+    assert client.get(f"/api/units/unknown/{path}").status_code == 400
+    multicast.assert_called_once_with("GET", f"/unit_api/{path}", ["unit1"])
 
 
 def test_process_delayed_json_response_accepts_created_status() -> None:
@@ -3570,6 +3586,41 @@ def test_rename_camera_still_proxy_forwards_to_worker(client, monkeypatch: Monke
     assert captured["endpoint"] == "/unit_api/camera/experiments/experiment%20a/stills/image%201.jpg"
     assert captured["path"] == "/unit_api/camera/experiments/experiment%20a/stills/image%201.jpg"
     assert captured["body"] == structs.RenameCameraStillRequest(new_image_id="inoculation")
+
+
+@pytest.mark.parametrize(
+    "path,content_type,body",
+    [
+        ("", "application/json", b'{"dirs":["test"],"files":[]}'),
+        ("test/a%20%23%3F%25.txt", "text/plain", b"worker file"),
+    ],
+)
+def test_unit_system_path_streams_selected_unit(
+    client: FlaskClient, monkeypatch: MonkeyPatch, path: str, content_type: str, body: bytes
+) -> None:
+    upstream = Mock(status=200, headers={"Content-Type": content_type}, read=BytesIO(body).read)
+    stream = Mock(return_value=nullcontext(upstream))
+    monkeypatch.setattr("pioreactor.web.api.yield_response", stream)
+    monkeypatch.setattr("pioreactor.web.api.resolve_to_address", lambda unit: f"{unit}.local")
+
+    response = client.get(f"/api/units/unit1/system/path/{path}")
+    assert response.is_streamed
+    assert response.data == body
+    assert response.content_type == content_type
+    assert stream.call_args.args[1].endswith(f"/unit_api/system/path/{path}")
+    assert stream.call_args.kwargs["headers"]["X-Pioreactor-Target"] == "unit1"
+
+
+@pytest.mark.parametrize(
+    "path", ["unknown/system/path/", "$broadcast/system/path/", "unit1/system/path/%2E%2E/config"]
+)
+def test_unit_system_path_rejects_invalid_targets(
+    client: FlaskClient, monkeypatch: MonkeyPatch, path: str
+) -> None:
+    stream = Mock()
+    monkeypatch.setattr("pioreactor.web.api.yield_response", stream)
+    assert client.get(f"/api/units/{path}").status_code == 400
+    stream.assert_not_called()
 
 
 def test_zipped_camera_stills_proxy_preserves_zip_content_type(client, monkeypatch: MonkeyPatch) -> None:

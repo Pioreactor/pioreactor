@@ -43,6 +43,7 @@ import PlayCircleOutlinedIcon from '@mui/icons-material/PlayCircleOutlined';
 import ExperimentsIcon from './ExperimentsIcon';
 import ListAltOutlinedIcon from '@mui/icons-material/ListAltOutlined';
 import whiteLogo from '../assets/white_colour.png';
+import { inventoryPath } from "../utils/url";
 import { disconnectedGrey } from '../utils/color';
 import DialogCloseButton from "./DialogCloseButton";
 
@@ -242,7 +243,8 @@ const SelectableMenuItem = ({experiment, availableExperiments, selectExperiment}
 
 
 
-export default function SideNavAndHeader() {
+export default function SideNavAndHeader({leaderHostname}) {
+  const leaderPath = leaderHostname ? inventoryPath(leaderHostname) : "/leader";
   const location = useLocation()
 
   const [mobileOpen, setMobileOpen] = React.useState(false);
@@ -522,8 +524,8 @@ export default function SideNavAndHeader() {
 
                 >
                   <MenuItem
-                    component={<Link to="/leader" className="link" />}
-                    active={isSelected("/leader")}
+                    component={<Link to={leaderPath} className="link" />}
+                    active={location.pathname === leaderPath || location.pathname === "/leader"}
                     icon={<SubdirectoryArrowRightIcon  sx={{fontSize: "23px"}}/>}
                     >
                     Leader
@@ -643,7 +645,7 @@ export default function SideNavAndHeader() {
                   </Button>
                 }
                 {shouldShowDiskSpaceWarning(diskSpace) &&
-                  <Button color="inherit" component={Link} to={{pathname: "/leader"}}>
+                  <Button color="inherit" component={Link} to={{pathname: leaderPath}}>
                     <div
                       className="indicator-dot"
                       style={{
@@ -655,7 +657,7 @@ export default function SideNavAndHeader() {
                 }
 
                 {shouldShowUsbNavStatus(usbStatus) &&
-                  <Button color="inherit" component={Link} to={{pathname: "/leader", hash: "#usb-card"}}>
+                  <Button color="inherit" component={Link} to={{pathname: leaderPath, hash: "#usb-card"}}>
                     <div
                       aria-label={getUsbNavLabel(usbStatus)}
                       className="indicator-dot"

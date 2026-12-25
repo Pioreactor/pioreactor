@@ -42,7 +42,7 @@ const Updates = React.lazy(() => import("./Updates"));
 const Plugins = React.lazy(() => import("./Plugins"));
 const Profiles = React.lazy(() => import("./Profiles").then((module) => ({ default: module.Profiles })));
 const Inventory = React.lazy(() => import("./Inventory"));
-const Leader = React.lazy(() => import("./Leader"));
+const InventoryUnit = React.lazy(() => import("./InventoryUnit"));
 const Logs = React.lazy(() => import("./Logs"));
 const SystemLogs = React.lazy(() => import("./SystemLogs"));
 const Experiments = React.lazy(() => import("./Experiments"));
@@ -98,10 +98,10 @@ function App() {
 }
 
 function MainSite() {
-  const [config, setConfig] = React.useState({})
+  const [config, setConfig] = React.useState(null)
 
   React.useEffect(() => {
-    getConfig(setConfig);
+    getConfig(setConfig).finally(() => setConfig(current => current ?? {}));
   }, [])
 
 
@@ -109,7 +109,7 @@ function MainSite() {
     <Box sx={{display: 'flex'}}>
       <ErrorBoundary>
         <ExperimentProvider>
-          <SideNavAndHeader />
+          <SideNavAndHeader leaderHostname={config?.["cluster.topology"]?.leader_hostname} />
           <Box component="main" sx={{flexGrow: 1, minWidth: 0, paddingTop: { xs: 14, sm: 9 }, paddingLeft: theme.spacing(4), paddingRight: theme.spacing(4)}}>
             <div className="pageContainer">
               <MQTTProvider name="global" config={config}>
@@ -127,7 +127,7 @@ function MainSite() {
                     <Route path="/experiment-profiles/:profileFilename/edit" element={<EditExperimentProfile title="Pioreactor ~ Edit experiment profile"/>}/>
                     <Route path="/config" element={<EditConfig title="Pioreactor ~ Configuration"/>}/>
                     <Route path="/config/:pioreactorUnit/" element={<EditConfig title="Pioreactor ~ Configuration"/>}/>
-                    <Route path="/leader" element={<Leader title="Pioreactor ~ Leader" config={config}/>}/>
+                    <Route path="/leader" element={<InventoryUnit config={config}/>}/>
                     <Route path="/calibrations" element={<Calibrations title="Pioreactor ~ Calibrations"/>}/>
                     <Route path="/calibration-coverage" element={<CalibrationCoverage title="Pioreactor ~ Calibration Coverage"/>}/>
                     <Route path="/calibrations/:pioreactorUnit/" element={<Calibrations title="Pioreactor ~ Calibrations"/>}/>
@@ -145,6 +145,7 @@ function MainSite() {
                     <Route path="/cameras" element={<Cameras title="Pioreactor ~ Cameras"/>}/>
                     <Route path="/cameras/:pioreactorUnit" element={<CameraStills title="Pioreactor ~ Camera snapshots"/>}/>
                     <Route path="/updates" element={<Updates title="Pioreactor ~ Updates"/>}/>
+                    <Route path="/inventory/:pioreactorUnit" element={<InventoryUnit config={config}/>}/>
                     <Route path="/inventory" element={<Inventory title="Pioreactor ~ Inventory"/>}/>
                     <Route path="/logs" element={<Logs title="Pioreactor ~ Experiment logs"/>}/>
                     <Route path="/logs/:pioreactorUnit" element={<Logs title="Pioreactor ~ Experiment logs"/>}/>

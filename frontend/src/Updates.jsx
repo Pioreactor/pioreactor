@@ -10,6 +10,7 @@ import CardContent from '@mui/material/CardContent';
 import Button from '@mui/material/Button';
 import Box from '@mui/material/Box';
 import {Typography} from '@mui/material';
+import InventoryTargetLink from "./components/InventoryTargetLink";
 import Snackbar from './components/Snackbar';
 import Link from '@mui/material/Link';
 import UpdateIcon from '@mui/icons-material/Update';
@@ -271,7 +272,7 @@ function UploadArchiveAndConfirm(props) {
     }
 
     handleClose();
-    props.onSuccess()
+    props.onSuccess(selectedUnits)
   }
 
 
@@ -395,7 +396,7 @@ export function UpdateFromInternetAndConfirm(props) {
       }
 
       handleClose();
-      props.onSuccess()
+      props.onSuccess(unitsToUpdate)
       return { error: null, units: unitsToUpdate };
     } catch (error) {
       console.error(error);
@@ -502,7 +503,7 @@ function UpdateFromUsbAndConfirm(props) {
       }
 
       handleClose();
-      props.onSuccess()
+      props.onSuccess(selectedUnits)
     } catch (error) {
       setErrorMsg(error.message)
       setIsUpdating(false)
@@ -563,7 +564,7 @@ function UpdateFromUsbAndConfirm(props) {
 
 function UpdateSoftwareConfirmDialog() {
   const [updating, setUpdating] = React.useState(false)
-  const [openSnackbar, setOpenSnackbar] = React.useState(false)
+  const [updateTarget, setUpdateTarget] = React.useState(null)
   const [installOption, setInstallOption] = React.useState("archive")
   const [showArchiveConfirm, setShowArchiveConfirm] = React.useState(false);
   const [showInternetConfirm, setShowInternetConfirm] = React.useState(false);
@@ -631,9 +632,10 @@ function UpdateSoftwareConfirmDialog() {
     }
   }, [installOption, usbReleaseArchives.length])
 
-  const updateVersion = () => {
-    setOpenSnackbar(true)
-  }
+  const handleUpdateStarted = (target) => {
+    setUpdateTarget(target);
+    setUpdating(true);
+  };
 
   const handleClick = () => {
     if (installOption === "archive") {
@@ -704,16 +706,19 @@ function UpdateSoftwareConfirmDialog() {
         }
       </SelectButton>
       <Snackbar
-        open={openSnackbar}
-        message="Updating in the background. This may take a few minutes. You may leave this page."
+        open={Boolean(updateTarget)}
+        onClose={() => setUpdateTarget(null)}
+        message={updateTarget && (
+          <>Updating <InventoryTargetLink unit={updateTarget} /> in the background. This may take a few minutes. You may leave this page.</>
+        )}
         autoHideDuration={20000}
-        key="snackbar-update"
+        key={updateTarget}
       />
       {showArchiveConfirm && (
         <UploadArchiveAndConfirm
           title={getTitle()}
           description={getDescription()}
-          onSuccess={() => setOpenSnackbar(true)}
+          onSuccess={setUpdateTarget}
           onClose={() => setShowArchiveConfirm(false)}
         />
       )}
@@ -721,10 +726,7 @@ function UpdateSoftwareConfirmDialog() {
         <UpdateFromInternetAndConfirm
           title={getTitle()}
           description={getDescription()}
-          onSuccess={() => {
-            updateVersion();
-            setUpdating(true)
-          }}
+          onSuccess={handleUpdateStarted}
           onClose={() => setShowInternetConfirm(false)}
         />
       )}
@@ -733,10 +735,7 @@ function UpdateSoftwareConfirmDialog() {
           title={getTitle()}
           description={getDescription()}
           releaseArchives={usbReleaseArchives}
-          onSuccess={() => {
-            updateVersion();
-            setUpdating(true)
-          }}
+          onSuccess={handleUpdateStarted}
           onClose={() => setShowUsbConfirm(false)}
         />
       )}

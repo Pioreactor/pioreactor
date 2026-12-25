@@ -22,6 +22,7 @@ import DeleteIcon from "@mui/icons-material/DeleteOutlined";
 import DownloadIcon from "@mui/icons-material/Download";
 import CircularProgress from "@mui/material/CircularProgress";
 import { Link, useParams, useNavigate } from "react-router";
+import InventoryTargetLink from "./components/InventoryTargetLink";
 import { fetchTaskResult, getUnitTaskResult } from "./utils/tasks";
 import { byUnit, sortNatural } from "./utils/naturalSort";
 import { styled } from "@mui/material/styles";
@@ -684,8 +685,7 @@ function PluginContainer() {
   const [unitsFetchError, setUnitsFetchError] = React.useState("");
   const [refreshInstalledPluginsCount, setRefreshInstalledPluginsCount] = React.useState(0);
   const [pluginTasks, setPluginTasks] = React.useState({});
-  const [snackbarOpen, setSnackbarOpen] = React.useState(false);
-  const [snackbarMsg, setSnackbarMsg] = React.useState("");
+  const [snackbar, setSnackbar] = React.useState(null);
   const latestPluginsRequestId = React.useRef(0);
   const selectedTargetRef = React.useRef(selectedTarget);
   const displayedSelectedTarget =
@@ -823,18 +823,6 @@ function PluginContainer() {
     };
   }, [pioreactorUnit]);
 
-  const handleSnackbarClose = (_event, reason) => {
-    if (reason === "clickaway") {
-      return;
-    }
-    setSnackbarOpen(false);
-  };
-
-  const showSnackbar = React.useCallback((message) => {
-    setSnackbarMsg(message);
-    setSnackbarOpen(true);
-  }, []);
-
   const refreshInstalledPluginsIfVisible = React.useCallback((target) => {
     const visibleTarget = selectedTargetRef.current;
 
@@ -862,7 +850,7 @@ function PluginContainer() {
           message: "",
         },
       }));
-      showSnackbar(`${runningLabel} ${visiblePluginName} on ${getTargetLabel(target)}...`);
+      setSnackbar({message: `${runningLabel} ${visiblePluginName} on ${getTargetLabel(target)}...`});
 
       try {
         const taskPayload = await fetchTaskResult(endpoint, {
@@ -883,11 +871,15 @@ function PluginContainer() {
             message: "",
           },
         }));
-        showSnackbar(
-          action === "uninstall"
-            ? `Removed ${visiblePluginName} from ${getTargetLabel(target)}.`
-            : `Installed ${visiblePluginName} on ${getTargetLabel(target)}.`,
-        );
+        setSnackbar({
+          taskId,
+          message: (
+            <>
+              {action === "uninstall" ? `Removed ${visiblePluginName} from ` : `Installed ${visiblePluginName} on `}
+              <InventoryTargetLink unit={target} />.
+            </>
+          ),
+        });
         refreshInstalledPluginsIfVisible(target);
       } catch (err) {
         const message = err instanceof Error ? err.message : "Plugin task failed.";
@@ -900,10 +892,10 @@ function PluginContainer() {
             message,
           },
         }));
-        showSnackbar(message);
+        setSnackbar({message});
       }
     },
-    [refreshInstalledPluginsIfVisible, showSnackbar],
+    [refreshInstalledPluginsIfVisible],
   );
 
   const installCommunityPlugin = React.useCallback(
@@ -1069,13 +1061,17 @@ function PluginContainer() {
         </a>
         .
       </Box>
-      <Snackbar
-        open={snackbarOpen}
-        onClose={handleSnackbarClose}
-        message={snackbarMsg}
-        autoHideDuration={7000}
-        key="snackbar-plugins"
-      />
+      {snackbar && (
+        <Snackbar
+          key={snackbar.taskId}
+          open
+          onClose={(_event, reason) => {
+            if (reason !== "clickaway") setSnackbar(current => current === snackbar ? null : current);
+          }}
+          message={snackbar.message}
+          autoHideDuration={7000}
+        />
+      )}
     </>
   );
 }

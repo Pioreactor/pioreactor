@@ -10,7 +10,7 @@ import Divider from '@mui/material/Divider';
 import ClusterClockDialog from "./ClusterClockDialog";
 
 
-function ManageInventoryMenu({showSyncClocks=false, leaderHostname=null}){
+function ManageInventoryMenu({showSyncClocks=false}){
   const [anchorEl, setAnchorEl] = React.useState(null);
   const [clockDialogOpen, setClockDialogOpen] = React.useState(false);
   const open = Boolean(anchorEl);
@@ -114,7 +114,6 @@ function ManageInventoryMenu({showSyncClocks=false, leaderHostname=null}){
       <ClusterClockDialog
         open={clockDialogOpen}
         onClose={() => setClockDialogOpen(false)}
-        leaderHostname={leaderHostname}
       />
     </div>
   );

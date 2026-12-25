@@ -108,6 +108,15 @@ describe("LogMessage", () => {
     expect(screen.queryByRole("link", { name: "cal-1" })).toBeNull();
   });
 
+  test("links units mentioned in system messages to inventory", () => {
+    render(
+      <MemoryRouter>
+        <LogMessage message="Updated `leader`." units={new Set(["leader"])} experiment="$experiment" />
+      </MemoryRouter>
+    );
+    expect(screen.getByRole("link", {name: "leader"})).toHaveAttribute("href", "/inventory/leader");
+  });
+
   test("renders entity chips and keeps the surrounding text", () => {
     const { container } = render(
       <MemoryRouter>

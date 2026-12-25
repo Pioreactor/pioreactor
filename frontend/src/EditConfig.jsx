@@ -8,6 +8,7 @@ import Grid from '@mui/material/Grid';
 import Card from '@mui/material/Card';
 import CardContent from '@mui/material/CardContent';
 import FormControl from '@mui/material/FormControl';
+import ArrowForwardIcon from "@mui/icons-material/ArrowForward";
 import Button from '@mui/material/Button';
 import FormLabel from '@mui/material/FormLabel';
 import Box from '@mui/material/Box';
@@ -24,8 +25,9 @@ import Alert from "@mui/material/Alert";
 import 'prismjs/components/prism-ini';
 
 import dayjs from "dayjs";
-import { useParams, useNavigate } from 'react-router';
+import { Link, useParams, useNavigate } from 'react-router';
 import { textIcon } from "./theme";
+import { inventoryPath } from "./utils/url";
 import { byUnit, compareNatural } from "./utils/naturalSort";
 
 
@@ -347,6 +349,11 @@ function EditableCodeDiv() {
                 <MenuItem key={target.value} value={target.value}>{target.name}</MenuItem>
               ))}
             </Select>
+            {displayedSelectedTarget !== SHARED_TARGET && !hasUnsavedChanges && (
+              <Button component={Link} to={inventoryPath(displayedSelectedTarget)} sx={{ml: 1}}>
+                System and hardware <ArrowForwardIcon fontSize="small" sx={textIcon} />
+              </Button>
+            )}
           </div>
         </FormControl>
         <FormControl sx={{ mr: "20px" }}>

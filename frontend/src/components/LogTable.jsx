@@ -29,7 +29,7 @@ import LoadingState from './LoadingState';
 import Alert from '@mui/material/Alert';
 import Chip from '@mui/material/Chip';
 import PioreactorIcon from "./PioreactorIcon"
-import { experimentPathSegment } from "../utils/url";
+import { experimentPathSegment, logUnitPath } from "../utils/url";
 import LogMessage, { useClusterUnits } from "./LogMessage";
 import { textIcon } from "../theme";
 
@@ -239,7 +239,7 @@ function LogTable({ units, byDuration, experimentStartTime, experiment, config, 
                         label={relabelUnit(log.pioreactor_unit)}
                         clickable
                         component={Link}
-                        to={"/pioreactors/" + log.pioreactor_unit}
+                        to={logUnitPath(log.pioreactor_unit, log.experiment ?? experiment)}
                         data-pioreactor-unit={log.pioreactor_unit}
                         sx={HIGHLIGHTABLE_CHIP_SX}
                         className="log-unit-chip"
