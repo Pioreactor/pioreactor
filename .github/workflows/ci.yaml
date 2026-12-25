@@ -75,6 +75,7 @@ jobs:
         uses: Namoshek/mosquitto-github-action@v1
         with:
           version: '1.6'
+          config: ${{ github.workspace }}/.github/mosquitto.conf
 
       - name: Install any other required linux software
         run: |
