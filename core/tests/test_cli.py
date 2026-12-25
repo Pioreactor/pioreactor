@@ -62,6 +62,9 @@ def restore_config_singleton_after_cli_test() -> Iterator[None]:
     config_module.get_leader_address.cache_clear()
     config_module._get_mqtt_address.cache_clear()
     whoami.am_I_leader.cache_clear()
+    # Reload now. Otherwise the next test to read the config caches it for the whole session, even if that
+    # test points GLOBAL_CONFIG at a temporary file.
+    config_module.get_config()
 
 
 def test_run_exits_if_command_not_found() -> None:

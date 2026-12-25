@@ -1,16 +1,20 @@
-#!/usr/bin/env python3
+#!.venv/bin/python
 # -*- coding: utf-8 -*-
-"""Generate readable markdown endpoint docs for Pioreactor Flask APIs."""
+"""Generate the leader and unit API references from source.
+
+Use `make api-docs` for reproducible offline output. The standalone command
+can also sample a local development server for example JSON responses.
+"""
 import argparse
 import ast
 import json
 import re
 import sys
-import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Iterable
+from collections.abc import Iterator
 from functools import cache
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 from typing import NamedTuple
@@ -21,13 +25,8 @@ DEFAULT_OUTPUT_DIR = REPO_ROOT / "scratch" / "generated_api_docs"
 DEFAULT_BASE_URL = "http://127.0.0.1:4999"
 GITHUB_SOURCE_BASE_URL = "https://github.com/Pioreactor/pioreactor/blob/master"
 STRUCTS_SOURCE = REPO_ROOT / "core/pioreactor/structs.py"
-HTTP_STATUS_TEXT = {
-    200: "OK",
-    201: "Created",
-    202: "Accepted",
-    204: "No Content",
-}
 PATH_PARAM_DESCRIPTIONS = {
+    "added_at": "Registration timestamp returned when the worker was added.",
     "automation_type": "Automation type, for example `dosing`, `temperature`, or `led`.",
     "calibration_name": "Calibration name.",
     "column": "Dataset column name.",
@@ -36,98 +35,85 @@ PATH_PARAM_DESCRIPTIONS = {
     "estimator_name": "Estimator name.",
     "experiment": "Experiment identifier.",
     "filename": "Filename.",
+    "image_id": "Camera still identifier.",
     "job_name": "Job name.",
+    "metric": "One of `ipv4`, `disk_space`, or `memory`.",
     "pioreactor_unit": "Unit name or `$broadcast` where supported.",
     "req_path": "Path under the unit filesystem endpoint.",
-    "session_id": "Calibration session identifier.",
-    "setting": "Job setting name.",
-    "target": "Update target.",
+    "session_id": "Session identifier.",
+    "target": "Software target. Use `app`.",
     "target_dataset": "Exportable dataset name.",
     "task_id": "Task identifier.",
 }
 PATH_PARAM_EXAMPLES = {
     "automation_type": "temperature",
     "calibration_name": "example_calibration",
-    "column": "od_filtered",
-    "data_source": "od_readings_filtered",
     "device": "od",
     "estimator_name": "example_estimator",
     "experiment": "testing_experiment",
     "filename": "example.yaml",
     "job_name": "stirring",
-    "pioreactor_unit": "pio01",
-    "req_path": "config.ini",
     "session_id": "session-id",
-    "setting": "target_rpm",
-    "target": "app",
-    "target_dataset": "od_readings",
-    "task_id": "task-id",
 }
 QUERY_PARAM_DESCRIPTIONS = {
+    "lines": "Number of recent log entries, from `1` to `100`. Defaults to `50`.",
+    "min_level": "Minimum log level. Defaults to `INFO`.",
+    "q": "Search the log message or task name.",
+    "skip": "Number of log entries to skip. Defaults to `0`.",
+    "unit": "Unit to include. Repeat this parameter to select several units.",
     "lookback": "Lookback window in hours. Defaults to `4.0`.",
     "n_rows": "Maximum number of preview rows. Defaults to `5`.",
     "target_points": "Approximate maximum points per series. Defaults to `720` and must be greater than `0`.",
 }
 QUERY_PARAM_TYPES = {
+    "lines": "integer",
+    "skip": "integer",
     "lookback": "number",
     "n_rows": "integer",
     "target_points": "integer",
 }
 JSON_BODY_EXAMPLES: dict[str, dict[str, Any]] = {
-    "ArgsOptionsEnvsConfigOverrides": {
-        "options": {"target_rpm": "200"},
-        "env": {"JOB_SOURCE": "api"},
-        "args": ["some-flag"],
-        "config_overrides": [["stirring.config", "pwm_hz", "100"]],
+    "CreateExperimentRequest": {
+        "experiment": "testing_experiment",
+        "description": "Experiment notes.",
+        "tags": ["screening"],
     },
+    "ArgsOptionsEnvsConfigOverrides": {"options": {"target_rpm": 200}},
+    "PumpChange": {"action": "add", "values": {"name": "Pump A", "port": "1", "tracking": "untracked"}},
+    "UsbDeviceRequest": {},
+    "UpdateCalibrationMeasurementsRequest": {"included": [True, True, False, True]},
+    "StopJobsRequest": {"job_name": "stirring"},
     "CodePatch": {"code": "[section]\nkey=value\n"},
 }
 COMPATIBILITY_ONLY_BODY_KEYS = {
+    "ExportDatasetsRequest": {"partition_by_experiment"},
     "CreateExperimentRequest": {"created_at", "delta_hours", "worker_count"},
 }
 KNOWN_BODY_KEY_EXAMPLES = {
-    "args": ["some-flag"],
-    "body": "Profile YAML or text content.",
-    "calibration_data": "calibration_type: simple_peristaltic_pump\ncalibration_name: example_calibration\n",
-    "code": "[section]\nkey=value\n",
-    "config_overrides": [["stirring.config", "pwm_hz", "100"]],
-    "datasets": ["od_readings"],
+    "body": 'version: "1.0"\nexperiment_profile_name: Example\n',
+    "calibration_data": "<calibration YAML>",
+    "created_at": "2026-01-01T00:00:00Z",
     "description": "Experiment notes.",
-    "end_time": "2026-01-01T12:00:00Z",
-    "env": {"JOB_SOURCE": "api"},
-    "experiment": "testing_experiment",
-    "experiments": ["testing_experiment"],
     "filename": "profile.yaml",
-    "is_active": True,
+    "is_active": 1,
     "label": "Control",
-    "level": "INFO",
-    "message": "Log message.",
+    "leader": "leader",
     "model_name": "pioreactor_40ml",
     "model_version": "1.5",
-    "name": "testing_experiment",
-    "new_name": "pio02",
-    "options": {"target_rpm": "200"},
-    "partition_by_unit": True,
     "pioreactor_unit": "pio02",
-    "release_archive_location": "/tmp/release.zip",
-    "set_as_active": True,
-    "source": "api",
-    "source_": "api",
-    "start_time": "2026-01-01T00:00:00Z",
     "started_at": "2026-01-01T00:00:00Z",
-    "settings": {"target_rpm": "200"},
+    "settings": {"target_rpm": 200},
     "tags": ["screening"],
-    "task": "stirring",
-    "timestamp": "2026-01-01T00:00:00Z",
-    "units": "pio01",
-    "utc_clock_time": "2026-01-01T00:00:00Z",
+    "unit": "pio01",
     "values": {"current_volume_ml": 12.5},
 }
 
 
 class RouteInfo(NamedTuple):
     method: str
+    alias_for: str | None
     route: str
+    source_path: Path
     function_name: str
     lineno: int
     docstring: str
@@ -137,7 +123,7 @@ class RouteInfo(NamedTuple):
     optional_query_keys: tuple[str, ...]
     body_type_names: tuple[str, ...]
     body_key_types: tuple[tuple[str, str], ...]
-    response_examples: tuple[dict[str, Any], ...]
+    response: dict[str, Any]
 
 
 class LiveSampler:
@@ -161,9 +147,11 @@ def parse_args() -> argparse.Namespace:
         "--live-timeout-seconds",
         type=float,
         default=5.0,
-        help="Timeout for each safe live GET sample request.",
+        help="Timeout for each live GET sample request.",
     )
-    parser.add_argument("--no-live", action="store_true", help="Skip local dev server sampling.")
+    parser.add_argument(
+        "--no-live", action="store_true", help="Generate from source without contacting a server."
+    )
     return parser.parse_args()
 
 
@@ -174,541 +162,341 @@ def main() -> int:
 
     sampler = None if args.no_live else build_live_sampler(args.base_url, args.live_timeout_seconds)
 
-    write_endpoint_docs(
-        source_path=args.unit_api_source,
-        blueprint_name="unit_api_bp",
-        url_prefix="/unit_api",
-        title="Pioreactor Unit API",
-        output_path=unit_api_output,
-        sampler=sampler,
-    )
-    write_endpoint_docs(
-        source_path=args.api_source,
-        blueprint_name="api_bp",
-        url_prefix="/api",
-        title="Pioreactor Leader API",
-        output_path=api_output,
-        sampler=sampler,
-    )
-    print(
-        f"Wrote {api_output.relative_to(REPO_ROOT) if api_output.is_relative_to(REPO_ROOT) else api_output}"
-    )
-    print(
-        "Wrote "
-        f"{unit_api_output.relative_to(REPO_ROOT) if unit_api_output.is_relative_to(REPO_ROOT) else unit_api_output}"
-    )
+    for name, title, source, output in (
+        ("unit_api", "Pioreactor Unit API", args.unit_api_source, unit_api_output),
+        ("api", "Pioreactor Leader API", args.api_source, api_output),
+    ):
+        routes = parse_routes(source, f"{name}_bp", f"/{name}")
+        markdown = render_markdown(title, source, routes, sampler, f"/{name}")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(markdown, encoding="utf-8")
+        print(f"Wrote {len(routes)} endpoints to {output}")
     return 0
 
 
-def write_endpoint_docs(
-    *,
-    source_path: Path,
-    blueprint_name: str,
-    url_prefix: str,
-    title: str,
-    output_path: Path,
-    sampler: LiveSampler | None,
-) -> None:
-    routes = parse_routes(source_path, blueprint_name, url_prefix)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(
-        render_markdown(title, source_path, routes, sampler, url_prefix),
-        encoding="utf-8",
-    )
+def read_module(path: Path) -> ast.Module:
+    return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
 
 
-def parse_routes(source_path: Path, blueprint_name: str, url_prefix: str) -> list[RouteInfo]:
-    module = ast.parse(source_path.read_text(encoding="utf-8"))
-    routes: list[RouteInfo] = []
-    for node in module.body:
-        if not isinstance(node, ast.FunctionDef):
-            continue
-        decorator_routes = extract_route_decorators(node.decorator_list, blueprint_name)
-        if not decorator_routes:
-            continue
-
-        body_summary = inspect_request_body(node)
-        query_summary = inspect_query_parameters(node)
-        response_examples = infer_response_examples(node)
-        docstring = ast.get_docstring(node) or ""
-        for route, methods in decorator_routes:
-            for method in methods:
-                routes.append(
-                    RouteInfo(
-                        method=method,
-                        route=url_prefix + route,
-                        function_name=node.name,
-                        lineno=node.lineno,
-                        docstring=docstring,
-                        required_body_keys=tuple(sorted(body_summary["required"])),
-                        optional_body_keys=tuple(sorted(body_summary["optional"])),
-                        required_query_keys=tuple(sorted(query_summary["required"])),
-                        optional_query_keys=tuple(sorted(query_summary["optional"])),
-                        body_type_names=tuple(sorted(body_summary["body_type_names"])),
-                        body_key_types=tuple(sorted(body_summary["body_key_types"].items())),
-                        response_examples=tuple(response_examples),
-                    )
-                )
-    return sorted(routes, key=lambda route: (route.route, route.method, route.lineno))
+def functions_in(module: ast.Module) -> dict[str, ast.FunctionDef]:
+    return {node.name: node for node in module.body if isinstance(node, ast.FunctionDef)}
 
 
-def extract_route_decorators(decorators: list[ast.expr], blueprint_name: str) -> list[tuple[str, list[str]]]:
-    routes: list[tuple[str, list[str]]] = []
-    for decorator in decorators:
-        if not isinstance(decorator, ast.Call):
-            continue
-        if not isinstance(decorator.func, ast.Attribute):
-            continue
-        if decorator.func.attr != "route":
-            continue
-        if not isinstance(decorator.func.value, ast.Name) or decorator.func.value.id != blueprint_name:
-            continue
-        if not decorator.args or not isinstance(decorator.args[0], ast.Constant):
-            continue
-
-        route = str(decorator.args[0].value)
-        methods = ["GET"]
-        for keyword in decorator.keywords:
-            if keyword.arg == "methods":
-                methods = [method.upper() for method in literal_string_list(keyword.value)]
-        routes.append((route, methods))
-    return routes
-
-
-def literal_string_list(node: ast.AST) -> list[str]:
-    if isinstance(node, ast.List | ast.Tuple):
-        return [str(item.value) for item in node.elts if isinstance(item, ast.Constant)]
-    return []
-
-
-def inspect_request_body(node: ast.FunctionDef) -> dict[str, Any]:
-    aliases = {"request"}
-    json_aliases: set[str] = set()
-    required: set[str] = set()
-    optional: set[str] = set()
-    body_type_names: set[str] = set()
-    body_key_types: dict[str, str] = {}
-    variable_to_json_key: dict[str, str] = {}
-
-    for child in ast.walk(node):
-        if isinstance(child, ast.Assign) and is_request_json_expr(child.value):
-            for target in child.targets:
-                if isinstance(target, ast.Name):
-                    aliases.add(target.id)
-                    json_aliases.add(target.id)
-        elif (
-            isinstance(child, ast.Assign)
-            and isinstance(child.value, ast.Call)
-            and is_current_app_json_loads_request_data(child.value)
-        ):
-            for target in child.targets:
-                if isinstance(target, ast.Name):
-                    aliases.add(target.id)
-                    json_aliases.add(target.id)
-            body_type_name = extract_msgspec_type_name(child.value)
-            if body_type_name:
-                body_type_names.add(body_type_name)
-        elif (
-            isinstance(child, ast.Assign)
-            and isinstance(child.value, ast.Call)
-            and is_decode_request_body_call(child.value)
-        ):
-            body_type_name = extract_decode_request_body_type_name(child.value)
-            if body_type_name:
-                body_type_names.add(body_type_name)
-        elif isinstance(child, ast.Assign):
-            for target_name, assigned_key in extract_assigned_json_get_keys(child, aliases):
-                variable_to_json_key[target_name] = assigned_key
-                optional.add(assigned_key)
-        elif isinstance(child, ast.Call) and is_current_app_json_loads_request_data(child):
-            body_type_name = extract_msgspec_type_name(child)
-            if body_type_name:
-                body_type_names.add(body_type_name)
-        elif isinstance(child, ast.Call) and is_decode_request_body_call(child):
-            body_type_name = extract_decode_request_body_type_name(child)
-            if body_type_name:
-                body_type_names.add(body_type_name)
-
-    for child in ast.walk(node):
-        if isinstance(child, ast.Subscript):
-            subscript_key = extract_string_key(child.slice)
-            if subscript_key and is_json_alias(child.value, aliases):
-                required.add(subscript_key)
-        elif (
-            isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute) and child.func.attr == "get"
-        ):
-            get_key = extract_string_key(child.args[0]) if child.args else None
-            if get_key and is_json_alias(child.func.value, aliases):
-                optional.add(get_key)
-
-    optional -= required
-    required.update(
-        key
-        for variable, key in variable_to_json_key.items()
-        if variable in variables_checked_as_missing(node)
-    )
-    for body_type_name in body_type_names:
-        required.update(required_keys_for_body_type(body_type_name))
-        optional.update(optional_keys_for_body_type(body_type_name))
-        body_key_types.update(key_types_for_body_type(body_type_name))
-    optional -= required
-    return {
-        "required": required,
-        "optional": optional,
-        "body_type_names": body_type_names,
-        "body_key_types": body_key_types,
-    }
-
-
-def extract_assigned_json_get_keys(node: ast.Assign, aliases: set[str]) -> list[tuple[str, str]]:
-    pairs: list[tuple[str, str]] = []
-    for target in node.targets:
-        if isinstance(target, ast.Name) and isinstance(node.value, ast.Call):
-            key = extract_dict_get_key(node.value, aliases)
-            if key is not None:
-                pairs.append((target.id, key))
-        elif isinstance(target, ast.Tuple) and isinstance(node.value, ast.Tuple):
-            for target_elt, value_elt in zip(target.elts, node.value.elts, strict=False):
-                if isinstance(target_elt, ast.Name) and isinstance(value_elt, ast.Call):
-                    key = extract_dict_get_key(value_elt, aliases)
-                    if key is not None:
-                        pairs.append((target_elt.id, key))
-    return pairs
-
-
-def inspect_query_parameters(node: ast.FunctionDef) -> dict[str, set[str]]:
-    aliases = {"request.args"}
-    required: set[str] = set()
-    optional: set[str] = set()
-    for child in ast.walk(node):
-        if isinstance(child, ast.Assign) and is_request_args_expr(child.value):
-            for target in child.targets:
-                if isinstance(target, ast.Name):
-                    aliases.add(target.id)
-            continue
-
-        if isinstance(child, ast.Subscript):
-            key = extract_string_key(child.slice)
-            if key and is_query_alias(child.value, aliases):
-                required.add(key)
-        elif isinstance(child, ast.Call):
-            key = extract_dict_get_key(child, aliases)
-            if key:
-                optional.add(key)
-    optional -= required
-    return {"required": required, "optional": optional}
-
-
-def extract_dict_get_key(node: ast.Call, aliases: set[str]) -> str | None:
-    if not isinstance(node.func, ast.Attribute) or node.func.attr != "get":
-        return None
-    if not node.args or not isinstance(node.args[0], ast.Constant) or not isinstance(node.args[0].value, str):
-        return None
-    if is_json_alias(node.func.value, aliases) or is_query_alias(node.func.value, aliases):
-        return node.args[0].value
-    return None
-
-
-def variables_checked_as_missing(node: ast.FunctionDef) -> set[str]:
-    variables: set[str] = set()
-    for child in ast.walk(node):
-        if isinstance(child, ast.If):
-            collect_missing_check_variables(child.test, variables)
-    return variables
-
-
-def collect_missing_check_variables(node: ast.AST, variables: set[str]) -> None:
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not) and isinstance(node.operand, ast.Name):
-        variables.add(node.operand.id)
-    elif isinstance(node, ast.BoolOp):
-        for value in node.values:
-            collect_missing_check_variables(value, variables)
-
-
-def is_request_json_expr(node: ast.AST) -> bool:
-    if isinstance(node, ast.BoolOp):
-        return any(is_request_json_expr(value) for value in node.values)
-    if isinstance(node, ast.Call):
-        return is_request_get_json_call(node)
-    if isinstance(node, ast.Attribute):
-        return is_request_json_attribute(node)
-    return False
-
-
-def is_request_get_json_call(node: ast.Call) -> bool:
-    return (
-        isinstance(node.func, ast.Attribute)
-        and node.func.attr == "get_json"
-        and isinstance(node.func.value, ast.Name)
-        and node.func.value.id == "request"
-    )
-
-
-def is_request_json_attribute(node: ast.Attribute) -> bool:
-    return isinstance(node.value, ast.Name) and node.value.id == "request" and node.attr == "json"
-
-
-def is_request_args_expr(node: ast.AST) -> bool:
-    return (
-        isinstance(node, ast.Attribute)
-        and isinstance(node.value, ast.Name)
-        and node.value.id == "request"
-        and node.attr == "args"
-    )
-
-
-def is_query_alias(node: ast.AST, aliases: set[str]) -> bool:
-    if isinstance(node, ast.Name):
-        return node.id in aliases
-    if isinstance(node, ast.Attribute):
-        return dotted_name(node) in aliases or is_request_args_expr(node)
-    return False
-
-
-def is_current_app_json_loads_request_data(node: ast.AST) -> bool:
-    if not isinstance(node, ast.Call):
-        return False
-    if not isinstance(node.func, ast.Attribute) or node.func.attr != "loads":
-        return False
-    if not isinstance(node.func.value, ast.Attribute) or node.func.value.attr != "json":
-        return False
-    if not isinstance(node.func.value.value, ast.Name) or node.func.value.value.id != "current_app":
-        return False
-    return bool(node.args) and is_request_data_attribute(node.args[0])
-
-
-def is_request_data_attribute(node: ast.AST) -> bool:
-    return isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "request"
-
-
-def extract_msgspec_type_name(node: ast.Call) -> str | None:
-    for keyword in node.keywords:
-        if keyword.arg == "type":
-            return dotted_name(keyword.value)
-    return None
-
-
-def is_decode_request_body_call(node: ast.Call) -> bool:
-    return function_name(node.func) == "decode_request_body" and bool(node.args)
-
-
-def extract_decode_request_body_type_name(node: ast.Call) -> str | None:
-    return dotted_name(node.args[0]) if node.args else None
-
-
-def dotted_name(node: ast.AST) -> str | None:
+def dotted_name(node: ast.AST) -> str:
     if isinstance(node, ast.Name):
         return node.id
     if isinstance(node, ast.Attribute):
-        parent = dotted_name(node.value)
-        return f"{parent}.{node.attr}" if parent else node.attr
-    return None
+        return f"{dotted_name(node.value)}.{node.attr}"
+    return ""
 
 
-def extract_string_key(node: ast.AST) -> str | None:
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+def keyword_value(call: ast.Call, key: str) -> ast.expr | None:
+    return next((kw.value for kw in call.keywords if kw.arg == key), None)
+
+
+def string_value(node: ast.AST | None) -> str | None:
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+
+def route_definitions(
+    source_path: Path, module: ast.Module, blueprint: str
+) -> Iterator[tuple[Path, ast.FunctionDef, ast.Call]]:
+    """Read built-in registrations without importing the app, plugins or device config."""
+    functions = functions_in(module)
+    for handler in functions.values():
+        for decorator in handler.decorator_list:
+            if isinstance(decorator, ast.Call) and isinstance(decorator.func, ast.Attribute):
+                if dotted_name(decorator.func.value) == blueprint and decorator.func.attr in (
+                    "route",
+                    "get",
+                    "post",
+                    "put",
+                    "patch",
+                    "delete",
+                ):
+                    yield source_path, handler, decorator
+
+    # Calibration sessions register their handlers from a sibling module. Only
+    # follow registration functions actually called with this blueprint.
+    imports = {
+        name.asname or name.name: (source_path.with_name(node.module.split(".")[-1] + ".py"), name.name)
+        for node in module.body
+        if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("pioreactor.web.")
+        for name in node.names
+    }
+    for statement in module.body:
+        if not isinstance(statement, ast.Expr) or not isinstance(statement.value, ast.Call):
+            continue
+        call = statement.value
+        name = dotted_name(call.func)
+        if name == f"{blueprint}.add_url_rule":
+            yield source_path, registered_handler(call, functions), call
+        elif name in imports and call.args and dotted_name(call.args[0]) == blueprint:
+            path, register = imports[name]
+            siblings = functions_in(read_module(path))
+            registration = siblings[register]
+            parameter = registration.args.args[0].arg
+            for rule in ast.walk(registration):
+                if isinstance(rule, ast.Call) and dotted_name(rule.func) == f"{parameter}.add_url_rule":
+                    yield path, registered_handler(rule, siblings), rule
+
+
+def registered_handler(call: ast.Call, functions: dict[str, ast.FunctionDef]) -> ast.FunctionDef:
+    view = keyword_value(call, "view_func")
+    if view is None:
+        view = call.args[2]
+    return functions[dotted_name(view)]
+
+
+def parse_routes(source_path: Path, blueprint_name: str, url_prefix: str) -> list[RouteInfo]:
+    module = read_module(source_path)
+    functions = functions_in(module)
+    routes: list[RouteInfo] = []
+    for path, node, call in route_definitions(source_path, module, blueprint_name):
+        rule = string_value(call.args[0] if call.args else keyword_value(call, "rule"))
+        if rule is None:
+            raise ValueError(f"Expected a literal route at {path}:{call.lineno}")
+        verb = dotted_name(call.func).split(".")[-1]
+        methods_node = keyword_value(call, "methods")
+        if methods_node is not None:
+            methods = [method.upper() for method in ast.literal_eval(methods_node)]
+        else:
+            methods = ["GET" if verb in ("route", "add_url_rule") else verb.upper()]
+
+        # Command and replacement decorators list their canonical method first.
+        # A GET/POST pair on the same URL represents two distinct operations.
+        aliases = (
+            methods[1:] if methods in (["POST", "PATCH"], ["PUT", "PATCH"], ["PUT", "POST", "PATCH"]) else []
+        )
+        body_types, fields = request_fields(node)
+        required_query, optional_query = query_parameters(node, functions)
+        response = success_response(node)
+        for method in methods:
+            body = {} if method == "GET" else fields
+            routes.append(
+                RouteInfo(
+                    method=method,
+                    alias_for=methods[0] if method in aliases else None,
+                    route=url_prefix + rule,
+                    source_path=path,
+                    function_name=node.name,
+                    lineno=node.lineno,
+                    docstring=ast.get_docstring(node) or "",
+                    required_body_keys=tuple(sorted(key for key, field in body.items() if field.required)),
+                    optional_body_keys=tuple(
+                        sorted(key for key, field in body.items() if not field.required)
+                    ),
+                    required_query_keys=tuple(sorted(required_query)),
+                    optional_query_keys=tuple(sorted(optional_query)),
+                    body_type_names=body_types if method != "GET" else (),
+                    body_key_types=tuple(sorted((key, field.type) for key, field in body.items())),
+                    response=response,
+                )
+            )
+    return sorted(routes, key=lambda route: (route.route, route.alias_for is not None, route.method))
+
+
+class Field(NamedTuple):
+    type: str
+    required: bool
+
+
+@cache
+def struct_classes() -> dict[str, ast.ClassDef]:
+    return {node.name: node for node in read_module(STRUCTS_SOURCE).body if isinstance(node, ast.ClassDef)}
+
+
+def struct_fields(name: str) -> dict[str, Field]:
+    cls = struct_classes()[name]
+    fields: dict[str, Field] = {}
+    for base in cls.bases:
+        base_name = dotted_name(base).split(".")[-1]
+        if base_name in struct_classes():
+            fields.update(struct_fields(base_name))
+    for member in cls.body:
+        if isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name):
+            fields[member.target.id] = Field(json_type(member.annotation), member.value is None)
+    return fields
+
+
+def json_type(node: ast.AST) -> str:
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        # Null and UNSET affect presence, not the example value's JSON type.
+        return json_type(node.right if ast.unparse(node.left) in {"None", "UnsetType"} else node.left)
+    if isinstance(node, ast.Subscript):
+        name = dotted_name(node.value).split(".")[-1]
+        if name == "Annotated" and isinstance(node.slice, ast.Tuple):
+            return json_type(node.slice.elts[0])
+        if name == "Literal":
+            return "string"
+        return "array" if name in ("list", "List", "tuple") else "object"
+    return {
+        "bool": "boolean",
+        "float": "number",
+        "int": "integer",
+        "str": "string",
+        "datetime": "string",
+    }.get(dotted_name(node), "object")
+
+
+def request_fields(node: ast.FunctionDef) -> tuple[tuple[str, ...], dict[str, Field]]:
+    types: set[str] = set()
+    for call in ast.walk(node):
+        if not isinstance(call, ast.Call):
+            continue
+        name = dotted_name(call.func)
+        if name == "decode_request_body":
+            types.add(dotted_name(call.args[0]))
+        elif name == "read_requested_clock_time":
+            types.add("structs.SetClockTimeRequest")
+        elif name == "current_app.json.loads" and call.args and dotted_name(call.args[0]) == "request.data":
+            if kind := keyword_value(call, "type"):
+                types.add(dotted_name(kind))
+
+    fields: dict[str, Field] = {}
+    for type_name in sorted(types):
+        fields.update(struct_fields(type_name.split(".")[-1]))
+    if not types:
+        # A few handlers still unpack request.get_json() directly.
+        required, optional = mapping_keys(node, "request.json")
+        fields.update({key: Field("string", key in required) for key in required | optional})
+    return tuple(sorted(types)), fields
+
+
+def mapping_keys(node: ast.FunctionDef, mapping: str) -> tuple[set[str], set[str]]:
+    """Keep query and JSON aliases separate, even if a handler reads both."""
+    aliases = {mapping}
+    required: set[str] = set()
+    optional: set[str] = set()
+    checked: set[str] = set()
+    assignments: dict[ast.Call, str] = {}
+
+    def matches(expr: ast.AST) -> bool:
+        if isinstance(expr, ast.Call):
+            return mapping == "request.json" and dotted_name(expr.func) == "request.get_json"
+        return dotted_name(expr) in aliases
+
+    for child in ast.walk(node):
+        if isinstance(child, ast.Assign):
+            value = child.value
+            if isinstance(value, ast.BoolOp) and isinstance(value.op, ast.Or):
+                value = value.values[0]
+            for target in child.targets:
+                if matches(value):
+                    aliases.add(dotted_name(target))
+                elif isinstance(value, ast.Call):
+                    assignments[value] = dotted_name(target)
+        elif isinstance(child, ast.If):
+            for test in ast.walk(child.test):
+                if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+                    checked.add(dotted_name(test.operand))
+
+    for child in ast.walk(node):
+        if isinstance(child, ast.Subscript) and matches(child.value):
+            if key := string_value(child.slice):
+                required.add(key)
+        elif isinstance(child, ast.Call) and child.args:
+            func = child.func
+            if isinstance(func, ast.Attribute) and func.attr in ("get", "getlist") and matches(func.value):
+                if key := string_value(child.args[0]):
+                    if assignments.get(child) in checked:
+                        required.add(key)
+                    else:
+                        optional.add(key)
+            elif mapping == "request.args" and dotted_name(func) == "parse_integer_query_parameter":
+                if key := string_value(child.args[0]):
+                    optional.add(key)
+    return required, optional - required
+
+
+def query_parameters(
+    node: ast.FunctionDef, functions: dict[str, ast.FunctionDef]
+) -> tuple[set[str], set[str]]:
+    required, optional = mapping_keys(node, "request.args")
+    for call in ast.walk(node):
+        if isinstance(call, ast.Call) and dotted_name(call.func) in {
+            "get_logs_page",
+            "parse_time_series_query_parameters",
+        }:
+            helper = functions[dotted_name(call.func)]
+            more_required, more_optional = mapping_keys(helper, "request.args")
+            required.update(more_required)
+            optional.update(more_optional)
+    return required, optional - required
+
+
+TASK_RESPONSE = {
+    "status": 202,
+    "body": {
+        "unit": "pio01",
+        "task_id": "abcd1234",
+        "result_url_path": "/unit_api/task_results/abcd1234",
+        "status": "accepted",
+    },
+}
+
+
+def success_status(node: ast.AST | None) -> int | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and 200 <= node.value < 300:
         return node.value
     return None
 
 
-def is_json_alias(node: ast.AST, aliases: set[str]) -> bool:
-    if isinstance(node, ast.Name):
-        return node.id in aliases
-    if isinstance(node, ast.Attribute) and dotted_name(node) in aliases:
-        return True
-    if isinstance(node, ast.Call) and is_request_get_json_call(node):
-        return True
-    if isinstance(node, ast.Attribute) and is_request_json_attribute(node):
-        return True
-    return False
+def success_response(node: ast.FunctionDef) -> dict[str, Any]:
+    """A task envelope takes precedence over any same-named unit handler's sample."""
+    # These leader proxies pass through the unit response unchanged.
+    if node.name in {"advance_calibration_session", "import_dot_pioreactor_archive"}:
+        return TASK_RESPONSE
+    if node.name == "start_calibration_session":
+        return {"status": 201}
 
-
-def required_keys_for_body_type(body_type_name: str) -> set[str]:
-    required, _ = struct_keys_for_body_type(body_type_name)
-    return required
-
-
-def optional_keys_for_body_type(body_type_name: str) -> set[str]:
-    _, optional = struct_keys_for_body_type(body_type_name)
-    return optional
-
-
-def key_types_for_body_type(body_type_name: str) -> dict[str, str]:
-    return struct_key_types_for_body_type(body_type_name)
-
-
-@cache
-def struct_keys_for_body_type(body_type_name: str) -> tuple[set[str], set[str]]:
-    module = ast.parse(STRUCTS_SOURCE.read_text(encoding="utf-8"))
-    classes = {node.name: node for node in module.body if isinstance(node, ast.ClassDef)}
-    required, optional, _ = struct_fields_for_class(body_type_name.rsplit(".", maxsplit=1)[-1], classes)
-    return required, optional
-
-
-@cache
-def struct_key_types_for_body_type(body_type_name: str) -> dict[str, str]:
-    module = ast.parse(STRUCTS_SOURCE.read_text(encoding="utf-8"))
-    classes = {node.name: node for node in module.body if isinstance(node, ast.ClassDef)}
-    _, _, key_types = struct_fields_for_class(body_type_name.rsplit(".", maxsplit=1)[-1], classes)
-    return key_types
-
-
-def struct_fields_for_class(
-    class_name: str,
-    classes: dict[str, ast.ClassDef],
-) -> tuple[set[str], set[str], dict[str, str]]:
-    class_node = classes.get(class_name)
-    if class_node is None:
-        return set(), set(), {}
-
-    required: set[str] = set()
-    optional: set[str] = set()
-    key_types: dict[str, str] = {}
-    for base in class_node.bases:
-        base_name = dotted_name(base)
-        if base_name:
-            base_required, base_optional, base_key_types = struct_fields_for_class(
-                base_name.rsplit(".", maxsplit=1)[-1],
-                classes,
-            )
-            required.update(base_required)
-            optional.update(base_optional)
-            key_types.update(base_key_types)
-
-    for child in class_node.body:
-        if not isinstance(child, ast.AnnAssign) or not isinstance(child.target, ast.Name):
-            continue
-        key_types[child.target.id] = json_type_name_from_annotation(child.annotation)
-        if child.value is None:
-            required.add(child.target.id)
-            optional.discard(child.target.id)
-        else:
-            optional.add(child.target.id)
-            required.discard(child.target.id)
-
-    return required, optional, key_types
-
-
-def json_type_name_from_annotation(node: ast.AST) -> str:
-    if isinstance(node, ast.Name):
-        return {
-            "bool": "boolean",
-            "float": "number",
-            "int": "integer",
-            "str": "string",
-        }.get(node.id, "object")
-    if isinstance(node, ast.Subscript):
-        container_name = dotted_name(node.value)
-        if container_name in {"dict", "t.Dict"}:
-            return "object"
-        if container_name in {"list", "t.List"}:
-            return "array"
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        left_type = json_type_name_from_annotation(node.left)
-        right_type = json_type_name_from_annotation(node.right)
-        return right_type if left_type == "null" else left_type
-    if isinstance(node, ast.Constant) and node.value is None:
-        return "null"
-    return "object"
-
-
-def infer_response_examples(node: ast.FunctionDef) -> list[dict[str, Any]]:
-    examples: list[dict[str, Any]] = []
+    response: dict[str, Any] = {"status": 200}
     for child in ast.walk(node):
-        if isinstance(child, ast.Return):
-            examples.extend(examples_from_return(child.value))
-    return unique_examples(examples)
-
-
-def examples_from_return(node: ast.AST | None) -> list[dict[str, Any]]:
-    if node is None:
-        return []
-    if isinstance(node, ast.Tuple):
-        status = extract_status_code(node.elts[1:]) or 200
-        body = extract_response_body(node.elts[0])
-        return [{"status": status, "body": body}] if body is not None else [{"status": status}]
-    body = extract_response_body(node)
-    if body is not None:
-        return [{"status": 200, "body": body}]
-    if isinstance(node, ast.Call) and function_name(node.func) == "create_task_response":
-        return [
-            {
-                "status": 202,
-                "body": {
-                    "unit": "pio01",
-                    "task_id": "abcd1234",
-                    "result_url_path": "/unit_api/task_results/abcd1234",
-                    "status": "accepted",
-                },
-            }
-        ]
-    return []
-
-
-def extract_status_code(nodes: Iterable[ast.AST]) -> int | None:
-    for node in nodes:
-        if isinstance(node, ast.Constant) and isinstance(node.value, int):
-            return node.value
-    return None
-
-
-def extract_response_body(node: ast.AST) -> Any | None:
-    if isinstance(node, ast.Dict | ast.List | ast.Tuple | ast.Constant):
-        return literal_or_placeholder(node)
-    if isinstance(node, ast.Call) and function_name(node.func) in {"jsonify", "as_json_response"}:
-        if not node.args:
-            return None
-        return literal_or_placeholder(node.args[0])
-    if isinstance(node, ast.Call) and function_name(node.func) == "attach_cache_control":
-        if not node.args:
-            return None
-        return extract_response_body(node.args[0])
-    return None
-
-
-def function_name(node: ast.AST) -> str:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        return node.attr
-    return ""
-
-
-def literal_or_placeholder(node: ast.AST) -> Any:
-    try:
-        return ast.literal_eval(node)
-    except (ValueError, SyntaxError):
-        return placeholder_from_ast(node)
-
-
-def placeholder_from_ast(node: ast.AST) -> Any:
-    if isinstance(node, ast.Dict):
-        result: dict[str, Any] = {}
-        for key_node, value_node in zip(node.keys, node.values, strict=False):
-            key = literal_or_placeholder(key_node) if key_node is not None else "key"
-            result[str(key)] = placeholder_from_ast(value_node)
-        return result
-    if isinstance(node, ast.List | ast.Tuple):
-        return [placeholder_from_ast(elt) for elt in node.elts]
-    if isinstance(node, ast.Name):
-        return f"<{node.id}>"
-    if isinstance(node, ast.Call):
-        return f"<{function_name(node.func) or 'value'}>"
-    if isinstance(node, ast.Attribute):
-        return f"<{node.attr}>"
-    return "<value>"
-
-
-def unique_examples(examples: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    seen: set[str] = set()
-    unique: list[dict[str, Any]] = []
-    for example in examples:
-        key = json.dumps(example, sort_keys=True, default=str)
-        if key in seen:
+        if isinstance(child, ast.Assign) and any(
+            isinstance(target, ast.Attribute) and target.attr == "status_code" for target in child.targets
+        ):
+            if status := success_status(child.value):
+                response["status"] = status
+        if not isinstance(child, ast.Return) or child.value is None:
             continue
-        seen.add(key)
-        unique.append(example)
-    return unique[:3]
+        value = child.value
+        if isinstance(value, ast.Tuple):
+            status = success_status(value.elts[1])
+            if status is None:
+                continue
+            response = {"status": status}
+            value = value.elts[0]
+        if isinstance(value, ast.Call) and dotted_name(value.func) == "attach_cache_control":
+            value = value.args[0]
+        if isinstance(value, ast.Call):
+            name = dotted_name(value.func)
+            if name in {"create_task_response", "_broadcast_or_multicast"}:
+                return TASK_RESPONSE
+            if name == "Response" and (status := success_status(keyword_value(value, "status"))):
+                response["status"] = status
+            if name == "jsonify":
+                if value.args:
+                    value = value.args[0]
+                else:
+                    response["keys"] = [kw.arg for kw in value.keywords if kw.arg]
+        if isinstance(value, (ast.Dict, ast.List)):
+            try:
+                response["body"] = ast.literal_eval(value)
+            except ValueError:
+                # Expose known keys without inventing values for runtime expressions.
+                if isinstance(value, ast.Dict):
+                    response["keys"] = [key for item in value.keys if (key := string_value(item))]
+    return response
+
+
+def route_anchor(route: RouteInfo, method: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", f"{method}-{route.route}".lower()).strip("-")
+    return "endpoint-" + slug
+
+
+def source_name(path: Path) -> str:
+    path = path.absolute()
+    return path.relative_to(REPO_ROOT).as_posix() if path.is_relative_to(REPO_ROOT) else path.name
 
 
 def render_markdown(
@@ -718,252 +506,225 @@ def render_markdown(
     sampler: LiveSampler | None,
     url_prefix: str,
 ) -> str:
-    relative_source_path = source_path.relative_to(REPO_ROOT).as_posix()
-    route_anchors = [
-        "endpoint-" + re.sub(r"[^a-z0-9]+", "-", f"{route.method}-{route.route}".lower()).strip("-")
-        for route in routes
-    ]
-    lines = frontmatter_and_conventions(url_prefix)
+    sources = dict.fromkeys([source_name(source_path), *(source_name(route.source_path) for route in routes)])
+    lines = frontmatter_and_conventions(title, url_prefix)
     lines.extend(
         [
-            f"# {title}",
-            "",
-            f"Generated from `{relative_source_path}`.",
-            "",
-            "> This file is generated. Edit the API source or generator instead of editing this file by hand.",
-            "",
-            f"Endpoint count: `{len(routes)}`",
-            "",
             "## Endpoint Index",
+            "",
+            "Generated from " + " and ".join(f"`{name}`" for name in sources) + ".",
+            "",
+            f"{len(routes)} endpoints. Select a path for details or a handler for its source.",
             "",
             "| Method | Path | Handler |",
             "| ------ | ---- | ------- |",
         ]
     )
-    for route, anchor in zip(routes, route_anchors, strict=True):
-        source_url = f"{GITHUB_SOURCE_BASE_URL}/{relative_source_path}#L{route.lineno}"
-        lines.append(
-            f"| `{route.method}` | [`{flask_route_to_docs_route(route.route)}`](#{anchor}) "
-            f"| [`{route.function_name}`]({source_url}) |"
-        )
-    lines.append("")
+    for route in routes:
+        source = source_name(route.source_path)
+        handler = f"`{route.function_name}`"
+        if source.startswith("core/"):
+            handler = f"[{handler}]({GITHUB_SOURCE_BASE_URL}/{source}#L{route.lineno})"
+        method = f"`{route.method}`" + (" (alias)" if route.alias_for else "")
+        anchor = route_anchor(route, route.method)
+        lines.append(f"| {method} | [`{flask_route_to_docs_route(route.route)}`](#{anchor}) | {handler} |")
 
-    for route, anchor in zip(routes, route_anchors, strict=True):
-        lines.extend(render_route(route, sampler, anchor))
-        lines.append("")
+    for route in routes:
+        lines.extend(["", *render_route(route, sampler)])
     return "\n".join(lines).rstrip() + "\n"
 
 
-def frontmatter_and_conventions(url_prefix: str) -> list[str]:
-    if url_prefix == "/api":
-        return [
-            "---",
-            "title: API Reference (Leader /api)",
-            "slug: /api-reference",
-            "toc_max_heading_level: 2",
-            "sidebar_class_name: sidebar-item--updated",
-            "---",
-            "",
-            "### Conventions",
-            "",
-            "- Only the leader Pioreactor has the `/api` endpoints exposed.",
-            "- Async endpoints return `202 Accepted` with a `task_id` and `result_url_path`.",
-            "- Poll `GET /unit_api/task_results/{task_id}` until `status` is `succeeded` or `failed`.",
-            "- `$broadcast` may be used in path parameters where documented to target all units/workers.",
-            "- File download endpoints return binary bodies; use the response content-type to handle them.",
-            "- Path parameters are shown inline in the endpoint URL.",
-            "- Request/response examples are the canonical shapes; omit optional fields you do not need.",
-            "- Errors have the following schema:",
-            "",
-            "```json",
-            "{",
-            '  "error": "Human-readable error message",',
-            '  "cause": "Human-readable cause (defaults to error if not set)",',
-            '  "remediation": "Suggested fix or next step",',
-            '  "status": 400',
-            "}",
-            "```",
-            "",
-            "Use `/api/workers/...` for worker-only targets (experiment-scoped jobs/logs) and `/api/units/...` when the leader is also a valid target; both accept `$broadcast` where supported.",
-            "",
-        ]
-
-    if url_prefix == "/unit_api":
-        return [
-            "---",
-            "title: API Reference (Unit /unit_api)",
-            "slug: /unit-api-reference",
-            "toc_max_heading_level: 2",
-            "sidebar_class_name: sidebar-item--updated",
-            "---",
-            "",
-            "### Conventions",
-            "",
-            "- All Pioreactors have the `/unit_api` endpoints exposed.",
-            "- Async endpoints return `202 Accepted` with a `task_id` and `result_url_path`.",
-            "- Poll `GET /unit_api/task_results/{task_id}` until `status` is `succeeded` or `failed`.",
-            "- File download endpoints return binary bodies; use the response content-type to handle them.",
-            "- Path parameters are shown inline in the endpoint URL.",
-            "- Request/response examples are the canonical shapes; omit optional fields you do not need.",
-            "- Errors have the following schema:",
-            "",
-            "```json",
-            "{",
-            '  "error": "Human-readable error message",',
-            '  "cause": "Human-readable cause (defaults to error if not set)",',
-            '  "remediation": "Suggested fix or next step",',
-            '  "status": 400',
-            "}",
-            "```",
-            "",
-        ]
-
-    return []
-
-
-def render_route(route: RouteInfo, sampler: LiveSampler | None, anchor: str) -> list[str]:
-    title = humanize_function_name(route.function_name)
-    lines = [
-        f"## {title} {{#{anchor}}}",
+def frontmatter_and_conventions(title: str, url_prefix: str) -> list[str]:
+    leader = url_prefix == "/api"
+    scope = "Leader" if leader else "Unit"
+    slug = "/api-reference" if leader else "/unit-api-reference"
+    example = "/api/experiments" if leader else "/unit_api/versions/app"
+    return [
+        "---",
+        f"title: API Reference ({scope} {url_prefix})",
+        f"slug: {slug}",
+        "toc_max_heading_level: 2",
+        "sidebar_class_name: sidebar-item--updated",
+        "---",
         "",
-        route_description(route, title),
+        f"# {title}",
         "",
-        "### Endpoint",
-        f"`{route.method} {flask_route_to_docs_route(route.route)}`",
+        (
+            "Send `/api` requests to the leader. Use `/api/workers/...` for workers and "
+            "`/api/units/...` when the leader is also a valid target. Some routes accept `$broadcast`."
+            if leader
+            else "Every Pioreactor serves `/unit_api`. For writes, you can include the unit hostname in "
+            "`X-Pioreactor-Target`. A mismatch returns `409 Conflict` before the operation runs."
+        ),
+        "",
+        "Replace `pioreactor.local` with the hostname of your " + ("leader." if leader else "unit."),
+        "",
+        "```sh",
+        f"curl 'http://pioreactor.local{example}'",
+        "```",
+        "",
+        "## Conventions",
+        "",
+        "- Replace path parameters such as `{experiment}` with URL-encoded values.",
+        "- Send JSON with `Content-Type: application/json` unless the endpoint specifies a file upload.",
+        "- Methods marked as aliases are supported for older clients. Use the linked method for new clients.",
+        "- Examples illustrate common requests and responses. File downloads use the response content type.",
+        "",
+        "### Asynchronous tasks",
+        "",
+        "When a `202 Accepted` response includes a `task_id`, poll `result_url_path` with `GET` on the "
+        "returned `unit`. For a registered worker, you can also poll "
+        "`GET /api/workers/{pioreactor_unit}/task_results/{task_id}` on the leader.",
+        "",
+        "Keep polling while the response is `202`. On `200`, check `status` for `succeeded` or `failed` "
+        "before reading `result`.",
+        "",
+        "```json",
+        json_dumps(TASK_RESPONSE["body"]),
+        "```",
+        "",
+        "### Errors",
+        "",
+        "JSON errors include the HTTP status and a message. This example shows a missing required field.",
+        "",
+        "```json",
+        json_dumps(
+            {
+                "error": "Invalid request body.",
+                "cause": "Object missing required field `experiment`",
+                "remediation": "Send a JSON object with the required fields: experiment.",
+                "status": 400,
+            }
+        ),
+        "```",
+        "",
     ]
 
-    request_lines = render_request(route)
-    if request_lines:
-        lines.extend(["", "### Request", "", *request_lines])
 
-    lines.extend(["", "### Response", "", "#### Success", ""])
-    response_example = live_response_example(route, sampler) if sampler else None
-    if response_example is None:
-        response_example = best_static_response_example(route)
+def render_route(route: RouteInfo, sampler: LiveSampler | None) -> list[str]:
+    title = humanize_function_name(route.function_name)
+    path = flask_route_to_docs_route(route.route)
+    anchor = route_anchor(route, route.method)
+    if route.alias_for:
+        target = route_anchor(route, route.alias_for)
+        return [
+            f"### {title} ({route.method} alias) {{#{anchor}}}",
+            "",
+            f"`{route.method} {path}` is a compatibility alias for [`{route.alias_for} {path}`](#{target}).",
+        ]
 
-    status = int(response_example.get("status", likely_success_status(route.method)))
-    status_text = HTTP_STATUS_TEXT.get(status, "")
-    lines.append(f"Status: `{status} {status_text}`" if status_text else f"Status: `{status}`")
+    lines = [f"## {title} {{#{anchor}}}", "", f"`{route.method} {path}`"]
+    if description := route_description(route):
+        lines.extend(["", description])
+    if request_lines := render_request(route):
+        lines.extend(["", *request_lines])
+
+    response = live_response_example(route, sampler) or best_static_response_example(route)
+    status = response["status"]
+    lines.extend(["", f"**Success** `{status} {HTTPStatus(status).phrase}`"])
     if is_time_series_route(route):
         lines.extend(
             [
                 "",
-                "Body shape: `series` is a list of series labels. `data` is a parallel list of point arrays, so `data[i]` contains the points for `series[i]`. Each point has `x` as an ISO-8601 UTC timestamp string and `y` as a number.",
+                "Each `series[i]` labels the points in `data[i]`. Each point has a UTC timestamp `x` and a numeric value `y`.",
             ]
         )
-    if "body" in response_example:
-        lines.extend(["", "Example body:", "", "```json", json_dumps(response_example["body"]), "```"])
-    else:
-        note = response_body_note(route)
-        lines.extend(["", note if note else "_No example body inferred._"])
+    if response == TASK_RESPONSE:
+        lines.extend(["", "Returns a [task ID and polling URL](#asynchronous-tasks)."])
+        return lines
+    if note := response_body_note(route):
+        lines.extend(["", note])
+    if "body" in response and status != 204:
+        lines.extend(["", "```json", json_dumps(response["body"]), "```"])
+    elif response.get("keys"):
+        lines.extend(["", "JSON fields include " + ", ".join(f"`{key}`" for key in response["keys"]) + "."])
     return lines
 
 
-def route_description(route: RouteInfo, title: str) -> str:
-    if not route.docstring:
-        return f"{title} endpoint."
-    paragraphs = route.docstring.strip().split("\n\n")
-    for index, paragraph in enumerate(paragraphs):
-        description = normalize_docstring_paragraph(paragraph)
-        next_paragraph = paragraphs[index + 1] if index + 1 < len(paragraphs) else ""
-        if description and is_docstring_prose_paragraph(paragraph, next_paragraph):
-            return description
-    return f"{title} endpoint."
+def route_description(route: RouteInfo) -> str:
+    # Render prose, never JSON, curl examples or unescaped MDX expressions.
+    for paragraph in route.docstring.split("\n\n"):
+        text = " ".join(paragraph.split())
+        if not text or text.endswith(":") or any(char in text for char in "{}<>"):
+            continue
+        if text.startswith(("```", "[", "$ ", "curl ", "http://", "https://")):
+            continue
+        return text
+    return ""
 
 
-def normalize_docstring_paragraph(paragraph: str) -> str:
-    return re.sub(r"\s+", " ", paragraph).strip()
-
-
-def is_docstring_prose_paragraph(paragraph: str, next_paragraph: str = "") -> bool:
-    lines = [line.strip() for line in paragraph.strip().splitlines() if line.strip()]
-    if not lines:
-        return False
-
-    text = " ".join(lines)
-    if not re.search(r"[A-Za-z]", text):
-        return False
-
-    # Raw Markdown/MDX braces, JSON-ish snippets, shell examples, and placeholder
-    # tokens are examples, not prose descriptions.
-    code_markers = ("```", "{", "}", "[", "]", "$ ", "curl ", "http://", "https://")
-    if any(line.startswith(code_markers) for line in lines):
-        return False
-    if any(marker in text for marker in ("{", "}", "<", ">")):
-        return False
-    if is_docstring_code_paragraph(next_paragraph) and not text.endswith((".", "?", "!")):
-        return False
-
-    return True
-
-
-def is_docstring_code_paragraph(paragraph: str) -> bool:
-    lines = [line.strip() for line in paragraph.strip().splitlines() if line.strip()]
-    if not lines:
-        return False
-    text = " ".join(lines)
-    code_markers = ("```", "{", "}", "[", "]", "$ ", "curl ", "http://", "https://")
-    return any(line.startswith(code_markers) for line in lines) or any(
-        marker in text for marker in ("{", "}", "<", ">")
-    )
+BODY_DESCRIPTIONS = {
+    "datasets": "Names from `GET /api/datasets/exportable`.",
+    "partition_by_unit": "Write a separate file for each unit.",
+    "experiment": "Experiment name.",
+    "included": "One boolean per measurement, in recorded order.",
+    "tags": "List of strings.",
+    "job_name": "Job to stop, such as `stirring`.",
+    "is_active": "`1` for active or `0` for inactive.",
+    "code": "Complete INI configuration text.",
+    "body": "Experiment profile in YAML.",
+    "calibration_data": "Contents of the calibration YAML file.",
+    "inputs": "Field names and values for the current step.",
+    "target_device": "Device to calibrate.",
+    "protocol_name": "Protocol registered for the target device.",
+    "args": "Positional command arguments.",
+    "options": "Named command options.",
+    "env": "Environment variables for the command.",
+    "utc_clock_time": "ISO 8601 timestamp in UTC.",
+    "started_at": "Experiment time zero as an RFC 3339 timestamp with a time zone.",
+    "start_time": "Inclusive start time with a UTC offset or `Z`.",
+    "end_time": "Inclusive end time with a UTC offset or `Z`.",
+    "timestamp": "Timestamp with a UTC offset or `Z`.",
+    "action": "One of `add`, `edit`, `confirm`, or `remove`.",
+    "pump_id": "Existing pump ID. Omit when adding a pump.",
+    "expected_step_id": "ID of the step these inputs apply to.",
+}
 
 
 def render_request(route: RouteInfo) -> list[str]:
+    rows: list[str] = []
+    for key in path_parameters(route.route):
+        rows.append(f"| `{key}` | path | string | Yes | {PATH_PARAM_DESCRIPTIONS.get(key, '')} |")
+    for key in route.required_query_keys + route.optional_query_keys:
+        required = "Yes" if key in route.required_query_keys else "No"
+        rows.append(
+            f"| `{key}` | query | {QUERY_PARAM_TYPES.get(key, 'string')} | {required} | {QUERY_PARAM_DESCRIPTIONS.get(key, '')} |"
+        )
+
+    body = request_body_example(route)
+    types = dict(route.body_key_types)
+    for key in documented_body_keys(route, route.required_body_keys + route.optional_body_keys):
+        required = "Yes" if key in route.required_body_keys else "No"
+        if key == "utc_clock_time" and route.function_name == "set_clock_time":
+            required = "Leader only"
+        rows.append(f"| `{key}` | JSON | {types[key]} | {required} | {BODY_DESCRIPTIONS.get(key, '')} |")
+
     lines: list[str] = []
-    params = path_parameters(route.route)
-    if params:
+    if rows:
         lines.extend(
             [
-                "#### Path Parameters",
-                "| Name | Type | Required | Description |",
-                "| ---- | ---- | -------- | ----------- |",
+                "| Parameter | In | Type | Required | Description |",
+                "| --------- | -- | ---- | -------- | ----------- |",
+                *rows,
             ]
         )
-        for param in params:
-            description = PATH_PARAM_DESCRIPTIONS.get(param, f"{humanize_identifier(param)}.")
-            lines.append(f"| {param} | string | Yes | {description} |")
-
-    if route.required_query_keys or route.optional_query_keys:
-        if lines:
-            lines.append("")
-        lines.extend(
-            [
-                "#### Query Parameters",
-                "| Name | Type | Required | Description |",
-                "| ---- | ---- | -------- | ----------- |",
-            ]
-        )
-        for key in route.required_query_keys:
-            description = QUERY_PARAM_DESCRIPTIONS.get(key, f"{humanize_identifier(key)}.")
-            param_type = QUERY_PARAM_TYPES.get(key, "string")
-            lines.append(f"| {key} | {param_type} | Yes | {description} |")
-        for key in route.optional_query_keys:
-            description = QUERY_PARAM_DESCRIPTIONS.get(key, f"{humanize_identifier(key)}.")
-            param_type = QUERY_PARAM_TYPES.get(key, "string")
-            lines.append(f"| {key} | {param_type} | No | {description} |")
-
-    body_example = request_body_example(route)
-    if body_example is not None:
-        body_key_types = dict(route.body_key_types)
-        required_body_keys = documented_body_keys(route, route.required_body_keys)
-        optional_body_keys = documented_body_keys(route, route.optional_body_keys)
-        if lines:
-            lines.append("")
-        lines.extend(["#### Request Body"])
-        if required_body_keys or optional_body_keys:
+    if body is not None:
+        if route.function_name == "set_clock_time":
             lines.extend(
-                ["", "| Name | Type | Required | Description |", "| ---- | ---- | -------- | ----------- |"]
+                ["", "Send the timestamp on the leader. Workers sync from the leader without a body."]
             )
-            for key in required_body_keys:
-                lines.append(
-                    f"| {key} | {body_key_types.get(key, json_type_name(body_example.get(key)))} | Yes | {humanize_identifier(key)}. |"
-                )
-            for key in optional_body_keys:
-                lines.append(
-                    f"| {key} | {body_key_types.get(key, json_type_name(body_example.get(key)))} | No | {humanize_identifier(key)}. |"
-                )
-            lines.append("")
-        lines.extend(["```json", json_dumps(body_example), "```"])
+        if route.function_name == "update_experiment":
+            lines.extend(["", "Include at least one of the listed JSON fields."])
+        lines.extend(["", "**Example request body**", "", "```json", json_dumps(body), "```"])
+    elif route.function_name == "upload_system_file":
+        lines.extend(
+            [
+                "",
+                "Send the file as the `file` field in `multipart/form-data`. The entire request must be under 60 MB.",
+            ]
+        )
+    elif route.function_name in {"import_dot_pioreactor_archive", "import_dot_pioreactor_from_zip"}:
+        lines.extend(["", "Send the ZIP file as the `archive` field in `multipart/form-data`."])
     return lines
 
 
@@ -976,17 +737,15 @@ def request_body_example(route: RouteInfo) -> dict[str, Any] | None:
         if short_name in JSON_BODY_EXAMPLES:
             return JSON_BODY_EXAMPLES[short_name]
 
-    keys = list(documented_body_keys(route, route.required_body_keys)) + list(
-        documented_body_keys(route, route.optional_body_keys)
-    )
+    keys = documented_body_keys(route, route.required_body_keys + route.optional_body_keys)
+    example = json_example_from_docstring(route.docstring)
+    if example is not None and (not keys or set(route.required_body_keys) <= example.keys() <= set(keys)):
+        return example
     if not keys:
-        docstring_example = json_example_from_docstring(route.docstring)
-        return docstring_example if isinstance(docstring_example, dict) else None
-    body_key_types = dict(route.body_key_types)
-    return {
-        key: KNOWN_BODY_KEY_EXAMPLES.get(key, example_value_for_unknown_key(key, body_key_types.get(key)))
-        for key in keys
-    }
+        return None
+    types = dict(route.body_key_types)
+    defaults = {"boolean": True, "integer": 1, "number": 1.0, "array": [], "object": {}}
+    return {key: KNOWN_BODY_KEY_EXAMPLES.get(key, defaults.get(types[key], f"example_{key}")) for key in keys}
 
 
 def documented_body_keys(route: RouteInfo, keys: tuple[str, ...]) -> tuple[str, ...]:
@@ -998,141 +757,114 @@ def documented_body_keys(route: RouteInfo, keys: tuple[str, ...]) -> tuple[str, 
     return tuple(key for key in keys if key not in compatibility_only)
 
 
-def example_value_for_unknown_key(key: str, json_type: str | None = None) -> Any:
-    if json_type == "boolean":
-        return True
-    if json_type == "integer":
-        return 1
-    if json_type == "number":
-        return 1.0
-    if json_type == "array":
-        return []
-    if json_type == "object":
-        return {}
-    if key.endswith("_at") or key.endswith("_time"):
-        return "2026-01-01T00:00:00Z"
-    if key.startswith("is_") or key.startswith("has_") or key.startswith("should_"):
-        return True
-    if key.endswith("_count"):
-        return 1
-    if key.endswith("_ml"):
-        return 1.0
-    return f"example_{key}"
-
-
-def json_example_from_docstring(docstring: str) -> Any | None:
-    fenced_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", docstring, flags=re.DOTALL)
-    candidates = [fenced_match.group(1)] if fenced_match else []
-    brace_match = re.search(r"(\{(?:.|\n)*\})", docstring)
-    if brace_match:
-        candidates.append(brace_match.group(1))
-
-    for candidate in candidates:
-        cleaned = re.sub(r",(\s*[}\]])", r"\1", candidate)
-        cleaned = re.sub(r"<([^>]+)>", r'"\1"', cleaned)
-        try:
-            return json.loads(cleaned)
-        except json.JSONDecodeError:
-            continue
-    return None
+def json_example_from_docstring(docstring: str) -> dict[str, Any] | None:
+    # A later paragraph may contain response JSON. Read only the request object.
+    marker = re.search(r"(?:JSON (?:request )?body:|```json)\s*(?=\{)", docstring, re.IGNORECASE)
+    if not marker:
+        return None
+    try:
+        example, _ = json.JSONDecoder().raw_decode(docstring[marker.end() :])
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(example, dict) or "<" in str(example):
+        return None
+    return example
 
 
 def best_static_response_example(route: RouteInfo) -> dict[str, Any]:
-    if is_time_series_route(route):
-        return {"status": 200, "body": time_series_response_shape_example()}
-    if route.function_name == "get_installed_plugins":
-        return {
-            "status": 200,
-            "body": [
-                {
-                    "name": "my-example-plugin",
-                    "version": "0.2.0",
-                    "description": "Plugin description.",
-                    "homepage": "https://docs.pioreactor.com",
-                    "source": "plugins/example_plugin.py",
-                    "author": "Pioreactor",
-                }
-            ],
-        }
-    if route.function_name == "get_job_settings":
-        return {"status": 200, "body": {"settings": {"target_rpm": "200"}}}
-    if route.function_name == "get_job_setting":
-        return {"status": 200, "body": {"target_rpm": "200"}}
-    if route.function_name in {"list_system_path"}:
-        return {
-            "status": 200,
-            "body": {
-                "current": "/home/pioreactor/.pioreactor",
-                "dirs": ["experiment_profiles", "plugins", "storage"],
-                "files": ["config.ini", "unit_config.ini"],
-            },
-        }
-    if "logs" in route.function_name:
-        return {
-            "status": 200,
-            "body": [
-                {
-                    "timestamp": "2026-01-01T00:00:00Z",
-                    "level": "INFO",
-                    "message": "Log message.",
-                    "task": "stirring",
-                    "source": "app",
-                    "pioreactor_unit": "pio01",
-                    "experiment": "testing_experiment",
-                }
-            ],
-        }
-    if route.function_name in {"create_experiment", "update_experiment", "get_experiment"}:
-        return {
-            "status": 201 if route.function_name == "create_experiment" else 200,
-            "body": {
-                "experiment": "testing_experiment",
-                "created_at": "2026-01-01T00:00:00Z",
-                "started_at": "2026-01-01T00:00:00Z",
-                "description": "Experiment notes.",
-                "delta_hours": 0,
-                "worker_count": 1,
-                "tags": ["screening"],
-            },
-        }
-    if route.function_name in {"get_calibrations_by_device"}:
-        return {"status": 200, "body": [{"calibration_name": "example_calibration", "is_active": True}]}
-    if route.function_name in {"get_calibration"}:
-        return {"status": 200, "body": {"calibration_name": "example_calibration", "is_active": True}}
-    if route.function_name in {"get_estimator"}:
-        return {"status": 200, "body": {"estimator_name": "example_estimator", "is_active": True}}
-    if route.function_name == "upload_system_file":
-        return {
-            "status": 201,
-            "body": {"message": "File successfully uploaded", "save_path": "/tmp/file.zip"},
-        }
-    if route.function_name == "preview_exportable_dataset":
-        return {
-            "status": 200,
-            "body": [
-                {
-                    "timestamp": "2026-01-01T00:00:00Z",
-                    "pioreactor_unit": "pio01",
-                    "experiment": "testing_experiment",
-                }
-            ],
-        }
+    if "body" in route.response or route.response["status"] == 204:
+        return route.response
+    body = sample_body(route)
+    return {**route.response, "body": body} if body is not None else route.response
 
-    response_examples = [
-        example
-        for example in route.response_examples
-        if "body" not in example or is_helpful_static_example_body(example["body"])
-    ]
-    if response_examples:
-        preferred_status = likely_success_status(route.method)
-        for example in response_examples:
-            if example.get("status") == preferred_status:
-                return dict(example)
-        return dict(response_examples[0])
-    return {"status": likely_success_status(route.method)}
+
+def sample_body(route: RouteInfo) -> dict[str, Any] | list[dict[str, Any]] | None:
+    name = route.function_name
+    if is_time_series_route(route):
+        return time_series_response_shape_example()
+    if name == "get_installed_plugins":
+        return [
+            {
+                "name": "my-example-plugin",
+                "version": "0.2.0",
+                "description": "Plugin description.",
+                "homepage": "https://docs.pioreactor.com",
+                "source": "plugins/example_plugin.py",
+                "author": "Pioreactor",
+            }
+        ]
+    if name == "get_experiment_job":
+        return {"job_name": "stirring", "job_id": 42, "state": "disconnected", "settings": {}}
+    if name in {"get_unit_active", "set_unit_active"}:
+        return {"is_active": 1}
+    if name in {"list_system_path", "get_unit_system_path"}:
+        return {
+            "current": "/home/pioreactor/.pioreactor",
+            "dirs": ["experiment_profiles", "plugins", "storage"],
+            "files": ["config.ini", "unit_config.ini"],
+        }
+    if route.method == "GET" and "logs" in name:
+        return [
+            {
+                "timestamp": "2026-01-01T00:00:00Z",
+                "level": "INFO",
+                "message": "Log message.",
+                "task": "stirring",
+                "pioreactor_unit": "pio01",
+                "experiment": "testing_experiment",
+            }
+        ]
+    if name in {
+        "create_experiment",
+        "update_experiment",
+        "get_experiment",
+        "get_experiments",
+        "get_latest_experiment",
+    }:
+        experiment = {
+            **JSON_BODY_EXAMPLES["CreateExperimentRequest"],
+            "created_at": "2026-01-01T00:00:00Z",
+            "started_at": "2026-01-01T00:00:00Z",
+            "delta_hours": 0,
+            "worker_count": 0,
+        }
+        return [experiment] if name == "get_experiments" else experiment
+    if name in {"get_calibrations_by_device", "get_calibration"}:
+        calibration = {
+            "pioreactor_unit": "pio01",
+            "calibration_name": "example_calibration",
+            "is_active": True,
+        }
+        return [calibration] if name == "get_calibrations_by_device" else calibration
+    if name == "get_estimator":
+        return {"estimator_name": "example_estimator", "is_active": True}
+    if name == "upload_system_file":
+        return {"message": "File successfully uploaded", "save_path": "/tmp/file.zip"}
+    if name == "preview_exportable_dataset":
+        return [
+            {
+                "timestamp": "2026-01-01T00:00:00Z",
+                "pioreactor_unit": "pio01",
+                "experiment": "testing_experiment",
+            }
+        ]
+    return None
 
 
 def response_body_note(route: RouteInfo) -> str | None:
+    if route.function_name in {"get_task_status", "get_task_result_for_worker"}:
+        return "While the task is pending, polling returns `202 Accepted`. A `200 OK` response reports `succeeded` or `failed`."
+    if route.function_name in {
+        "start_calibration_session",
+        "get_calibration_session",
+        "abort_calibration_session",
+        "abort_calibration_session_route",
+    }:
+        return "Returns the calibration `session` and its current `step`."
+    if route.function_name in {"get_unit_system_path", "list_system_path"}:
+        return "Directories return a JSON listing. A file path returns the file contents."
+    if route.function_name == "add_worker":
+        return "A new worker returns `201 Created` with `added_at`. An existing worker returns `200 OK`."
     if route.function_name in {
         "get_shared_config",
         "get_specific_config_for_pioreactor_unit",
@@ -1142,21 +874,8 @@ def response_body_note(route: RouteInfo) -> str | None:
         return "_Response body is plain text._"
     if route.function_name == "get_installed_plugin":
         return "_Response body is the plugin Python source as plain text._"
-    if "zipped" in route.function_name or route.function_name == "import_dot_pioreactor_archive":
-        return "_Response body is binary file data._"
-    if route.function_name in {
-        "reboot_unit",
-        "shutdown_unit",
-        "start_calibration_session",
-        "get_calibration_session",
-        "abort_calibration_session",
-        "advance_calibration_session",
-        "create_calibration",
-        "delete_calibration",
-        "delete_estimator",
-        "update_job",
-    }:
-        return "_No success response body._"
+    if "zipped" in route.function_name or (route.method == "GET" and route.route.endswith(".jpg")):
+        return "The response contains binary file data."
     return None
 
 
@@ -1180,31 +899,9 @@ def time_series_response_shape_example() -> dict[str, Any]:
     }
 
 
-def is_helpful_static_example_body(value: Any) -> bool:
-    return not contains_unhelpful_placeholder(value)
-
-
-def contains_unhelpful_placeholder(value: Any) -> bool:
-    if isinstance(value, str):
-        return bool(re.fullmatch(r"<[^>]+>", value)) and value != "<truncated>"
-    if isinstance(value, list):
-        return any(contains_unhelpful_placeholder(item) for item in value)
-    if isinstance(value, dict):
-        return any(contains_unhelpful_placeholder(item) for item in value.values())
-    return False
-
-
-def likely_success_status(method: str) -> int:
-    if method == "POST":
-        return 201
-    if method in {"PATCH", "PUT"}:
-        return 200
-    return 200
-
-
 def build_live_sampler(base_url: str, timeout_seconds: float) -> LiveSampler | None:
     sampler = LiveSampler(base_url=base_url.rstrip("/"), timeout_seconds=timeout_seconds)
-    if fetch_json(sampler, "/api/health") is None and fetch_json(sampler, "/unit_api/health") is None:
+    if fetch_json(sampler, "/unit_api/health") is None:
         return None
 
     latest_experiment = fetch_json(sampler, "/api/experiments/latest")
@@ -1222,35 +919,37 @@ def build_live_sampler(base_url: str, timeout_seconds: float) -> LiveSampler | N
 
 
 def live_response_example(route: RouteInfo, sampler: LiveSampler | None) -> dict[str, Any] | None:
-    if sampler is None or route.method != "GET" or should_skip_live_get(route.route):
+    # Some GET handlers start fanout tasks. Generating docs must not queue work.
+    if (
+        sampler is None
+        or route.method != "GET"
+        or route.response["status"] == 202
+        or should_skip_live_get(route.route)
+    ):
         return None
-    path = route_with_examples(route.route, sampler)
-    try:
-        request = urllib.request.Request(sampler.base_url + path, method="GET")
-        with urllib.request.urlopen(request, timeout=sampler.timeout_seconds) as response:
-            content_type = response.headers.get("Content-Type", "")
-            if "application/json" not in content_type:
-                return {"status": response.status}
-            body = json.loads(response.read().decode("utf-8"))
-            return {"status": response.status, "body": shrink_json(body)}
-    except (OSError, TimeoutError, urllib.error.URLError, urllib.error.HTTPError, json.JSONDecodeError):
-        return None
+    body = fetch_json(sampler, route_with_examples(route.route, sampler))
+    return {"status": 200, "body": shrink_json(body)} if body is not None else None
 
 
 def fetch_json(sampler: LiveSampler, path: str) -> Any | None:
     try:
         request = urllib.request.Request(sampler.base_url + path, method="GET")
         with urllib.request.urlopen(request, timeout=sampler.timeout_seconds) as response:
-            if "application/json" not in response.headers.get("Content-Type", ""):
+            if response.status != 200 or "application/json" not in response.headers.get("Content-Type", ""):
                 return None
             return json.loads(response.read().decode("utf-8"))
-    except (OSError, TimeoutError, urllib.error.URLError, urllib.error.HTTPError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
 
 
 def should_skip_live_get(route: str) -> bool:
     skipped_fragments = (
-        "zipped_",
+        "zipped",
+        "/config/",
+        "/camera",
+        "/plugins/installed",
+        "/workers/discover",
+        "/task_results/",
         "/system/path",
         "/system_logs",
         "/logs",
@@ -1304,25 +1003,9 @@ def flask_route_to_docs_route(route: str) -> str:
 
 
 def humanize_function_name(name: str) -> str:
-    return humanize_identifier(name).title()
-
-
-def humanize_identifier(name: str) -> str:
-    return name.replace("_", " ")
-
-
-def json_type_name(value: Any) -> str:
-    if isinstance(value, bool):
-        return "boolean"
-    if isinstance(value, int | float):
-        return "number"
-    if isinstance(value, list):
-        return "array"
-    if isinstance(value, dict):
-        return "object"
-    if value is None:
-        return "null"
-    return "string"
+    acronyms = {"led": "LED", "pwm": "PWM", "usb": "USB", "utc": "UTC", "ipv4": "IPv4"}
+    name = name.replace("export_exportable_datasets", "export_datasets")
+    return " ".join(acronyms.get(word, word.capitalize()) for word in name.removesuffix("_route").split("_"))
 
 
 def json_dumps(value: Any) -> str:
