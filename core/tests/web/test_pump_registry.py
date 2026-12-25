@@ -110,6 +110,34 @@ def test_upgrade(tmp_path: Path) -> None:
     assert calibrations.load_active_calibration(registry.installed()[0].id) == cal
 
 
+def test_upgrade_keeps_the_port_in_use_when_a_role_is_assigned_twice(tmp_path: Path) -> None:
+    (tmp_path / "config.ini").write_text(
+        "[PWM]\n1=stirring\n2=media\n3=alt_media\n4=waste\n5=heating\n[cluster.topology]\nleader_hostname=leader\nleader_address=localhost\n"
+    )
+    (tmp_path / "unit_config.ini").write_text("[PWM]\n2=waste\n")
+    port_in_use = registry.cfg.get_config.__wrapped__().get("PWM_reverse", "waste")
+    with patch("pioreactor.logging.create_logger") as logger:
+        result = CliRunner().invoke(pumps, ["migrate"])
+    assert result.exit_code == 0, result.output
+    assert {p.role: p.port for p in registry.installed()} == {"alt_media": "3", "waste": port_in_use}
+    messages = [call.args[0] for call in logger.return_value.warning.call_args_list]
+    assert any("`waste`" in message and "ignored port 2" in message for message in messages)
+
+
+@pytest.mark.parametrize("contents", [b"calibration_type: nope\n", b"{unclosed: [", b"\xff\xfe\x00"])
+def test_upgrade_warns_about_an_unreadable_calibration(tmp_path: Path, contents: bytes) -> None:
+    (tmp_path / "unit_config.ini").write_text("[PWM]\n2=media\n")
+    cal = pump.get_default_calibration()
+    cal.calibration_name = "broken"
+    cal.set_as_active_calibration_for_device("media_pump")
+    (calibrations.CALIBRATION_PATH / "media_pump" / "broken.yaml").write_bytes(contents)
+    with patch("pioreactor.logging.create_logger") as logger:
+        result = CliRunner().invoke(pumps, ["migrate"])
+    assert result.exit_code == 0, result.output
+    assert [p.id for p in registry.installed()] == ["media_pump"]
+    assert "without a usable active calibration" in logger.return_value.warning.call_args.args[0]
+
+
 def test_reject_conflicts_and_placeholders() -> None:
     values = {"name": "feed", "role": "media", "port": "2", "tracking": "inflow"}
     registry.update_registry("add", values=values)

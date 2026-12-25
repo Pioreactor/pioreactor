@@ -10,7 +10,9 @@ from pioreactor.utils import cache
 from pioreactor.utils import is_pio_job_running
 from pioreactor.utils import local_persistent_storage
 
-ROLES = ("media", "alt_media", "waste")
+type Role = Literal["media", "alt_media", "waste"]
+
+ROLES: tuple[Role, ...] = ("media", "alt_media", "waste")
 REQUIRED_ROLES = {
     "chemostat": ("media", "waste"),
     "turbidostat": ("media", "waste"),
@@ -24,7 +26,7 @@ class Pump(msgspec.Struct, forbid_unknown_fields=True):
     name: str
     port: str
     tracking: Literal["inflow", "outflow", "untracked"]
-    role: Literal["media", "alt_media", "waste"] | None = None
+    role: Role | None = None
     model: Literal["peristaltic-v1.0"] = "peristaltic-v1.0"
 
     def __post_init__(self) -> None:
@@ -127,27 +129,21 @@ def inventory() -> dict:
 
 
 def legacy_pumps(pwm: dict[str, str]) -> list[Pump]:
-    pumps: list[Pump] = []
-    for port, role in pwm.items():
-        if role not in ROLES:
-            continue
-        if any(p.role == role for p in pumps):
-            raise ValueError(f"Multiple PWM ports for {role}. Resolve the duplicate before migration.")
-        device = role + "_pump"
-        # The existing device key becomes an immutable installation ID, even after role changes.
-        pumps.append(
-            msgspec.convert(
-                dict(
-                    id=device,
-                    name=role,
-                    port=port,
-                    role=role,
-                    tracking="outflow" if role == "waste" else "inflow",
-                ),
-                type=Pump,
-            )
+    # A role assigned to several ports ran on the last one, as PWM_reverse keeps one port per role.
+    ports = {load: port for port, load in pwm.items()}
+    pumps = [
+        Pump(
+            # The existing device key becomes an immutable installation ID, even after role changes.
+            id=role + "_pump",
+            name=role,
+            port=ports[role],
+            role=role,
+            tracking="outflow" if role == "waste" else "inflow",
         )
-    return pumps
+        for role in ROLES
+        if role in ports
+    ]
+    return sorted(pumps, key=lambda p: p.port)
 
 
 def validate_ports(pwm: dict[str, str], pumps: list[Pump]) -> None:
@@ -213,28 +209,38 @@ def update_registry(action: str, pump_id: str = "", values: dict | None = None) 
 
     for pump in imported:
         if pump in pumps:
-            warn_if_uncalibrated(pump)
+            warn_about_import(pump, pwm)
 
     if action == "remove":
         with local_persistent_storage("active_calibrations") as active:
             active.pop(pump_id, None)
 
 
-def warn_if_uncalibrated(pump: Pump) -> None:
+def warn_about_import(pump: Pump, pwm: dict[str, str]) -> None:
     from pioreactor.calibrations import load_active_calibration
     from pioreactor.logging import create_logger
     from pioreactor.structs import SimplePeristalticPumpCalibration
     from pioreactor.whoami import UNIVERSAL_EXPERIMENT
 
+    logger = create_logger("pumps", experiment=UNIVERSAL_EXPERIMENT)
+
+    unused_ports = [port for port, load in pwm.items() if load == pump.role and port != pump.port]
+    if unused_ports:
+        logger.warning(
+            f"`{pump.name}` was assigned to several PWM ports. Imported it on port {pump.port}, the one in use, "
+            f"and ignored port {', '.join(unused_ports)}. Check the connection in Inventory."
+        )
+
     try:
         active = load_active_calibration(pump.id)
-    except FileNotFoundError:
+    except (OSError, ValueError):
+        # Missing or unreadable. The pump is already imported, so this must not fail the software update.
         active = None
     if (
         not isinstance(active, SimplePeristalticPumpCalibration)
         or active.calibration_name == "__default_pump_calibration"
     ):
-        create_logger("pumps", experiment=UNIVERSAL_EXPERIMENT).warning(
-            f"Imported pump `{pump.name}` on PWM port {pump.port} without an active user calibration. "
+        logger.warning(
+            f"Imported pump `{pump.name}` on PWM port {pump.port} without a usable active calibration. "
             "Check the connection and calibrate the pump in Inventory, or remove it if unused."
         )
