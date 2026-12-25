@@ -770,6 +770,10 @@ def _render_merged_config_from_disk(specific_config_text: str | None = None) -> 
         else _read_config_text(_get_unit_specific_config_path())
     )
     merged = build_config(redact_config(shared_config_text), redact_config(effective_specific_text))
+    if specific_config_text is None:
+        from pioreactor.pump_registry import apply_pump_assignments
+
+        apply_pump_assignments(merged)
     return merged.as_dict()
 
 

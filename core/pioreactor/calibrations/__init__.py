@@ -20,6 +20,7 @@ Device = TypeVar("Device", bound=str)
 
 __all__ = [
     "CALIBRATION_PATH",
+    "load_active_pump_calibration_for_role",
     "CalibrationProtocol",
     "get_calibration_protocols",
     "list_devices",
@@ -58,6 +59,22 @@ def load_active_calibration(device: Device) -> structs.AnyCalibration | None:
         return None
 
     return load_calibration(device, str(active_cal_name))
+
+
+def load_active_pump_calibration_for_role(
+    device: pt.PumpCalibrationDevices,
+) -> structs.SimplePeristalticPumpCalibration | None:
+    """Resolve a role like media_pump to the installation that currently owns it."""
+    from pioreactor import pump_registry
+
+    pumps = pump_registry.read_registry()
+    if pumps is None:
+        return load_active_calibration(device)
+    pump = pump_registry.for_device(pumps, device)
+    if pump is None:
+        return None
+    calibration = load_active_calibration(pump.id)
+    return calibration if isinstance(calibration, structs.SimplePeristalticPumpCalibration) else None
 
 
 def load_calibration(device: Device, calibration_name: str) -> structs.AnyCalibration:

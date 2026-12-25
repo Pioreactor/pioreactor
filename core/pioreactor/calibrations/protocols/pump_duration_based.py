@@ -66,11 +66,12 @@ def _get_execute_pump_for_device(pump_device: str) -> Callable:
     from pioreactor.actions.pump import add_media
     from pioreactor.actions.pump import remove_waste
 
-    if pump_registry.read_registry() is not None:
+    pumps = pump_registry.read_registry()
+    if pumps is not None:
         from functools import partial
         from pioreactor.actions.pump import run_pump
 
-        pump = next((p for p in pump_registry.installed() if p.id == pump_device), None)
+        pump = next((p for p in pumps if p.id == pump_device), None)
         if not pump:
             raise ValueError("This pump is no longer installed.")
         return partial(run_pump, pump.name)

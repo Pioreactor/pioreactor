@@ -602,6 +602,9 @@ def _render_leader_merged_config() -> dict[str, dict[str, str]]:
         redact_config(_read_text(_get_shared_config_path())),
         redact_config(_read_text(_get_leader_unit_specific_config_path(), allow_missing=True)),
     )
+    from pioreactor.pump_registry import apply_pump_assignments
+
+    apply_pump_assignments(config)
     return config.as_dict()
 
 
@@ -4973,6 +4976,7 @@ def worker_pumps(pioreactor_unit: str) -> ResponseReturnValue:
         if request.method == "POST":
             payload = to_builtins(decode_request_body(structs.PumpChange))
             response = post_into_unit(worker, "/unit_api/pumps", json=payload, timeout=15)
+            cache.invalidate_merged_config_cache(pioreactor_unit)
         else:
             response = get_from_unit(worker, "/unit_api/pumps", timeout=10)
         response.raise_for_status()

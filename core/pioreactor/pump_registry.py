@@ -71,8 +71,8 @@ def device_label(device: str) -> str:
     return "Removed pump" if re.fullmatch(r"pump_[0-9a-f]{32}", device) else device
 
 
-def for_device(device: str) -> Pump | None:
-    return next((p for p in installed() if p.role and device == p.role + "_pump"), None)
+def for_device(pumps: list[Pump], device: str) -> Pump | None:
+    return next((p for p in pumps if p.role and device == p.role + "_pump"), None)
 
 
 def missing_roles(roles: tuple[str, ...]) -> list[str]:
@@ -88,6 +88,22 @@ def read_pwm() -> dict[str, str]:
         cfg.resolve_global_config_path().read_text(), local.read_text() if local.exists() else ""
     )
     return dict(config["PWM"]) if "PWM" in config else {}
+
+
+def apply_pump_assignments(config: cfg.ConfigParserMod) -> None:
+    """Project the installed pumps into a fresh runtime config, never a file being validated."""
+    pumps = read_registry()
+    if pumps is None:
+        return
+    pwm = dict(config["PWM"]) if "PWM" in config else {}
+    for port, load in pwm.items():
+        if load in ROLES:
+            pwm[port] = ""
+    for pump in pumps:
+        if not pwm.get(pump.port):
+            pwm[pump.port] = pump.assignment
+    config["PWM"] = pwm
+    config["PWM_reverse"] = config.invert_section("PWM")
 
 
 def available_ports(pwm: dict[str, str]) -> list[str]:

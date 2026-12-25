@@ -64,6 +64,35 @@ class ConfigParserMod(configparser.ConfigParser):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, allow_no_value=True, **kwargs)
 
+    # Persistent storage itself needs config. Defer the overlay until the first
+    # PWM lookup, then keep the same process-local snapshot as the other sections.
+    _load_pumps = False
+
+    def _ensure_pwm(self, section: _ConfigSectionName) -> None:
+        if self._load_pumps and section in ("PWM", "PWM_reverse"):
+            from pioreactor.pump_registry import apply_pump_assignments
+
+            self._load_pumps = False
+            try:
+                apply_pump_assignments(self)
+            except Exception:
+                self._load_pumps = True
+                raise
+
+    def __getitem__(self, key: _ConfigSectionName) -> configparser.SectionProxy:
+        self._ensure_pwm(key)
+        return super().__getitem__(key)
+
+    def has_option(self, section: _ConfigSectionName, option: str) -> bool:
+        self._ensure_pwm(section)
+        return super().has_option(section, option)
+
+    def items(self, section: Any = _FALLBACK_SENTINEL, **kwargs: Any) -> Any:  # type: ignore[override]
+        if section is _FALLBACK_SENTINEL:
+            return super().items(**kwargs)
+        self._ensure_pwm(section)
+        return super().items(section, **kwargs)
+
     def as_dict(self) -> dict[str, dict[str, str]]:
         """Serialize the merged config without reporting deprecated options as individual reads."""
         return {
@@ -149,6 +178,7 @@ class ConfigParserMod(configparser.ConfigParser):
             raise
 
     def get(self, section: str, option: str, *args: Any, **kwargs: Any) -> Any:  # type: ignore[override]
+        self._ensure_pwm(section)
         fallback = kwargs.get("fallback", _CONFIGPARSER_UNSET)
 
         if (section, option) in _DEPRECATED_OPTIONS and (section, option) not in _warned_deprecated_options:
@@ -385,8 +415,8 @@ def get_config() -> ConfigParserMod:
         print(e)
         pass
 
-    config = _apply_runtime_config_sections(config)
-
+    _apply_runtime_config_sections(config)
+    config._load_pumps = True
     return config
 
 

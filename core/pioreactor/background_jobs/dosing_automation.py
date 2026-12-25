@@ -16,10 +16,10 @@ from pioreactor.actions.pump import add_media
 from pioreactor.actions.pump import remove_waste
 from pioreactor.automations import events
 from pioreactor.automations.base import AutomationJob
+from pioreactor.calibrations import load_active_pump_calibration_for_role
 from pioreactor.config import config
 from pioreactor.logging import create_logger
 from pioreactor.utils import is_pio_job_running
-from pioreactor.utils import local_persistent_storage
 from pioreactor.utils import SummableDict
 
 
@@ -30,17 +30,14 @@ def check_pump_calibrations_and_pwm_channels_are_configured(
     by_device = {p.role + "_pump": p for p in pumps or [] if p.role}
     if pumps is not None:
         pump_registry.validate_ports(pump_registry.read_pwm(), list(by_device.values()))
-    with local_persistent_storage("active_calibrations") as cache:
-        for pump_device in pump_devices:
-            pump = by_device.get(pump_device)
-            if pumps is not None and not pump:
-                raise exc.CalibrationError(f"No installed pump assigned to `{pump_device}`.")
-            if (pump.id if pump else pump_device) not in cache:
-                name = pump.name if pump else pump_device.removesuffix("_pump").replace("_", "-").title()
-                raise exc.CalibrationError(f"{name} pump calibration must be performed first.")
-
     for pump_device in pump_devices:
-        if pump_device in by_device:
+        pump = by_device.get(pump_device)
+        if pumps is not None and not pump:
+            raise exc.CalibrationError(f"No installed pump assigned to `{pump_device}`.")
+        if load_active_pump_calibration_for_role(pump_device) is None:
+            name = pump.name if pump else pump_device.removesuffix("_pump").replace("_", "-").title()
+            raise exc.CalibrationError(f"{name} pump calibration must be performed first.")
+        if pump:
             continue
         pump_name = pump_device.removesuffix("_pump")
         if (

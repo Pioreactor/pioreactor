@@ -261,3 +261,37 @@ def test_pump_labels_follow_renames_without_rekeying_calibrations(client: FlaskC
         assert details["is_active"]
     assert runner.invoke(pumps, ["remove", "Wash_water"]).exit_code == 0
     assert registry.device_label(device) == "Removed pump"
+
+
+def test_runtime_and_merged_pwm_follow_registry(
+    client: FlaskClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DOT_PIOREACTOR", str(tmp_path))
+    (tmp_path / "unit_config.ini").write_text("[PWM]\n2=media\n4=fan\n")
+    registry.update_registry("migrate")
+    registry.update_registry("edit", "media_pump", {"port": "3", "role": "alt_media"})
+    runtime = registry.cfg.get_config.__wrapped__()
+    assert runtime.has_option("PWM_reverse", "alt_media")
+    assert runtime.get("PWM_reverse", "alt_media") == "3"
+    assert runtime["PWM"]["2"] == ""
+    assert runtime["PWM"]["4"] == "fan"
+    assert "media" not in runtime["PWM_reverse"]
+    merged = client.get("/unit_api/config/merged").get_json()
+    assert merged["PWM"] == dict(runtime["PWM"])
+    assert merged["PWM_reverse"] == dict(runtime["PWM_reverse"])
+    registry.update_registry("remove", "media_pump")
+    assert "media" not in registry.cfg.get_config.__wrapped__()["PWM_reverse"]
+    assert registry.read_pwm()["2"] == "media"
+
+
+def test_role_lookup_follows_reassignment_without_moving_calibration(tmp_path: Path) -> None:
+    (tmp_path / "unit_config.ini").write_text("[PWM]\n2=media\n")
+    cal = pump.get_default_calibration()
+    cal.calibration_name = "original"
+    cal.set_as_active_calibration_for_device("media_pump")
+    registry.update_registry("migrate")
+    registry.update_registry("edit", "media_pump", {"role": "alt_media"})
+    registry.update_registry("add", values=dict(name="fresh", port="3", tracking="inflow", role="media"))
+    assert calibrations.load_active_pump_calibration_for_role("media_pump") is None
+    assert calibrations.load_active_pump_calibration_for_role("alt_media_pump") == cal
+    assert calibrations.load_active_calibration("media_pump") == cal

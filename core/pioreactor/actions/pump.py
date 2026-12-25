@@ -296,8 +296,8 @@ def _pump_action(
     if logger is None:
         logger = create_logger(action_name, experiment=experiment, unit=unit)
 
-    if installation is None and pump_registry.read_registry() is not None:
-        installation = pump_registry.for_device(pump_device)
+    if installation is None and (pumps := pump_registry.read_registry()) is not None:
+        installation = pump_registry.for_device(pumps, pump_device)
         if installation is None:
             logger.warning(f"Skipping {action_name}: no pump assigned to `{pump_device}`.")
             return 0.0
