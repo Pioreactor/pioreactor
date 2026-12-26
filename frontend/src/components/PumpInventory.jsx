@@ -34,15 +34,10 @@ const labels = {
   outflow: "Outflow",
   untracked: "Untracked",
 };
+const peristaltic = { name: "Peristaltic", version: "v1.0", src: "/static/svgs/peristaltic-v1.0.svg" };
 const aerationKit = { name: "Aeration kit", src: "/static/svgs/aeration-kit.svg" };
-const models = [
-  { name: "Peristaltic", version: "v1.0", src: "/static/svgs/peristaltic-v1.0.svg" },
-  aerationKit,
-  { name: "Peristaltic", version: "v1.5", src: "/static/svgs/peristaltic-v1.5.svg" },
-  { name: "Peristaltic", version: "v2.0", src: "/static/svgs/peristaltic-v2.0.svg", requiresV2: true },
-  { name: "Syringe", src: "/static/svgs/syringe-pump.svg", requiresV2: true },
-];
-const modelFor = (pump) => isAerationKit(pump) ? aerationKit : models[0];
+const models = [peristaltic, aerationKit];
+const modelFor = (pump) => isAerationKit(pump) ? aerationKit : peristaltic;
 const noRole = "Not assigned";
 const roles = { Inflow: ["Media", "Alternate media"], Outflow: ["Waste"], Untracked: [] };
 function image(model, width, height) {
@@ -84,11 +79,10 @@ function Editor({ unit, pumps, current, close, save, saving, error }) {
   const [role, setRole] = useState(labels[current?.role] ?? noRole);
   const available = roles[tracking].filter((r) => !others.some((p) => labels[p.role] === r));
   const duplicate = others.some((p) => p.name.toLowerCase() === name.trim().toLowerCase());
-  const restricted = unit.hat !== "2.0";
   const illustrated = illustratedHats.includes(unit.hat);
   const title = current ? "Edit pump" : "Add pump";
   const aeration = model === aerationKit;
-  const valid = aeration || (model === models[0] && name.trim() && !duplicate);
+  const valid = aeration || (name.trim() && !duplicate);
   const portPicker = illustrated ? (
     <PwmPortPicker value={port} freePorts={ports} otherPumps={others} onChange={setPort} />
   ) : (
@@ -134,12 +128,11 @@ function Editor({ unit, pumps, current, close, save, saving, error }) {
             {models.map((m) => {
               const selected = m === model;
               const installed = m === aerationKit && pumps.some(isAerationKit);
-              const unavailable = installed || (restricted && m.requiresV2);
               return (
                 <ButtonBase
                   key={m.src}
                   aria-pressed={selected}
-                  disabled={unavailable}
+                  disabled={installed}
                   onClick={() => {
                     setModel(m);
                     setChoosing(false);
@@ -179,9 +172,9 @@ function Editor({ unit, pumps, current, close, save, saving, error }) {
                         {m.version}
                       </Typography>
                     )}
-                    {unavailable && (
+                    {installed && (
                       <Typography component="span" variant="caption" sx={{ display: "block" }}>
-                        {installed ? "Already installed" : "Requires HAT\u00a0v2.0"}
+                        Already installed
                       </Typography>
                     )}
                   </Box>
@@ -232,8 +225,6 @@ function Editor({ unit, pumps, current, close, save, saving, error }) {
                     The Air Bubbler plugin controls this pump. You can install it from Plugins.
                   </Typography>
                 </>
-              ) : model !== models[0] ? (
-                <Typography>This pump is a preview. Only Peristaltic v1.0 and the Aeration kit can be installed.</Typography>
               ) : (
                 <>
                   <Stack

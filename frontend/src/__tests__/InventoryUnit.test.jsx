@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { TextDecoder, TextEncoder } from "util";
 import { EventEmitter } from "events";
 
@@ -319,15 +319,14 @@ test("does not mount controls for an unknown or broadcast target", async () => {
   expect(global.fetch).toHaveBeenCalledTimes(1);
 });
 
-test("shows pump designs and installs Peristaltic v1.0 on the selected worker", async () => {
+test("offers only installable models and installs Peristaltic v1.0 on the selected worker", async () => {
   setupWorker();
   fireEvent.click(await screen.findByRole("button", {name: "Add pump"}));
-  expect(screen.getByRole("button", {name: /Peristaltic v2.0/})).toBeDisabled();
-  expect(screen.getByRole("button", {name: /Syringe/})).toBeDisabled();
-  fireEvent.click(screen.getByRole("button", {name: /Peristaltic v1.5/}));
-  expect(screen.getByText(/Only Peristaltic v1.0/)).toBeInTheDocument();
+  const tiles = within(screen.getByRole("dialog")).getAllByRole("button").filter((b) => b.hasAttribute("aria-pressed"));
+  expect(tiles.map((b) => b.textContent.trim())).toEqual(["Peristaltic v1.0", "Aeration kit"]);
+  fireEvent.click(screen.getByRole("button", {name: "Aeration kit"}));
   fireEvent.click(screen.getByRole("button", {name: "Change model"}));
-  expect(screen.getByRole("button", {name: "Peristaltic v1.5"})).toHaveAttribute("aria-pressed", "true");
+  expect(screen.getByRole("button", {name: "Aeration kit"})).toHaveAttribute("aria-pressed", "true");
   fireEvent.click(screen.getByRole("button", {name: "Peristaltic v1.0"}));
   expect(screen.getByRole("combobox", {name: "PWM port"})).toHaveTextContent("2");
   expect(screen.getByRole("combobox", {name: "Role in built-in automations"})).toHaveTextContent("Not assigned");
@@ -341,17 +340,6 @@ test("shows pump designs and installs Peristaltic v1.0 on the selected worker", 
   expect(global.fetch).toHaveBeenCalledWith("/api/workers/worker1/pumps", expect.objectContaining({
     method: "POST", body: JSON.stringify({action: "add", pump_id: "", values: {port:"2",name:"glucose",tracking:"inflow",role:null}})
   }));
-});
-
-test("a v2.0 HAT can preview either new design but cannot install it", async () => {
-  setupWorker(undefined, "2.0");
-  fireEvent.click(await screen.findByRole("button", {name: "Add pump"}));
-  for (const design of [/Peristaltic v2.0/, /Syringe/]) {
-    fireEvent.click(screen.getByRole("button", {name: design}));
-    expect(screen.getByText(/Only Peristaltic v1.0/)).toBeInTheDocument();
-    expect(screen.getByRole("button", {name: "Add pump"})).toBeDisabled();
-    fireEvent.click(screen.getByRole("button", {name: "Change model"}));
-  }
 });
 
 const feed = {id: "pump_feed", name: "Feed", port: "3", tracking: "inflow", role: "media"};
