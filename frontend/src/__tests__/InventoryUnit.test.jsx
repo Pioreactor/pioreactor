@@ -342,6 +342,18 @@ test("offers only installable models and installs Peristaltic v1.0 on the select
   }));
 });
 
+test.each([
+  ["Wash   water", "Wash_water"],
+  ["wash-water.2", "wash_water_2"],
+  [" wash", "wash"],
+])("corrects the pump name %p to %p as it is typed", async (typed, corrected) => {
+  setupWorker();
+  fireEvent.click(await screen.findByRole("button", {name: "Add pump"}));
+  fireEvent.click(screen.getByRole("button", {name: "Peristaltic v1.0"}));
+  fireEvent.change(screen.getByLabelText(/Pump name/), {target: {value: typed}});
+  expect(screen.getByLabelText(/Pump name/)).toHaveValue(corrected);
+});
+
 const feed = {id: "pump_feed", name: "Feed", port: "3", tracking: "inflow", role: "media"};
 
 test.each(["1.0", "1.1", "1.2"])("picks a PWM port from the HAT v%s drawing or its list", async (hat) => {

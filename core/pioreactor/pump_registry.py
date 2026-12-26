@@ -28,8 +28,11 @@ class Pump(msgspec.Struct, tag="peristaltic-v1.0", tag_field="model", forbid_unk
     model: ClassVar[str] = "peristaltic-v1.0"
 
     def __post_init__(self) -> None:
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_. -]{0,63}", self.name) or self.name != self.name.strip():
-            raise ValueError("Use a name of 1–64 characters starting with a letter or number.")
+        # The same name must work unquoted in commands, profile expressions and calibrations.
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_]{0,63}", self.name):
+            raise ValueError(
+                "Use a name of 1–64 letters, numbers and underscores, starting with a letter or number."
+            )
         if self.role and self.tracking != ("outflow" if self.role == "waste" else "inflow"):
             raise ValueError("The automation role is incompatible with volume tracking.")
 

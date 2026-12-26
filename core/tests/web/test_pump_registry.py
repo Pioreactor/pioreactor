@@ -234,6 +234,11 @@ def test_reject_conflicts_and_placeholders() -> None:
     registry.update_registry("add", values=values)
     for invalid in (
         {"name": "FEED"},
+        {"name": ""},
+        {"name": "wash water"},
+        {"name": "wash-water"},
+        {"name": "wash.water"},
+        {"name": "_wash"},
         {"role": "media"},
         {"role": "waste"},
         {"port": "2"},
