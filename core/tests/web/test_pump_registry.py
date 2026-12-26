@@ -25,6 +25,9 @@ from tests.utils import FakeMQTTClient
 @pytest.fixture(autouse=True)
 def isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(tasks.huey, "immediate", True)
+    # API tests move DOT_PIOREACTOR to a temp directory with no hardware YAML.
+    hardware_root = registry.hardware.get_dot_pioreactor_path()
+    monkeypatch.setattr(registry.hardware, "get_dot_pioreactor_path", lambda: hardware_root)
     global_path = tmp_path / "config.ini"
     global_path.write_text(
         "[PWM]\n1=stirring\n2=\n3=\n4=\n5=heating\n[cluster.topology]\nleader_hostname=leader\nleader_address=localhost\n"
@@ -111,10 +114,75 @@ def test_upgrade(tmp_path: Path) -> None:
         logger.return_value.warning.assert_called_once()
         assert "pump `waste` on PWM port 4" in logger.return_value.warning.call_args.args[0]
     assert [p.role for p in registry.installed()] == ["media", "waste"]
-    assert registry.read_pwm()["4"] == "waste"
+    assert registry.read_pwm() == {"1": "stirring", "2": "", "3": "", "4": "", "5": "heating"}
     assert len(registry.installed()) == 2
     assert "key=value" in (tmp_path / "unit_config.ini").read_text()
     assert calibrations.load_active_calibration(registry.installed()[0].id) == cal
+
+
+def test_cleanup_retries_after_commit_without_reimporting(tmp_path: Path) -> None:
+    shared = tmp_path / "config.ini"
+    local = tmp_path / "unit_config.ini"
+    topology = "[cluster.topology]\nleader_hostname=leader\nleader_address=localhost\n"
+    shared.write_text(topology + "[PWM]\n# keep this\n1=stirring\n2=media\n3=fan\n4=waste\n5=heating\n")
+    local.write_text("[PWM]\n3=alt_media\n4=\n[other]\n2=media\n")
+    write = registry.cfg.write_config_text
+
+    def interrupt(path: Path, text: str) -> None:
+        if path == local:
+            raise OSError("interrupted")
+        write(path, text)
+
+    with patch.object(registry.cfg, "write_config_text", interrupt), pytest.raises(
+        OSError, match="interrupted"
+    ):
+        run_update_migration()
+    pumps = registry.installed()
+    assert [(p.port, p.role) for p in pumps] == [("2", "media"), ("3", "alt_media")]
+    assert shared.read_text() == topology + "[PWM]\n# keep this\n1=stirring\n2=\n3=fan\n4=\n5=heating\n"
+    run_update_migration()
+    assert registry.installed() == pumps
+    assert local.read_text() == "[PWM]\n3=\n4=\n[other]\n2=media\n"
+    assert registry.read_pwm()["3"] == ""
+    with patch.object(registry.cfg, "write_config_text") as writer:
+        run_update_migration()
+        writer.assert_not_called()
+
+
+def test_missing_hardware_leaves_legacy_config_for_retry(tmp_path: Path) -> None:
+    local = tmp_path / "unit_config.ini"
+    local.write_text("[PWM]\n3=media\n")
+    with patch.object(
+        registry.hardware, "get_heater_pwm_channel", side_effect=KeyError("heater_pwm_channel")
+    ):
+        run_update_migration()
+    assert local.read_text() == "[PWM]\n3=media\n"
+    run_update_migration()
+    assert [p.role for p in registry.installed()] == ["media"]
+    assert local.read_text() == "[PWM]\n3=\n"
+
+
+def test_heater_is_reserved_even_when_unassigned_or_misconfigured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(registry.hardware, "get_heater_pwm_channel", lambda: "3")
+    local = tmp_path / "unit_config.ini"
+    local.write_text("[PWM]\n3=\n5=\n")
+    assert registry.inventory()["ports"] == ["2", "4", "5"]
+    with pytest.raises(ValueError, match="unavailable"):
+        registry.update_registry("add", values=dict(name="feed", port="3", tracking="inflow"))
+    local.write_text("[PWM]\n3=media\n4=waste\n")
+    with patch("pioreactor.logging.create_logger") as logger:
+        run_update_migration()
+    assert [p.role for p in registry.installed()] == ["waste"]
+    assert any(
+        "unavailable PWM port 3" in call.args[0] for call in logger.return_value.warning.call_args_list
+    )
+    with pytest.raises(ValueError, match="unavailable"):
+        registry.update_registry("edit", "waste_pump", {"port": "3"})
+    monkeypatch.setattr(registry.hardware, "get_heater_pwm_channel", lambda: "4")
+    with pytest.raises(pump.exc.PWMError, match="reserved for the heater"):
+        pump.remove_waste(duration=1, experiment="blocked_heater")
 
 
 def test_upgrade_keeps_the_port_in_use_when_a_role_is_assigned_twice(tmp_path: Path) -> None:
@@ -249,9 +317,9 @@ def test_missing_hardware_skips_whole_action(monkeypatch: pytest.MonkeyPatch) ->
     assert result.exit_code == 0, result.exception
 
 
-def test_empty_registry_supersedes_old_defaults_without_writing_config(tmp_path: Path) -> None:
+def test_empty_registry_supersedes_old_defaults_after_cleanup(tmp_path: Path) -> None:
     local = tmp_path / "unit_config.ini"
-    original = "[PWM]\n3=waste\n4=air_bubbler\n"
+    original = "[PWM]\n3=waste\n4=fan\n"
     local.write_text(original)
     assert registry.installed() == []
     run_update_migration()
@@ -260,7 +328,7 @@ def test_empty_registry_supersedes_old_defaults_without_writing_config(tmp_path:
     assert registry.installed() == []
     assert registry.inventory()["ports"] == ["2", "3"]
     registry.update_registry("add", values=dict(name="Water", port="3", tracking="inflow"))
-    assert local.read_text() == original
+    assert local.read_text() == original.replace("3=waste", "3=")
     assert registry.inventory()["ports"] == ["2"]
     assert not (tmp_path / "storage" / "pumps.json").exists()
 
@@ -338,7 +406,7 @@ def test_runtime_and_merged_pwm_follow_registry(
     assert merged["PWM_reverse"] == dict(runtime["PWM_reverse"])
     registry.update_registry("remove", "media_pump")
     assert "media" not in registry.cfg.get_config.__wrapped__()["PWM_reverse"]
-    assert registry.read_pwm()["2"] == "media"
+    assert registry.read_pwm()["2"] == ""
 
 
 def test_calibration_stays_with_its_pump_after_role_reassignment(tmp_path: Path) -> None:
@@ -353,3 +421,58 @@ def test_calibration_stays_with_its_pump_after_role_reassignment(tmp_path: Path)
         check_pump_calibrations_and_pwm_channels_are_configured(("media_pump",))
     check_pump_calibrations_and_pwm_channels_are_configured(("alt_media_pump",))
     assert calibrations.load_active_calibration("media_pump") == cal
+
+
+def test_aeration_kit_is_port_only(client: FlaskClient) -> None:
+    result = CliRunner().invoke(pumps, ["add", "--model", "aeration-kit-v1.0", "--port", "3"])
+    assert result.exit_code == 0, result.output
+    (kit,) = registry.installed()
+    assert isinstance(kit, registry.AerationKit)
+    assert decode(result.output)["pumps"] == [
+        {"model": "aeration-kit-v1.0", "name": "Aeration kit", "port": "3"}
+    ]
+    assert registry.dosing_pumps() == []
+    assert kit.id not in get_calibration_protocols()
+    assert registry.cfg.get_config.__wrapped__().get("PWM_reverse", "air_bubbler") == "3"
+    for values in (
+        {"model": "aeration-kit-v1.0", "port": "4"},
+        {"name": "water", "tracking": "inflow", "port": "3"},
+    ):
+        with pytest.raises(ValueError):
+            registry.update_registry("add", values=values)
+    for values in ({"tracking": "inflow"}, {"role": "media"}, {"name": "gas"}, {"model": "peristaltic-v1.0"}):
+        with pytest.raises(ValueError):
+            registry.update_registry("edit", kit.id, values)
+    response = client.post(
+        "/unit_api/pumps", json={"action": "edit", "pump_id": kit.id, "values": {"port": "4"}}
+    )
+    assert response.status_code == 200, response.data
+    assert response.get_json()["ports"] == ["2", "3"]
+    assert registry.cfg.get_config.__wrapped__().get("PWM_reverse", "air_bubbler") == "4"
+    with patch.object(registry, "is_pio_job_running", return_value=[False, True]) as running, pytest.raises(
+        ValueError, match="Stop aeration"
+    ):
+        registry.update_registry("remove", kit.id)
+    running.assert_called_once_with(["air_bubbler", "air_bubbler_continuous"])
+    registry.update_registry("remove", kit.id)
+    assert "air_bubbler" not in registry.cfg.get_config.__wrapped__()["PWM_reverse"]
+
+
+def test_migrate_air_bubbler(tmp_path: Path) -> None:
+    shared = tmp_path / "config.ini"
+    shared.write_text(shared.read_text().replace("2=\n3=", "2=media\n3=air_bubbler"))
+    local = tmp_path / "unit_config.ini"
+    local.write_text("[PWM]\n3=fan\n4=air_bubbler\n")
+    run_update_migration()
+    liquid, kit = registry.installed()
+    assert liquid.name == "media"
+    assert isinstance(kit, registry.AerationKit) and kit.port == "4"
+    assert kit.model == "aeration-kit-v1.0"
+    assert "air_bubbler" not in shared.read_text() + local.read_text()
+    assert registry.read_pwm()["3"] == "fan"
+    # A stale config on retry must not reinstall a kit removed in Inventory.
+    registry.update_registry("remove", kit.id)
+    local.write_text("[PWM]\n3=fan\n4=air_bubbler\n")
+    run_update_migration()
+    assert registry.installed() == [liquid]
+    assert registry.read_pwm()["4"] == ""

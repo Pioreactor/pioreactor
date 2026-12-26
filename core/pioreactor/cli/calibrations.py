@@ -18,21 +18,21 @@ from pioreactor.calibrations.utils import curve_to_callable
 from pioreactor.calibrations.utils import plot_data
 from pioreactor.plugin_management import load_plugins
 from pioreactor.pump_registry import device_label
-from pioreactor.pump_registry import installed
+from pioreactor.pump_registry import dosing_pumps
 
 
 def _resolve_device(ctx: click.Context, param: click.Parameter, value: str | None) -> str | None:
     if value is None or not value.startswith("pump:"):
         return value
     name = value.removeprefix("pump:")
-    for pump in installed():
+    for pump in dosing_pumps():
         if pump.name == name:
             return pump.id
     raise click.BadParameter(f"Unknown pump `{name}`.")
 
 
 def _device_option(device: str) -> str:
-    pump = next((p for p in installed() if p.id == device), None)
+    pump = next((p for p in dosing_pumps() if p.id == device), None)
     return "pump:" + pump.name if pump else device_label(device)
 
 

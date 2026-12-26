@@ -253,7 +253,7 @@ def _pump_action(
     unit = unit or get_unit_name()
     experiment = experiment or get_assigned_experiment_name(unit)
 
-    installation = installation or pump_registry.for_device(pump_registry.installed(), pump_device)
+    installation = installation or pump_registry.for_device(pump_registry.dosing_pumps(), pump_device)
     action_name = (
         "run_pump"
         if installation and not installation.role
@@ -545,7 +545,7 @@ def click_add_media(
 
 def run_pump(name: str, **kwargs: Any) -> pt.mL:
     """Run an installed pump by its user-facing name."""
-    pump = next((p for p in pump_registry.installed() if p.name == name), None)
+    pump = next((p for p in pump_registry.dosing_pumps() if p.name == name), None)
     if not pump:
         if kwargs.get("cancel_event") is not None:
             raise exc.CalibrationError(f"Pump `{name}` is not installed.")

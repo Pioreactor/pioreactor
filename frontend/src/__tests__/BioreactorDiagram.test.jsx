@@ -158,7 +158,10 @@ describe("BioreactorDiagram SVG", () => {
   test.each([20, 40])(
     "renders the %i mL geometry with the efflux tip aligned to its marker",
     (size) => {
-      const diagram = renderDiagram({size, liquidVolume: 10, maxVolume: 15});
+      const diagram = renderDiagram({
+        size, liquidVolume: 10, maxVolume: 15,
+        config: {...config, PWM: {...config.PWM, 3: "waste"}},
+      });
       const svg = diagram.getByRole("img", {name: "Bioreactor diagram"});
       expect(diagram.getByText("10 mL")).toBeInTheDocument();
       expect(diagram.getByText("15 mL")).toBeInTheDocument();
@@ -170,6 +173,16 @@ describe("BioreactorDiagram SVG", () => {
       expect(window.requestAnimationFrame).not.toHaveBeenCalled();
     },
   );
+
+  test.each([20, 40])("shows only a short spare tube without waste on the %i mL model", size => {
+    const diagram = renderDiagram({size, liquidVolume: 10, maxVolume: 15});
+    const svg = diagram.getByRole("img", {name: "Bioreactor diagram"});
+    const tubeHeight = id => svg.querySelector(`[data-tube="${id}"] rect`).getAttribute("height");
+    expect(tubeHeight("waste")).toBe(tubeHeight("media"));
+    expect(svg.querySelector('line[stroke-dasharray="4 3"]')).toBeNull();
+    expect(diagram.queryByText("15 mL")).toBeNull();
+    expect(diagram.getByText("10 mL")).toBeInTheDocument();
+  });
 
   test("animates the stir bar, then resets and stops when stirring stops", () => {
     const diagram = renderDiagram();

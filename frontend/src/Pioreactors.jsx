@@ -496,8 +496,7 @@ function SettingsActionsDialog({
   settingsCollections,
 }) {
   const [open, setOpen] = useState(false);
-  const {data: pumpData} = usePumps(open ? unit : null);
-  const installedPumps = pumpData?.pumps ?? [];
+  const {dosingPumps: installedPumps} = usePumps(open ? unit : null);
   const [config, setConfig] = useState({})
   const [snackbarOpen, setSnackbarOpen] = useState(false);
   const [snackbarMessage, setSnackbarMessage] = useState("");

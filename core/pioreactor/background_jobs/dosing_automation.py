@@ -26,7 +26,7 @@ from pioreactor.utils import SummableDict
 def check_pump_calibrations_and_pwm_channels_are_configured(
     pump_devices: tuple[pt.PumpCalibrationDevices, ...],
 ) -> None:
-    pumps = pump_registry.installed()
+    pumps = pump_registry.dosing_pumps()
     pwm = pump_registry.read_pwm()
     for pump_device in pump_devices:
         pump = pump_registry.for_device(pumps, pump_device)

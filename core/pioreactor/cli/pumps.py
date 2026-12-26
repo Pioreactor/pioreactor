@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import click
 from msgspec.json import encode
+from pioreactor.pump_registry import AERATION_MODEL
 from pioreactor.pump_registry import installed
 from pioreactor.pump_registry import inventory
 from pioreactor.pump_registry import update_registry
@@ -9,6 +10,7 @@ from pioreactor.pump_registry import update_registry
 @click.command("pumps")
 @click.argument("action", type=click.Choice(["list", "add", "edit", "remove"]))
 @click.argument("pump_name", required=False)
+@click.option("--model", type=click.Choice(["peristaltic-v1.0", AERATION_MODEL]))
 @click.option("--name")
 @click.option("--port")
 @click.option("--tracking", type=click.Choice(["inflow", "outflow", "untracked"]))

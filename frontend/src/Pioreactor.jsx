@@ -264,8 +264,7 @@ function PioreactorHeader({unit, assignedExperiment, isActive, selectExperiment,
 
 function SettingsActionsDialog(props) {
   const [open, setOpen] = useState(false);
-  const {data: pumpData} = usePumps(open ? props.unit : null);
-  const installedPumps = pumpData?.pumps ?? [];
+  const {dosingPumps: installedPumps} = usePumps(open ? props.unit : null);
   const [snackbarOpen, setSnackbarOpen] = useState(false);
   const [snackbarMessage, setSnackbarMessage] = useState("");
   const [tabValue, setTabValue] = useState(0);

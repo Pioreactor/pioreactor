@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
 """Unit-local pump installations. Only the registry assigns identity and roles."""
 import re
+from typing import ClassVar
 from typing import Literal
 from uuid import uuid4
 
 import msgspec
 from pioreactor import config as cfg
+from pioreactor import hardware
 from pioreactor.utils import cache
 from pioreactor.utils import is_pio_job_running
 from pioreactor.utils import local_persistent_storage
@@ -13,6 +15,8 @@ from pioreactor.utils import local_persistent_storage
 type Role = Literal["media", "alt_media", "waste"]
 
 ROLES: tuple[Role, ...] = ("media", "alt_media", "waste")
+AERATION_MODEL = "aeration-kit-v1.0"
+PUMP_LOADS = (*ROLES, "air_bubbler")
 REQUIRED_ROLES = {
     "chemostat": ("media", "waste"),
     "turbidostat": ("media", "waste"),
@@ -21,13 +25,13 @@ REQUIRED_ROLES = {
 }
 
 
-class Pump(msgspec.Struct, forbid_unknown_fields=True):
+class Pump(msgspec.Struct, tag="peristaltic-v1.0", tag_field="model", forbid_unknown_fields=True):
     id: str
     name: str
     port: str
     tracking: Literal["inflow", "outflow", "untracked"]
     role: Role | None = None
-    model: Literal["peristaltic-v1.0"] = "peristaltic-v1.0"
+    model: ClassVar[str] = "peristaltic-v1.0"
 
     def __post_init__(self) -> None:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_. -]{0,63}", self.name) or self.name != self.name.strip():
@@ -40,14 +44,29 @@ class Pump(msgspec.Struct, forbid_unknown_fields=True):
         return self.role or f"pump:{self.name}"
 
 
-def _read(storage: cache) -> list[Pump]:
-    return msgspec.convert(storage.getjson("installed") or [], type=list[Pump])
+class AerationKit(msgspec.Struct, tag=AERATION_MODEL, tag_field="model", forbid_unknown_fields=True):
+    id: str
+    port: str
+    model: ClassVar[str] = AERATION_MODEL
+    name: ClassVar[str] = "Aeration kit"
+    assignment: ClassVar[str] = "air_bubbler"
 
 
-def installed() -> list[Pump]:
+type Installation = Pump | AerationKit
+
+
+def _read(storage: cache) -> list[Installation]:
+    return msgspec.convert(storage.getjson("installed") or [], type=list[Installation])
+
+
+def installed() -> list[Installation]:
     """This unit's pumps. A unit without a registry has none."""
     with local_persistent_storage("pumps") as storage:
         return _read(storage)
+
+
+def dosing_pumps() -> list[Pump]:
+    return [p for p in installed() if isinstance(p, Pump)]
 
 
 def device_label(device: str) -> str:
@@ -65,7 +84,7 @@ def for_device(pumps: list[Pump], device: str) -> Pump | None:
 
 
 def missing_roles(roles: tuple[str, ...]) -> list[str]:
-    pumps = installed()
+    pumps = dosing_pumps()
     return [r for r in roles if not any(p.role == r for p in pumps)]
 
 
@@ -81,7 +100,7 @@ def apply_pump_assignments(config: cfg.ConfigParserMod) -> None:
     """Project the installed pumps into a fresh runtime config, never a file being validated."""
     pwm = dict(config["PWM"]) if "PWM" in config else {}
     for port, load in pwm.items():
-        if load in ROLES:
+        if load in PUMP_LOADS:
             pwm[port] = ""
     for pump in installed():
         if not pwm.get(pump.port):
@@ -91,9 +110,12 @@ def apply_pump_assignments(config: cfg.ConfigParserMod) -> None:
 
 
 def available_ports(pwm: dict[str, str]) -> list[str]:
-    from pioreactor.hardware import get_pwm_to_pin_map
-
-    return sorted(port for port in get_pwm_to_pin_map() if not pwm.get(port) or pwm[port] in ROLES)
+    heater = hardware.get_heater_pwm_channel()
+    return sorted(
+        port
+        for port in hardware.get_pwm_to_pin_map()
+        if port != heater and (not pwm.get(port) or pwm[port] in PUMP_LOADS)
+    )
 
 
 def inventory() -> dict:
@@ -101,39 +123,46 @@ def inventory() -> dict:
 
     pumps = installed()
     pwm = read_pwm()
-    hardware = get_hardware_version()
+    hat = get_hardware_version()
     ports = [port for port in available_ports(pwm) if all(p.port != port for p in pumps)]
     return dict(
-        pumps=msgspec.to_builtins(pumps),
+        pumps=[msgspec.to_builtins(p) | {"name": p.name} for p in pumps],
         ports=ports,
-        hat=".".join(map(str, hardware[:2])) if hardware else None,
+        hat=".".join(map(str, hat[:2])) if hat else None,
     )
 
 
-def validate_ports(pwm: dict[str, str], pumps: list[Pump]) -> None:
-    """Legacy role assignments are superseded by the registry. Other loads still own their ports."""
+def validate_ports(pwm: dict[str, str], pumps: list[Installation]) -> None:
+    """Legacy pump assignments are superseded by the registry. Other loads still own their ports."""
     for pump in pumps:
+        if pump.port == hardware.get_heater_pwm_channel():
+            raise ValueError(
+                f"PWM port {pump.port} is reserved for the heater. Move pump `{pump.name}` in Inventory."
+            )
         load = pwm.get(pump.port)
-        if load and load not in ROLES:
+        if load and load not in PUMP_LOADS:
             raise ValueError(
                 f"PWM port {pump.port} belongs to pump `{pump.name}`. Change it in Inventory first."
             )
 
 
 def change_installation(
-    pumps: list[Pump], ports: list[str], action: str, pump_id: str, values: dict
-) -> list[Pump]:
+    pumps: list[Installation], ports: list[str], action: str, pump_id: str, values: dict
+) -> list[Installation]:
     if action not in ("add", "edit", "remove"):
         raise ValueError("Unknown pump operation.")
-    if any(
+    current = next((p for p in pumps if p.id == pump_id), None)
+    aeration = isinstance(current, AerationKit) if current else values.get("model") == AERATION_MODEL
+    if aeration and any(is_pio_job_running(["air_bubbler", "air_bubbler_continuous"])):
+        raise ValueError("Stop aeration before changing the aeration kit.")
+    if not aeration and any(
         is_pio_job_running(["dosing_automation", "add_media", "add_alt_media", "remove_waste", "run_pump"])
     ):
         raise ValueError("Stop dosing and pump jobs before changing pumps.")
-    current = next((p for p in pumps if p.id == pump_id), None)
     if action == "add":
         if pump_id:
             raise ValueError("A new pump cannot reuse an existing ID.")
-        data = {"id": "pump_" + uuid4().hex}
+        data = {"id": "pump_" + uuid4().hex, "model": Pump.model}
     elif current is None:
         raise ValueError("Unknown pump.")
     else:
@@ -143,14 +172,20 @@ def change_installation(
         return others
     if values.keys() - {"name", "role", "tracking", "port", "model"}:
         raise ValueError("Unknown pump field.")
-    candidate = msgspec.convert(data | values, type=Pump)
+    if current and "model" in values and values["model"] != data["model"]:
+        raise ValueError("Remove the pump before changing its model.")
+    candidate = msgspec.convert(data | values, type=Installation)
+    if isinstance(candidate, AerationKit) and any(isinstance(p, AerationKit) for p in others):
+        raise ValueError("An aeration kit is already installed.")
     if any(p.name.casefold() == candidate.name.casefold() for p in others):
         raise ValueError("This pump name is already in use.")
-    if candidate.role and any(p.role == candidate.role for p in others):
-        raise ValueError("This role is already in use.")
-    if any(p.port == candidate.port for p in others) or (
-        (not current or candidate.port != current.port) and candidate.port not in ports
+    if (
+        isinstance(candidate, Pump)
+        and candidate.role
+        and any(isinstance(p, Pump) and p.role == candidate.role for p in others)
     ):
+        raise ValueError("This role is already in use.")
+    if candidate.port not in ports or any(p.port == candidate.port for p in others):
         raise ValueError("This PWM port is unavailable.")
     return sorted([*others, candidate], key=lambda p: p.port)
 
@@ -160,7 +195,8 @@ def update_registry(action: str, pump_id: str = "", values: dict | None = None) 
     ports = available_ports(pwm) if action in ("add", "edit") else []
     with local_persistent_storage("pumps") as storage, storage.transaction():
         pumps = change_installation(_read(storage), ports, action, pump_id, values or {})
-        validate_ports(pwm, pumps)
+        if action != "remove":
+            validate_ports(pwm, pumps)
         storage["installed"] = msgspec.json.encode(pumps)
 
     if action == "remove":

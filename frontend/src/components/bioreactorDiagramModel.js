@@ -13,16 +13,17 @@ export function getBioreactorTubeLayout({ bioreactor, size, volume, maxVolume, p
   const vialBottomY = bioreactor.y + bioreactor.height;
   const liquidHeight = (volume / size) * bioreactor.height;
   const liquidSurfaceY = vialBottomY - liquidHeight;
-  const wasteTubeTipY = vialBottomY - (maxVolume / size) * bioreactor.height;
   const tubeTopY = bioreactor.y - 53;
   const configuredLoads = new Set(Object.values(pwmConfig));
-  // Use the PWM assignment as a fast proxy for plugin installation. This avoids the slow
-  // installed-plugins request, but a stale `air_bubbler` config entry could show the sparger.
+  const wasteTubeTipY = configuredLoads.has('waste')
+    ? vialBottomY - (maxVolume / size) * bioreactor.height
+    : null;
+  // The registry supplies this load even when the Air Bubbler plugin is not installed.
   const hasAirBubbler = configuredLoads.has('air_bubbler');
 
   // A tube's load is its config identity, never its displayed label.
   const tubes = [
-    { id: 'waste', label: configuredLoads.has('waste') ? 'efflux' : '', load: 'waste', tipY: wasteTubeTipY },
+    { id: 'waste', label: configuredLoads.has('waste') ? 'efflux' : '', load: 'waste', tipY: wasteTubeTipY ?? tubeTopY + 100 },
     { id: 'media', label: configuredLoads.has('media') ? 'media' : '', load: 'media', tipY: tubeTopY + 100 },
     { id: 'alt_media', label: configuredLoads.has('alt_media') ? 'alt-media' : '', load: 'alt_media', tipY: tubeTopY + 100 },
     {

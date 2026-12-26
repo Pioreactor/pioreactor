@@ -1,6 +1,9 @@
 import { useEffect, useState } from "react";
 import { resetDescriptorCaches } from "../utils/jobs";
 
+export const AERATION_MODEL = "aeration-kit-v1.0";
+export const isAerationKit = (pump) => pump.model === AERATION_MODEL;
+
 async function requestPumps(unit, change, signal) {
   const response = await fetch(`/api/workers/${encodeURIComponent(unit)}/pumps`, {
     signal,
@@ -34,5 +37,7 @@ export default function usePumps(unit) {
     resetDescriptorCaches();
     setResult({ unit, data });
   }
-  return { ...(result?.unit === unit && result), changePump };
+  const current = result?.unit === unit ? result : null;
+  const dosingPumps = current?.data?.pumps.filter((p) => !isAerationKit(p)) ?? [];
+  return { ...current, dosingPumps, changePump };
 }

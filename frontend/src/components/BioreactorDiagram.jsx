@@ -221,7 +221,7 @@ const BioreactorDiagram = ({ experiment, unit, config, size, liquidVolume, maxVo
   if (nOD) {
     dynamicRects.push({ text: `nOD: ${roundTo1(nOD)}`, x: 210, width: 80 });
   }
-  const effluxLabelOnLiquid = visibleLiquidHeight > 0
+  const effluxLabelOnLiquid = wasteTubeTipY !== null && visibleLiquidHeight > 0
     && wasteTubeTipY + 23 >= liquidY
     && wasteTubeTipY + 23 <= liquidY + visibleLiquidHeight;
   const volumeLabelY = Math.max(liquidSurfaceY - 30, 40);
@@ -304,16 +304,20 @@ const BioreactorDiagram = ({ experiment, unit, config, size, liquidVolume, maxVo
             </g>
           </g>
         )}
-        <line
-          x1={bioreactor.x + 2} x2={bioreactor.x + bioreactor.width - 2}
-          y1={wasteTubeTipY} y2={wasteTubeTipY} stroke="var(--diagram-muted)" strokeWidth={1} strokeDasharray="4 3"
-        />
-        <text
-          x={bioreactor.x + bioreactor.width / 2 + 60} y={wasteTubeTipY + 23}
-          fill={effluxLabelOnLiquid ? "var(--diagram-liquid-text)" : "var(--diagram-muted)"} stroke="none" fontSize={12} dominantBaseline="text-after-edge"
-        >
-          {roundTo1(cappedMaxVolume)} mL
-        </text>
+        {wasteTubeTipY !== null && (
+          <g>
+            <line
+              x1={bioreactor.x + 2} x2={bioreactor.x + bioreactor.width - 2}
+              y1={wasteTubeTipY} y2={wasteTubeTipY} stroke="var(--diagram-muted)" strokeWidth={1} strokeDasharray="4 3"
+            />
+            <text
+              x={bioreactor.x + bioreactor.width / 2 + 60} y={wasteTubeTipY + 23}
+              fill={effluxLabelOnLiquid ? "var(--diagram-liquid-text)" : "var(--diagram-muted)"} stroke="none" fontSize={12} dominantBaseline="text-after-edge"
+            >
+              {roundTo1(cappedMaxVolume)} mL
+            </text>
+          </g>
+        )}
         <rect
           x={cap.x} y={cap.y} width={cap.width} height={cap.height} rx={cap.radius}
           fill="var(--diagram-cap)" stroke="var(--diagram-cap-outline)" strokeWidth={6}

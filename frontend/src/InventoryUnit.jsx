@@ -806,22 +806,21 @@ function Accessories({unit}) {
 
   return (
     <>
-      <TableRow>
-        <TableCell colSpan={2}>
-          <Typography variant="subtitle1" component="h3" sx={{fontWeight: 500, mt: 1}}>Accessories</Typography>
-        </TableCell>
-      </TableRow>
-      {showCamera && (
-        <DetailRow label="Camera"><code>{camera.mock ? "Simulated" : "Detected"}</code></DetailRow>
-      )}
-      {tested.map(([test, name]) => (
-        <DetailRow key={test} label={name}>
-          <code>{results[test]}</code>
-          <Typography component="span" variant="body2" color="text.secondary" sx={{ml: 1}}>
-            Last self-test
-          </Typography>
-        </DetailRow>
-      ))}
+      <Divider sx={{mt: 1}} />
+      <Typography variant="subtitle1" component="h3" sx={{fontWeight: 500, mt: 1}}>Accessories</Typography>
+      <DetailsTable>
+        {showCamera && (
+          <DetailRow label="Camera"><code>{camera.mock ? "Simulated" : "Detected"}</code></DetailRow>
+        )}
+        {tested.map(([test, name]) => (
+          <DetailRow key={test} label={name}>
+            <code>{results[test]}</code>
+            <Typography component="span" variant="body2" color="text.secondary" sx={{ml: 1}}>
+              Last self-test
+            </Typography>
+          </DetailRow>
+        ))}
+      </DetailsTable>
     </>
   );
 }
@@ -853,8 +852,8 @@ function ModelAndHardwareCard({worker, versions, models, onChange}) {
           {hardware.map(([label, value]) => (
             <DetailRow key={label} label={label}><code>{value || "-"}</code></DetailRow>
           ))}
-          <Accessories unit={worker.pioreactor_unit} />
         </DetailsTable>
+        <Accessories unit={worker.pioreactor_unit} />
         <Divider sx={{mt: 1}} />
         <PumpInventory key={worker.pioreactor_unit} unit={worker.pioreactor_unit}/>
       </CardContent>

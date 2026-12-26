@@ -61,7 +61,7 @@ function setupLeader(workers) {
 
 test("shows the model selector when the leader is also a worker", async () => {
   setupLeader([{pioreactor_unit: "leader", is_active: 1, ...models[0]}]);
-  expect(await screen.findByRole("combobox", {name: "Model"})).toHaveTextContent("Pioreactor 40ml v1.5");
+  expect(await screen.findByRole("button", {name: "Model"})).toHaveTextContent("Pioreactor 40ml v1.5");
   expect(screen.getByRole("heading", {level: 1})).toHaveTextContent("40");
   fireEvent.click(screen.getByRole("button", {name: "Manage"}));
   expect(await screen.findByRole("menuitem", {name: "Set inactive"})).toBeInTheDocument();
@@ -92,9 +92,9 @@ const models = [
   {model_name: "custom", model_version: "2.0", display_name: "Custom reactor", reactor_capacity_ml: 25, is_contrib: true},
 ];
 
-function setupWorker(camera = response({detection_status: "detected"}), hat = "1.5") {
+function setupWorker(camera = response({detection_status: "detected"}), hat = "1.5", pumps = [], ports = ["2","3","4"]) {
   global.fetch = jest.fn(async url => {
-    if (url.endsWith("/pumps")) return response({pumps: [], ports: ["2","3","4"], hat});
+    if (url.endsWith("/pumps")) return response({pumps, ports, hat});
     if (url === "/api/workers") return response([{pioreactor_unit: "worker1", is_active: 1, ...models[0]}]);
     if (url === "/api/models") return response({models});
     if (url === "/api/jobs/descriptors") return response([]);
@@ -161,7 +161,7 @@ test.each([
   {...response({error: "Offline"}), ok: false},
 ])("hides Accessories without a camera or self-test results", async camera => {
   setupWorker(camera);
-  await screen.findByRole("combobox", {name: "Model"});
+  await screen.findByRole("button", {name: "Model"});
   expect(screen.queryByText("Camera")).toBeNull();
   expect(screen.queryByRole("heading", {name: "Accessories"})).toBeNull();
 });
@@ -169,7 +169,7 @@ test.each([
 test("shows only retained accessory results for this worker and removes cleared results", async () => {
   mockMQTT.subscribeToTopic.mockClear();
   setupWorker(response({detection_status: "unknown"}));
-  await screen.findByRole("combobox", {name: "Model"});
+  await screen.findByRole("button", {name: "Model"});
   const sensor = "pioreactor/worker1/$experiment/self_test/test_mlx90632_is_present";
   const oled = "pioreactor/worker1/$experiment/self_test/test_oled_display_is_present";
   const [topics, publish] = mockMQTT.subscribeToTopic.mock.calls.find(
@@ -240,12 +240,12 @@ test("changes worker status from Manage in either direction", async () => {
 test("changes the model for the selected worker", async () => {
   setupWorker();
   expect(await screen.findByRole("heading", {name: "Model and hardware"})).toBeInTheDocument();
-  const model = await screen.findByRole("combobox", {name: "Model"});
+  const model = await screen.findByRole("button", {name: "Model"});
   expect(model).toHaveTextContent("Pioreactor 40ml v1.5");
-  fireEvent.mouseDown(model);
-  fireEvent.click(await screen.findByRole("option", {name: "Custom reactor"}));
+  fireEvent.click(model);
+  fireEvent.click(await screen.findByRole("button", {name: /Custom reactor/}));
   await waitFor(() => expect(model).toHaveTextContent("Custom reactor"));
-  expect(screen.getByRole("heading", {level: 1})).toHaveTextContent("25");
+  expect(await screen.findByRole("heading", {level: 1})).toHaveTextContent("25");
   expect(global.fetch).toHaveBeenCalledWith("/api/workers/worker1/model", expect.objectContaining({
     method: "PUT",
     body: JSON.stringify({model_name: "custom", model_version: "2.0"}),
@@ -254,10 +254,10 @@ test("changes the model for the selected worker", async () => {
 
 test("keeps the previous model when a model change fails", async () => {
   setupWorker();
-  const model = await screen.findByRole("combobox", {name: "Model"});
-  fireEvent.mouseDown(model);
+  const model = await screen.findByRole("button", {name: "Model"});
+  fireEvent.click(model);
   global.fetch.mockResolvedValueOnce({ok: false, json: async () => ({error: "Stop activities first."})});
-  fireEvent.click(await screen.findByRole("option", {name: "Custom reactor"}));
+  fireEvent.click(await screen.findByRole("button", {name: /Custom reactor/}));
   await waitFor(() => expect(model).toHaveTextContent("Pioreactor 40ml v1.5"));
 });
 
@@ -319,14 +319,15 @@ test("does not mount controls for an unknown or broadcast target", async () => {
   expect(global.fetch).toHaveBeenCalledTimes(1);
 });
 
-test("shows the four pump designs and installs only v1.0 on the selected worker", async () => {
+test("shows pump designs and installs Peristaltic v1.0 on the selected worker", async () => {
   setupWorker();
   fireEvent.click(await screen.findByRole("button", {name: "Add pump"}));
   expect(screen.getByRole("button", {name: /Peristaltic v2.0/})).toBeDisabled();
   expect(screen.getByRole("button", {name: /Syringe/})).toBeDisabled();
   fireEvent.click(screen.getByRole("button", {name: /Peristaltic v1.5/}));
   expect(screen.getByText(/Only Peristaltic v1.0/)).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", {name: "Change"}));
+  fireEvent.click(screen.getByRole("button", {name: "Change model"}));
+  expect(screen.getByRole("button", {name: "Peristaltic v1.5"})).toHaveAttribute("aria-pressed", "true");
   fireEvent.click(screen.getByRole("button", {name: "Peristaltic v1.0"}));
   expect(screen.getByRole("combobox", {name: "PWM port"})).toHaveTextContent("2");
   expect(screen.getByRole("combobox", {name: "Role in built-in automations"})).toHaveTextContent("Not assigned");
@@ -349,6 +350,63 @@ test("a v2.0 HAT can preview either new design but cannot install it", async () 
     fireEvent.click(screen.getByRole("button", {name: design}));
     expect(screen.getByText(/Only Peristaltic v1.0/)).toBeInTheDocument();
     expect(screen.getByRole("button", {name: "Add pump"})).toBeDisabled();
-    fireEvent.click(screen.getByRole("button", {name: "Change"}));
+    fireEvent.click(screen.getByRole("button", {name: "Change model"}));
   }
+});
+
+const feed = {id: "pump_feed", name: "Feed", port: "3", tracking: "inflow", role: "media"};
+
+test.each(["1.0", "1.1", "1.2"])("picks a PWM port from the HAT v%s drawing or its list", async (hat) => {
+  setupWorker(undefined, hat, [feed], ["2"]);
+  fireEvent.click(await screen.findByRole("button", {name: "Add pump"}));
+  fireEvent.click(screen.getByRole("button", {name: "Peristaltic v1.0"}));
+  expect(screen.queryByRole("combobox", {name: "PWM port"})).toBeNull();
+  expect(screen.getByRole("radio", {name: "Port 2 Available"})).toBeChecked();
+  expect(screen.getByRole("radio", {name: "Port 3 Used by Feed"})).toBeDisabled();
+  expect(screen.getByRole("radio", {name: "Port 4 Unavailable"})).toBeDisabled();
+  expect(screen.queryByRole("radio", {name: /Port 1/})).toBeNull();
+  expect(document.querySelector('img[src$="/hat-pwm-ports.svg"]')).toBeInTheDocument();
+  fireEvent.click(document.querySelector('polygon[data-port="3"]'));
+  expect(screen.getByRole("radio", {name: /Port 2/})).toBeChecked();
+});
+
+test("saves the port clicked on the HAT drawing", async () => {
+  setupWorker(undefined, "1.2", [feed], ["1", "2", "4"]);
+  fireEvent.click(await screen.findByRole("button", {name: "Edit"}));
+  expect(document.querySelector('img[src$="/hat-pwm-ports-open.svg"]')).toBeInTheDocument();
+  expect(screen.getByRole("radio", {name: "Port 3 Available"})).toBeChecked();
+  fireEvent.click(screen.getByRole("radio", {name: /Port 1/}));
+  expect(document.querySelector('polygon[data-port="1"]')).toHaveClass("selected");
+  fireEvent.click(document.querySelector('polygon[data-port="4"]'));
+  expect(screen.getByRole("radio", {name: /Port 4/})).toBeChecked();
+  fireEvent.click(screen.getByRole("button", {name: "Save changes"}));
+  await waitFor(() => expect(global.fetch).toHaveBeenCalledWith("/api/workers/worker1/pumps", expect.objectContaining({
+    method: "POST",
+    body: JSON.stringify({action: "edit", pump_id: "pump_feed", values: {port: "4", name: "Feed", tracking: "inflow", role: "media"}}),
+  })));
+});
+
+
+test("adds and edits an aeration kit with only its PWM port", async () => {
+  setupWorker(undefined, "1.2");
+  fireEvent.click(await screen.findByRole("button", {name: "Add pump"}));
+  fireEvent.click(screen.getByRole("button", {name: "Aeration kit"}));
+  expect(screen.queryByLabelText(/Pump name/)).toBeNull();
+  expect(screen.queryByText("Volume tracking")).toBeNull();
+  expect(screen.queryByText("Role in built-in automations")).toBeNull();
+  fireEvent.click(screen.getByRole("radio", {name: "Port 3 Available"}));
+  const values = {model: "aeration-kit-v1.0", port: "3"};
+  const kit = {...values, name: "Aeration kit", id: "kit"};
+  global.fetch.mockResolvedValueOnce(response({pumps: [kit], ports: ["2","4"], hat: "1.2"}));
+  fireEvent.click(screen.getByRole("button", {name: "Add pump"}));
+  expect(await screen.findByText("PWM port 3")).toBeInTheDocument();
+  expect(global.fetch).toHaveBeenCalledWith("/api/workers/worker1/pumps", expect.objectContaining({
+    method: "POST", body: JSON.stringify({action: "add", pump_id: "", values}),
+  }));
+  expect(screen.queryByRole("button", {name: "Calibrate"})).toBeNull();
+  fireEvent.click(screen.getByRole("button", {name: "Edit"}));
+  expect(screen.getByRole("radio", {name: "Port 3 Available"})).toBeChecked();
+  fireEvent.click(screen.getByRole("button", {name: "Cancel"}));
+  fireEvent.click(screen.getByRole("button", {name: "Add pump"}));
+  expect(screen.getByRole("button", {name: /Aeration kit Already installed/})).toBeDisabled();
 });

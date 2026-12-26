@@ -62,7 +62,7 @@ def save_results(
 def _get_execute_pump_for_device(pump_device: str) -> Callable:
     from pioreactor.actions.pump import run_pump
 
-    pump = next((p for p in pump_registry.installed() if p.id == pump_device), None)
+    pump = next((p for p in pump_registry.dosing_pumps() if p.id == pump_device), None)
     if pump is None:
         raise ValueError("This pump is no longer installed.")
     return partial(run_pump, pump.name)
@@ -138,7 +138,7 @@ def start_duration_based_session(pump_device: str) -> CalibrationSession:
     if running_jobs:
         raise ValueError(f"Stop these jobs before starting pump calibration: {', '.join(running_jobs)}.")
 
-    pump = next((p for p in pump_registry.installed() if p.id == pump_device), None)
+    pump = next((p for p in pump_registry.dosing_pumps() if p.id == pump_device), None)
     if pump is None:
         raise ValueError("This pump is no longer installed.")
 
@@ -655,7 +655,7 @@ def run_pump_calibration(
 class DurationBasedPumpProtocol(CalibrationProtocol):
     @classmethod
     def target_devices(cls) -> list[str]:
-        return [p.id for p in pump_registry.installed()]
+        return [p.id for p in pump_registry.dosing_pumps()]
 
     protocol_name = "duration_based"
     title = "Duration-based pump calibration"

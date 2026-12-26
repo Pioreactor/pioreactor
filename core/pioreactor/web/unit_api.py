@@ -652,9 +652,9 @@ def _format_protocol_text(value: str, device: str) -> str:
 
 
 def _build_calibration_protocol_payloads() -> list[dict[str, Any]]:
-    from pioreactor.pump_registry import installed
+    from pioreactor.pump_registry import dosing_pumps
 
-    names = {p.id: p.name for p in installed()}
+    names = {p.id: p.name for p in dosing_pumps()}
     protocols: list[dict[str, Any]] = []
     for device, device_protocols in get_calibration_protocols_registry().items():
         for protocol_name, protocol in device_protocols.items():
@@ -1374,9 +1374,9 @@ def is_manual_dosing_volume_unsafe(
     env: dict[str, str],
 ) -> bool:
     if job_name == "run_pump":
-        from pioreactor.pump_registry import installed
+        from pioreactor.pump_registry import dosing_pumps
 
-        if not any(p.name == options.get("name") and p.tracking == "inflow" for p in installed()):
+        if not any(p.name == options.get("name") and p.tracking == "inflow" for p in dosing_pumps()):
             return False
     elif job_name in {"add_media", "add_alt_media"}:
         from pioreactor.pump_registry import missing_roles
@@ -1877,9 +1877,9 @@ def get_automation_descriptors(automation_type: str) -> ResponseReturnValue:
             report_error=lambda message: publish_to_error_log(message, "unit_get_automation_descriptors"),
         )
         if automation_type == "dosing":
-            from pioreactor.pump_registry import REQUIRED_ROLES, installed
+            from pioreactor.pump_registry import REQUIRED_ROLES, dosing_pumps
 
-            roles = {p.role for p in installed()}
+            roles = {p.role for p in dosing_pumps()}
             descriptors = [
                 d for d in descriptors if roles.issuperset(REQUIRED_ROLES.get(d.automation_name, ()))
             ]
