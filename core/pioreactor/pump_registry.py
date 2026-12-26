@@ -29,10 +29,12 @@ class Pump(msgspec.Struct, tag="peristaltic-v1.0", tag_field="model", forbid_unk
 
     def __post_init__(self) -> None:
         # The same name must work unquoted in commands, profile expressions and calibrations.
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_]{0,63}", self.name):
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_]{0,63}", self.name):
             raise ValueError(
-                "Use a name of 1–64 letters, numbers and underscores, starting with a letter or number."
+                "Use 1–64 lowercase letters, numbers and underscores, starting with a letter or number."
             )
+        if self.name.endswith("_pump"):
+            raise ValueError("Leave `_pump` off the end of the name.")
         if self.role and self.tracking != ("outflow" if self.role == "waste" else "inflow"):
             raise ValueError("The automation role is incompatible with volume tracking.")
 
@@ -174,7 +176,7 @@ def change_installation(
     candidate = msgspec.convert(data | values, type=Installation)
     if isinstance(candidate, AerationKit) and any(isinstance(p, AerationKit) for p in others):
         raise ValueError("An aeration kit is already installed.")
-    if any(p.name.casefold() == candidate.name.casefold() for p in others):
+    if any(p.name == candidate.name for p in others):
         raise ValueError("This pump name is already in use.")
     if (
         isinstance(candidate, Pump)

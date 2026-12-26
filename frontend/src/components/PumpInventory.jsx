@@ -38,7 +38,7 @@ const peristaltic = { name: "Peristaltic", version: "v1.0", src: "/static/svgs/p
 const aerationKit = { name: "Aeration kit", src: "/static/svgs/aeration-kit.svg" };
 const models = [peristaltic, aerationKit];
 const modelFor = (pump) => isAerationKit(pump) ? aerationKit : peristaltic;
-const toPumpName = (text) => text.replace(/[^A-Za-z0-9]+/g, "_").replace(/^_/, "");
+const toPumpName = (text) => text.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_/, "");
 const noRole = "Not assigned";
 const roles = { Inflow: ["Media", "Alternate media"], Outflow: ["Waste"], Untracked: [] };
 function image(model, width, height) {
@@ -79,11 +79,13 @@ function Editor({ unit, pumps, current, close, save, saving, error }) {
   const [tracking, setTracking] = useState(labels[current?.tracking] ?? "Inflow");
   const [role, setRole] = useState(labels[current?.role] ?? noRole);
   const available = roles[tracking].filter((r) => !others.some((p) => labels[p.role] === r));
-  const duplicate = others.some((p) => p.name.toLowerCase() === name.toLowerCase());
+  const nameError = others.some((p) => p.name === name)
+    ? "This name is in use on this unit."
+    : name.endsWith("_pump") && "Leave _pump off the end of the name.";
   const illustrated = illustratedHats.includes(unit.hat);
   const title = current ? "Edit pump" : "Add pump";
   const aeration = model === aerationKit;
-  const valid = aeration || (name && !duplicate);
+  const valid = aeration || (name && !nameError);
   const portPicker = illustrated ? (
     <PwmPortPicker value={port} freePorts={ports} otherPumps={others} onChange={setPort} />
   ) : (
@@ -239,12 +241,8 @@ function Editor({ unit, pumps, current, close, save, saving, error }) {
                       placeholder="e.g. glucose"
                       value={name}
                       onChange={(e) => setName(toPumpName(e.target.value))}
-                      error={duplicate}
-                      helperText={
-                        duplicate
-                          ? "This name is in use on this unit."
-                          : "Use this name in commands and profiles."
-                      }
+                      error={Boolean(nameError)}
+                      helperText={nameError || "Use this name in commands and profiles."}
                     />
                     {portPicker}
                   </Stack>

@@ -233,7 +233,9 @@ def test_reject_conflicts_and_placeholders() -> None:
     values = {"name": "feed", "role": "media", "port": "2", "tracking": "inflow"}
     registry.update_registry("add", values=values)
     for invalid in (
-        {"name": "FEED"},
+        {"name": "feed"},
+        {"name": "Wash"},
+        {"name": "wash_pump"},
         {"name": ""},
         {"name": "wash water"},
         {"name": "wash-water"},
@@ -325,7 +327,7 @@ def test_empty_registry_supersedes_old_defaults_after_cleanup(tmp_path: Path) ->
     run_update_migration()
     assert registry.installed() == []
     assert registry.inventory()["ports"] == ["2", "3"]
-    registry.update_registry("add", values=dict(name="Water", port="3", tracking="inflow"))
+    registry.update_registry("add", values=dict(name="water", port="3", tracking="inflow"))
     assert local.read_text() == original.replace("3=waste", "3=")
     assert registry.inventory()["ports"] == ["2"]
     assert not (tmp_path / "storage" / "pumps.json").exists()
@@ -358,31 +360,31 @@ def test_pump_labels_follow_renames_without_rekeying_calibrations(client: FlaskC
     from pioreactor.cli.calibrations import calibration
     from pioreactor.web import unit_api
 
-    registry.update_registry("add", values=dict(name="Water", port="2", tracking="inflow"))
+    registry.update_registry("add", values=dict(name="water", port="2", tracking="inflow"))
     device = registry.installed()[0].id
     cal = pump.get_default_calibration()
     cal.calibration_name = "water-test"
     cal.set_as_active_calibration_for_device(device)
     runner = CliRunner()
-    result = runner.invoke(pumps, ["edit", "Water", "--name", "Wash_water"])
+    result = runner.invoke(pumps, ["edit", "water", "--name", "wash_water"])
     assert result.exit_code == 0, result.output
     assert device not in result.output
     with patch("pioreactor.cli.calibrations.CALIBRATION_PATH", calibrations.CALIBRATION_PATH):
-        result = runner.invoke(calibration, ["list", "--device", "pump:Wash_water"])
+        result = runner.invoke(calibration, ["list", "--device", "pump:wash_water"])
     assert result.exit_code == 0, result.output
     assert registry.read_pwm()["2"] == ""
-    assert "Wash_water" in result.output and "water-test" in result.output
+    assert "wash_water" in result.output and "water-test" in result.output
     assert device not in result.output
     protocols = client.get("/unit_api/calibration_protocols").get_json()
     protocol = next(p for p in protocols if p["target_device"] == device)
-    assert protocol["device_label"] == "Wash_water"
-    assert "Wash_water" in protocol["description"]
-    assert "Wash_water" in str(protocol["requirements"])
+    assert protocol["device_label"] == "wash_water"
+    assert "wash_water" in protocol["description"]
+    assert "wash_water" in str(protocol["requirements"])
     with patch.object(unit_api, "CALIBRATION_PATH", calibrations.CALIBRATION_PATH):
         details = client.get(f"/unit_api/calibrations/{device}/water-test").get_json()
-        assert details["device_label"] == "Wash_water"
+        assert details["device_label"] == "wash_water"
         assert details["is_active"]
-    assert runner.invoke(pumps, ["remove", "Wash_water"]).exit_code == 0
+    assert runner.invoke(pumps, ["remove", "wash_water"]).exit_code == 0
     assert registry.device_label(device) == "Removed pump"
 
 

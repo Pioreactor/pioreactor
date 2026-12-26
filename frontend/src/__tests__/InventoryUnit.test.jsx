@@ -343,7 +343,7 @@ test("offers only installable models and installs Peristaltic v1.0 on the select
 });
 
 test.each([
-  ["Wash   water", "Wash_water"],
+  ["Wash   water", "wash_water"],
   ["wash-water.2", "wash_water_2"],
   [" wash", "wash"],
 ])("corrects the pump name %p to %p as it is typed", async (typed, corrected) => {
@@ -352,6 +352,17 @@ test.each([
   fireEvent.click(screen.getByRole("button", {name: "Peristaltic v1.0"}));
   fireEvent.change(screen.getByLabelText(/Pump name/), {target: {value: typed}});
   expect(screen.getByLabelText(/Pump name/)).toHaveValue(corrected);
+});
+
+test("rejects a pump name ending in _pump", async () => {
+  setupWorker();
+  fireEvent.click(await screen.findByRole("button", {name: "Add pump"}));
+  fireEvent.click(screen.getByRole("button", {name: "Peristaltic v1.0"}));
+  fireEvent.change(screen.getByLabelText(/Pump name/), {target: {value: "Feed pump"}});
+  expect(screen.getByLabelText(/Pump name/)).toHaveAccessibleDescription("Leave _pump off the end of the name.");
+  expect(screen.getByRole("button", {name: "Add pump"})).toBeDisabled();
+  fireEvent.change(screen.getByLabelText(/Pump name/), {target: {value: "feed"}});
+  expect(screen.getByRole("button", {name: "Add pump"})).toBeEnabled();
 });
 
 const feed = {id: "pump_feed", name: "Feed", port: "3", tracking: "inflow", role: "media"};
