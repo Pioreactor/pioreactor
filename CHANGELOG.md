@@ -16,6 +16,9 @@
  - Renamed the MQTT topic suffix `monitor/flicker_led_response_okay` to `monitor/commands/identify` and `monitor/flicker_led_with_error_code` to `monitor/commands/blink_error`. Update any plugins or scripts that publish blink requests. On a bridged worker, publish error codes to the worker’s local broker.
  - Extended experiment deletion on the leader to **local copies on connected workers** that participated in the experiment. Workers check the experiment name and creation time before deleting their copy. Offline workers keep their data.
    - If you left the cluster while the leader was unreachable, export any readings you want to keep before rejoining the same cluster. The leader may still consider the worker part of the original experiment.
+ - Moved pump setup out of `[PWM]`. In **Inventory**, select a Pioreactor and choose **Add pump** under **Model and hardware**. New units start with no pumps installed.
+   - The update imports each unit’s `media`, `alt_media`, `waste` and `air_bubbler` assignments, then clears those entries from the shared and unit config files. Existing liquid pumps keep their calibrations. Check **Inventory** for unused assignments and the logs for skipped ports or missing calibrations.
+ - Replaced custom `add_<name>_to_bioreactor` hooks in `execute_io_action` with lookup by pump name. For example, `glucose_ml` runs the calibrated inflow pump named `glucose`. Overrides for the three built-in roles still work.
 
 #### Enhancements
 
@@ -36,9 +39,14 @@
    - `GET /unit_api/health` now also returns `leader_hostname`, and `has_workers`, which is `true` on a leader with other Pioreactors in its cluster.
  - Added local experiment history for leader-capable workers with the MQTT bridge enabled. They keep their last confirmed assignment through disconnections and reboots. After leaving the cluster with `pio cluster leave`, you can use **Export Data** on the standalone Pioreactor to download its own readings with elapsed experiment times.
  - Added a **System and hardware** page in **Inventory** for the leader and each worker. Check system status, browse files, and review logs for any unit. On workers, you can also change the model, check connected accessories, and run a self-test.
+ - Added an illustrated model picker and PWM port selection in **Inventory**. Choose **Peristaltic v1.0**, **Aeration kit** or **Generic PWM pump**. Generic pumps require calibration before use. The Air Bubbler plugin controls the aeration kit.
+ - Added named liquid pumps with inflow, outflow or untracked volume settings. The names `media`, `alt_media` and `waste` require the matching automation role. The UI selects the role and tracking direction automatically for these names. Renaming a pump or changing its role preserves its calibration.
+   - Use `pio pumps list` to see installed pumps and free PWM ports. For example, add a pump with `pio pumps add glucose --port 2 --tracking inflow`, calibrate it with `pio calibrations run --device pump:glucose`, then run it with `pio run pump glucose --ml 0.5`.
+ - Added pump names to the bioreactor diagram and recorded `pump_name` and `pump_model` in new dosing events.
 
 #### Bug fixes
 
+ - Fixed the bioreactor diagram showing a long waste tube when no waste pump was assigned.
  - Fixed duplicate automation history entries when a job reconnected to MQTT.
  - Raised `events/led_change` to MQTT QoS 1 so a bridged worker can queue LED changes while disconnected and forward them when the leader returns.
  - Fixed stirring settling ~30% above its target RPM when dodging OD readings. Thanks to felpeg for reporting!

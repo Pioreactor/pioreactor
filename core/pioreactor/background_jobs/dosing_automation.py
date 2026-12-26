@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import time
+from functools import partial
 from math import ceil
 from threading import Event
 from typing import Any
@@ -13,7 +14,9 @@ from pioreactor import types as pt
 from pioreactor import whoami
 from pioreactor.actions.pump import add_alt_media
 from pioreactor.actions.pump import add_media
+from pioreactor.actions.pump import is_default_calibration
 from pioreactor.actions.pump import remove_waste
+from pioreactor.actions.pump import run_pump as run_named_pump
 from pioreactor.automations import events
 from pioreactor.automations.base import AutomationJob
 from pioreactor.calibrations import load_active_calibration
@@ -34,9 +37,16 @@ def check_pump_calibrations_and_pwm_channels_are_configured(
             raise exc.CalibrationError(
                 f"No installed pump assigned to `{pump_device}`. Add one in Inventory."
             )
-        pump_registry.validate_ports(pwm, [pump])
-        if not isinstance(load_active_calibration(pump.id), structs.SimplePeristalticPumpCalibration):
-            raise exc.CalibrationError(f"Pump `{pump.name}` must be calibrated first.")
+        _validate_pump(pump, pwm)
+
+
+def _validate_pump(pump: pump_registry.Pump, pwm: dict[str, str]) -> None:
+    pump_registry.validate_ports(pwm, [pump])
+    calibration = load_active_calibration(pump.id)
+    if not isinstance(calibration, structs.SimplePeristalticPumpCalibration) or is_default_calibration(
+        calibration
+    ):
+        raise exc.CalibrationError(f"Pump `{pump.name}` must be calibrated first.")
 
 
 class classproperty(property):
@@ -158,6 +168,41 @@ class DosingAutomationJob(AutomationJob):
             return volume_ml
         return max(volume_ml - removed_ml, self.efflux_tube_volume_ml)
 
+    def _resolve_exchange_pumps(
+        self, waste_ml: float, additions: dict[str, float]
+    ) -> dict[str, pt.DosingProgram]:
+        functions: dict[str, pt.DosingProgram] = {
+            "media_ml": self.add_media_to_bioreactor,
+            "alt_media_ml": self.add_alt_media_to_bioreactor,
+            "waste_ml": self.remove_waste_from_bioreactor,
+        }
+        named = [key for key, ml in additions.items() if ml > 0 and key not in functions]
+        if not named:
+            return functions
+
+        # Custom automations may not declare required roles at startup. Check the
+        # complete exchange before dosing, leaving overridden role methods in charge
+        # of their own hardware.
+        pumps = pump_registry.dosing_pumps()
+        pwm = pump_registry.read_pwm()
+        for key in named:
+            name = key.removesuffix("_ml")
+            pump = next((p for p in pumps if p.name == name), None)
+            if pump is None or pump.tracking != "inflow":
+                raise exc.CalibrationError(f"No installed inflow pump named `{name}`.")
+            _validate_pump(pump, pwm)
+            functions[key] = partial(run_named_pump, name)
+
+        volumes = dict(additions, waste_ml=waste_ml)
+        for role, action in (("media", add_media), ("alt_media", add_alt_media), ("waste", remove_waste)):
+            key = f"{role}_ml"
+            if volumes.get(key, 0) > 0 and functions[key] is action:
+                pump = pump_registry.for_device(pumps, role + "_pump")
+                if pump is None:
+                    raise exc.CalibrationError(f"No installed pump assigned to `{role}_pump`.")
+                _validate_pump(pump, pwm)
+        return functions
+
     def _execute_io_action(
         self,
         waste_ml: float = 0.0,
@@ -170,20 +215,9 @@ class DosingAutomationJob(AutomationJob):
         will slow dosing down.
 
 
-        Users can call additional pumps by providing them as kwargs. Ex:
-
-        > dc.execute_io_action(waste_ml=2, media_ml=1, salt_media_ml=0.5, media_from_sigma_ml=0.5)
-
-        It's required that a named pump function is present to. In the example above, we would need the following defined:
-
-        > dc.add_salt_media_to_bioreactor(...)
-        > dc.add_media_from_sigma_to_bioreactor(...)
-
-        Specifically, if you enter a kwarg `<name>_ml`, you need a function `add_<name>_to_bioreactor`. The pump function
-        should have signature equal to pioreactor.types.DosingProgram, including the keyword-only
-        cancel_event. Forward this event to built-in pump actions or observe it when driving hardware.
-
-
+        media_ml, alt_media_ml and waste_ml use the built-in role methods.
+        Other <name>_ml arguments select calibrated inflow pumps by their installed name.
+        For example, self.execute_io_action(media_ml=0.4, glucose_ml=0.1, waste_ml=0.5).
 
         Note
         ------
@@ -214,20 +248,19 @@ class DosingAutomationJob(AutomationJob):
                 "Not removing enough waste: waste_ml should be greater than or equal to sum of all dosed ml"
             )
 
-        pump_functions = {
-            pump: getattr(self, f"add_{pump.removesuffix('_ml')}_to_bioreactor")
-            for pump, volume_ml in all_pumps_ml.items()
-            if volume_ml > 0
-        }
+        # A quick pause/resume during validation must not revive this exchange.
+        cancel_event = self._stop_pumping_event
+        try:
+            pump_functions = self._resolve_exchange_pumps(waste_ml, all_pumps_ml)
+        except Exception:
+            self.set_state(self.SLEEPING)
+            raise
 
         volumes_moved = SummableDict(waste_ml=0.0, **{p: 0.0 for p in all_pumps_ml})
         source_of_event = f"{self.job_name}:{self.automation_name}"
         waste_removal_multiplier = config.getfloat(
             "dosing_automation.config", "waste_removal_multiplier", fallback=1.0
         )
-
-        # Capture the token for this exchange. A quick pause/resume must not revive it.
-        cancel_event = self._stop_pumping_event
 
         def may_pump() -> bool:
             return not cancel_event.is_set() and self._may_pump()
@@ -278,7 +311,7 @@ class DosingAutomationJob(AutomationJob):
             if round_waste_ml > 0:
                 if not may_pump():
                     return volumes_moved
-                removed_ml = run_pump(self.remove_waste_from_bioreactor, round_waste_ml)
+                removed_ml = run_pump(pump_functions["waste_ml"], round_waste_ml)
                 volumes_moved["waste_ml"] += removed_ml
                 projected_volume_ml = self._project_volume_after_waste(projected_volume_ml, removed_ml)
                 briefer_pause()
@@ -299,7 +332,7 @@ class DosingAutomationJob(AutomationJob):
             if extra_waste_ml > 0:
                 if not may_pump():
                     return volumes_moved
-                removed_ml = run_pump(self.remove_waste_from_bioreactor, extra_waste_ml)
+                removed_ml = run_pump(pump_functions["waste_ml"], extra_waste_ml)
                 projected_volume_ml = self._project_volume_after_waste(projected_volume_ml, removed_ml)
                 briefer_pause()
 

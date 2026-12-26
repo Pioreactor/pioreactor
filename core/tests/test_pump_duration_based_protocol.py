@@ -155,12 +155,12 @@ def test_tracer_volume_spreads_durations_across_dose_range() -> None:
 
 
 def test_wizard_displays_pump_name_but_keeps_the_device_key() -> None:
-    ctx = _make_context({"pump_name": "Wash water"})
+    ctx = _make_context({"pump_name": "wash_water"})
     ctx.session.target_device = "pump_" + "1" * 32
     name = pump_duration_based.NameInput().render(ctx)
     tubing = pump_duration_based.TubingIntoWater().render(ctx)
-    assert name.fields[0].default.startswith("Wash water-")
-    assert "Wash water" in (tubing.title or "")
-    assert "Wash water" in (tubing.body or "")
+    assert name.fields[0].default.startswith("wash_water-")
+    assert "wash_water" in (tubing.title or "")
+    assert "wash_water" in (tubing.body or "")
     assert ctx.session.target_device not in str((name, tubing))
     assert pump_duration_based._get_pump_device(ctx) == "pump_" + "1" * 32

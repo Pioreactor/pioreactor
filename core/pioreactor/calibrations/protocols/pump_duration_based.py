@@ -126,7 +126,7 @@ def _execute_pump_for_calibration(
 def start_duration_based_session(pump_device: str) -> CalibrationSession:
     # Calibration needs exclusive control of pumping.
     conflicting_jobs = [
-        "run_pump",
+        "pump",
         "dosing_automation",
         "add_media",
         "add_alt_media",
@@ -164,7 +164,7 @@ def _get_pump_device(ctx: SessionContext) -> str:
 
 
 def _pump_name(ctx: SessionContext) -> str:
-    return ctx.data.get("pump_name") or pump_registry.device_label(_get_pump_device(ctx))
+    return ctx.data["pump_name"]
 
 
 def _get_default_calibration_name(ctx: SessionContext) -> str:
@@ -182,13 +182,13 @@ class IntroConfirm1(SessionStep):
         pump_device = _pump_name(ctx)
         channel = ctx.data["channel_pump_is_configured_for"]
         return steps.info(
-            "Pump calibration",
+            f"Calibration for {pump_device} pump",
             (
                 f"This routine calibrates the {pump_device} pump. You will need:\n"
                 "1. Pioreactor hardware.\n"
                 "2. A vial on a scale (0.1g resolution) or a graduated cylinder.\n"
                 "3. A larger container filled with water.\n"
-                f"4. {pump_device} connected to PWM port {channel}.\n\n"
+                f"4. {pump_device} pump connected to PWM port {channel}.\n\n"
                 "We will dose for set durations, you will measure the volume expelled, "
                 "and record it to build a calibration curve."
             ),
@@ -323,7 +323,7 @@ class PwmSettings(SessionStep):
     def render(self, ctx: SessionContext) -> CalibrationStep:
         return steps.form(
             "PWM settings",
-            "Optional: customize PWM settings for this calibration.",
+            "Check the frequency and duty cycle for your pump before priming.",
             [
                 fields.float("hz", label="PWM frequency (Hz)", default=250.0, minimum=0.1, maximum=10000),
                 fields.float("dc", label="Duty cycle percent", default=100.0, minimum=0, maximum=100),
@@ -661,7 +661,7 @@ class DurationBasedPumpProtocol(CalibrationProtocol):
     title = "Duration-based pump calibration"
     description = "Build a duration-to-volume curve for the {device} using a simple multi-step flow."
     requirements = (
-        "DC Peristaltic pump assigned to {device}",
+        "PWM-controlled liquid pump assigned to {device}",
         "Pioreactor vial",
         "Container of clean water",
         "Measuring container or scale",

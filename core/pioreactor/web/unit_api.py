@@ -654,7 +654,7 @@ def _format_protocol_text(value: str, device: str) -> str:
 def _build_calibration_protocol_payloads() -> list[dict[str, Any]]:
     from pioreactor.pump_registry import dosing_pumps
 
-    names = {p.id: p.name for p in dosing_pumps()}
+    names = {p.id: p.device_label for p in dosing_pumps()}
     protocols: list[dict[str, Any]] = []
     for device, device_protocols in get_calibration_protocols_registry().items():
         for protocol_name, protocol in device_protocols.items():
@@ -663,7 +663,7 @@ def _build_calibration_protocol_payloads() -> list[dict[str, Any]]:
             title = getattr(protocol, "title", "") or f"{protocol_name.replace('_', ' ').title()} calibration"
             label = names.get(device, device.replace("_", " "))
             if device in names and protocol_name == "duration_based":
-                title = f"Calibrate pump {names[device]}"
+                title = f"Calibrate {label}"
             description = getattr(protocol, "description", "")
             requirements = list(getattr(protocol, "requirements", ()))
             priority = int(protocol.priority)
@@ -1346,7 +1346,7 @@ def run_job(job_name: str) -> DelayedResponseReturnValue:
     config_overrides = json.config_overrides
 
     # check for bad pumping ideas
-    if is_manual_dosing_volume_unsafe(job_name, options, env):
+    if is_manual_dosing_volume_unsafe(job_name, args, options, env):
         abort_with(
             400,
             "Requested dose would meet or exceed the reactor safety threshold.",
@@ -1370,13 +1370,16 @@ def run_job(job_name: str) -> DelayedResponseReturnValue:
 
 def is_manual_dosing_volume_unsafe(
     job_name: str,
+    args: list[str],
     options: dict[str, object],
     env: dict[str, str],
 ) -> bool:
-    if job_name == "run_pump":
+    if job_name == "pump":
         from pioreactor.pump_registry import dosing_pumps
 
-        if not any(p.name == options.get("name") and p.tracking == "inflow" for p in dosing_pumps()):
+        if len(args) != 1:
+            abort_with(400, "Provide exactly one pump name in args.")
+        if not any(p.name == args[0] and p.tracking == "inflow" for p in dosing_pumps()):
             return False
     elif job_name in {"add_media", "add_alt_media"}:
         from pioreactor.pump_registry import missing_roles

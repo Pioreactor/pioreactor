@@ -18,6 +18,7 @@ from msgspec.json import encode
 from pioreactor import bioreactor
 from pioreactor import exc
 from pioreactor import pubsub
+from pioreactor import pump_registry
 from pioreactor import structs
 from pioreactor.actions.pump import add_media
 from pioreactor.automations import events
@@ -1516,7 +1517,7 @@ def test_execute_io_action_validates_all_pumps_before_any_dosing() -> None:
             return None
 
     with StubAutomation(unit=unit, experiment=experiment, duration=None, current_volume_ml=10.0) as job:
-        with pytest.raises(AttributeError):
+        with pytest.raises(exc.CalibrationError, match="salty_media"):
             job.execute_io_action(media_ml=0.5, salty_media_ml=0.5, waste_ml=1.0)
 
     assert calls == []
@@ -2508,24 +2509,51 @@ def test_bioreactor_mqtt_updates_dosing_job() -> None:
 
 
 @pytest.mark.usefixtures("fast_dosing_timers", "fastest_pumps")
-def test_execute_io_action_supports_custom_pump_methods() -> None:
-    class ExternalAutomation(DosingAutomationJob):
-        automation_name = "_test_external_automation"
+def test_execute_io_action_uses_installed_inflow_by_name() -> None:
+    glucose = pump_registry.Pump(id="alt_media_pump", name="glucose", port="4", tracking="inflow")
+    install_pumps([*TEST_PUMPS[:2], glucose])
 
-        def add_salty_media_to_bioreactor(self, *, ml: float, cancel_event: Event, **kwargs: Any) -> float:
-            return ml / 2
+    class CustomExchange(Silent):
+        automation_name = "_test_named_inflow"
 
-        def add_acid_media_to_bioreactor(self, *, ml: float, cancel_event: Event, **kwargs: Any) -> float:
-            return ml
+        def add_glucose_to_bioreactor(self, **kwargs: Any) -> float:
+            pytest.fail("Named additions must use the installed pump")
 
-    with start_dosing_automation(
-        ExternalAutomation.automation_name,
-        unit=unit,
-        experiment="test_execute_io_action_supports_custom_pump_methods",
-    ) as job:
-        result = job.execute_io_action(waste_ml=1.0, salty_media_ml=0.75, acid_media_ml=0.25)
+    with CustomExchange(unit=unit, experiment="named_inflow", current_volume_ml=10) as job:
+        result = job.execute_io_action(waste_ml=1.0, media_ml=0.25, glucose_ml=0.75)
 
-    assert result == pytest.approx({"waste_ml": 1.0, "salty_media_ml": 0.375, "acid_media_ml": 0.25})
+    assert result == pytest.approx({"waste_ml": 1.0, "media_ml": 0.25, "glucose_ml": 0.75})
+
+
+def test_named_exchange_requires_waste_before_running_inflow(monkeypatch: pytest.MonkeyPatch) -> None:
+    glucose = pump_registry.Pump(id="alt_media_pump", name="glucose", port="4", tracking="inflow")
+    install_pumps([glucose])
+    monkeypatch.setattr(
+        "pioreactor.background_jobs.dosing_automation.run_named_pump",
+        lambda *args, **kwargs: pytest.fail("Started before checking waste"),
+    )
+    with Silent(unit=unit, experiment="missing_named_waste", current_volume_ml=10) as job:
+        with pytest.raises(exc.CalibrationError, match="waste_pump"):
+            job.execute_io_action(waste_ml=0.5, glucose_ml=0.5)
+        assert job.state == job.SLEEPING
+
+
+@pytest.mark.parametrize("tracking", ["outflow", "untracked", "inflow"])
+def test_named_additions_require_calibrated_inflow_before_any_dosing(tracking: str) -> None:
+    install_pumps(
+        [*TEST_PUMPS[:2], pump_registry.Pump(id="pump_test", name="glucose", port="4", tracking=tracking)]
+    )
+
+    class CustomExchange(Silent):
+        automation_name = "_test_invalid_named_inflow"
+
+        def add_media_to_bioreactor(self, **kwargs: Any) -> float:
+            pytest.fail("No liquid should move before validation")
+
+    with CustomExchange(unit=unit, experiment="invalid_named_inflow", current_volume_ml=10) as job:
+        with pytest.raises(exc.CalibrationError, match="glucose"):
+            job.execute_io_action(waste_ml=1.0, media_ml=0.25, glucose_ml=0.75)
+        assert job.state == job.SLEEPING
 
 
 def test_execute_io_action_rejects_invalid_pump_arguments() -> None:
@@ -2543,8 +2571,7 @@ def test_execute_io_action_rejects_invalid_pump_arguments() -> None:
             # waste < volume
             ca.execute_io_action(waste_ml=1.0, media_ml=2.0)
 
-        with pytest.raises(AttributeError):
-            # add_salty_media_to_bioreactor
+        with pytest.raises(exc.CalibrationError, match="salty_media"):
             ca.execute_io_action(waste_ml=1.0, salty_media_ml=1.0)
 
 

@@ -40,7 +40,7 @@ export default function PwmPortPicker({ value, freePorts, otherPumps, onChange }
       <Box
         sx={{
           display: "grid",
-          gridTemplateColumns: { xs: "minmax(0, 1fr)", sm: "minmax(0, 1.55fr) minmax(0, 1fr)" },
+          gridTemplateColumns: { xs: "minmax(0, 1fr)", sm: "minmax(0, 1.25fr) minmax(0, 1fr)" },
           gap: 2,
           alignItems: "center",
         }}

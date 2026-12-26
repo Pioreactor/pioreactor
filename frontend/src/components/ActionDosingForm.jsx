@@ -40,7 +40,7 @@ export default function ActionPumpForm(props) {
 
   const parsedML = mL === EMPTYSTATE ? null : Number.parseFloat(mL);
   const fieldId = props.pump?.id ?? action
-  const named = action === "run_pump"
+  const named = action === "pump"
   const isAddAction = named ? props.pump.tracking === "inflow" : action.startsWith("add")
   const description = props.pump ? "Running " + props.pump.name : actionToAct[action]
   const isVolumeMode = dosingMethod === "volume";
@@ -73,8 +73,7 @@ export default function ActionPumpForm(props) {
         msg = isAddAction ? `${description} to the maximum safe volume.` : `${description} continuously`
       }
 
-      if (named) params.name = props.pump.name
-      runPioreactorJob(unit, experiment, action, [], params)
+      runPioreactorJob(unit, experiment, action, named ? [props.pump.name] : [], params)
       setSnackbarMsg(msg)
       setOpenSnackbar(true);
     }

@@ -18,7 +18,7 @@ export default function InstalledPumpControls({
       )}
       {pumps.map((p) => {
         const action =
-          { media: "add_media", alt_media: "add_alt_media", waste: "remove_waste" }[p.role] ?? "run_pump";
+          { media: "add_media", alt_media: "add_alt_media", waste: "remove_waste" }[p.role] ?? "pump";
         return (
           <Box key={p.id} sx={{ my: 2 }}>
             <Typography>{p.name}</Typography>

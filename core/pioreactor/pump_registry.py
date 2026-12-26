@@ -15,6 +15,7 @@ from pioreactor.utils import local_persistent_storage
 type Role = Literal["media", "alt_media", "waste"]
 
 ROLES: tuple[Role, ...] = ("media", "alt_media", "waste")
+GENERIC_PWM_MODEL = "generic-pwm"
 AERATION_MODEL = "aeration-kit-v1.0"
 PUMP_LOADS = (*ROLES, "air_bubbler")
 
@@ -33,14 +34,26 @@ class Pump(msgspec.Struct, tag="peristaltic-v1.0", tag_field="model", forbid_unk
             raise ValueError(
                 "Use 1–64 lowercase letters, numbers and underscores, starting with a letter or number."
             )
-        if self.name.endswith("_pump"):
-            raise ValueError("Leave `_pump` off the end of the name.")
+        if self.name in ROLES and self.name != self.role:
+            raise ValueError(f"The name `{self.name}` requires the `{self.name}` automation role.")
         if self.role and self.tracking != ("outflow" if self.role == "waste" else "inflow"):
             raise ValueError("The automation role is incompatible with volume tracking.")
 
     @property
+    def device_label(self) -> str:
+        return f"{self.name} (pump)"
+
+    @property
+    def selector(self) -> str:
+        return f"pump:{self.name}"
+
+    @property
     def assignment(self) -> str:
-        return self.role or f"pump:{self.name}"
+        return self.role or self.selector
+
+
+class GenericPWMPump(Pump, tag=GENERIC_PWM_MODEL):
+    model: ClassVar[str] = GENERIC_PWM_MODEL
 
 
 class AerationKit(msgspec.Struct, tag=AERATION_MODEL, tag_field="model", forbid_unknown_fields=True):
@@ -51,7 +64,7 @@ class AerationKit(msgspec.Struct, tag=AERATION_MODEL, tag_field="model", forbid_
     assignment: ClassVar[str] = "air_bubbler"
 
 
-type Installation = Pump | AerationKit
+type Installation = Pump | GenericPWMPump | AerationKit
 
 
 def _read(storage: cache) -> list[Installation]:
@@ -68,13 +81,13 @@ def dosing_pumps() -> list[Pump]:
     return [p for p in installed() if isinstance(p, Pump)]
 
 
-def device_label(device: str) -> str:
+def device_label(device: str, *, cli: bool = False) -> str:
     """Return a unit-local display label without exposing a pump storage key."""
     if device not in ("media_pump", "alt_media_pump", "waste_pump") and not device.startswith("pump_"):
         return device
-    for pump in installed():
+    for pump in dosing_pumps():
         if pump.id == device:
-            return pump.name
+            return pump.selector if cli else pump.device_label
     return "Removed pump" if re.fullmatch(r"pump_[0-9a-f]{32}", device) else device
 
 
@@ -155,7 +168,7 @@ def change_installation(
     if aeration and any(is_pio_job_running(["air_bubbler", "air_bubbler_continuous"])):
         raise ValueError("Stop aeration before changing the aeration kit.")
     if not aeration and any(
-        is_pio_job_running(["dosing_automation", "add_media", "add_alt_media", "remove_waste", "run_pump"])
+        is_pio_job_running(["dosing_automation", "add_media", "add_alt_media", "remove_waste", "pump"])
     ):
         raise ValueError("Stop dosing and pump jobs before changing pumps.")
     if action == "add":

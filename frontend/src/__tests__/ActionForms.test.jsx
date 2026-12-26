@@ -33,8 +33,8 @@ describe("Hardware action forms", () => {
     fireEvent.change(durations[1], {target: {value: "2"}});
     fireEvent.click(screen.getAllByRole("button", {name: "Start"})[1]);
     const [url, request] = global.fetch.mock.calls[0];
-    expect(url).toContain("/workers/worker1/jobs/run/job_name/run_pump/");
-    expect(JSON.parse(request.body).options).toEqual({name: "harvest", duration: 2, source_of_event: "UI"});
+    expect(url).toContain("/workers/worker1/jobs/run/job_name/pump/");
+    expect(JSON.parse(request.body)).toMatchObject({args: ["harvest"], options: {duration: 2, source_of_event: "UI"}});
   });
 
   test("a named inflow can fill to max without an automation role", () => {
@@ -44,7 +44,7 @@ describe("Hardware action forms", () => {
         <InstalledPumpControls
           unit="worker1" experiment="experiment1" jobs={{}}
           currentVolumeMl={volume} thresholdMl={18}
-          pumps={[{id: "pump_1", name: "Water", port: "2", tracking: "inflow"}]}
+          pumps={[{id: "pump_1", name: "water", port: "2", tracking: "inflow"}]}
         />
       </SnackbarProvider>
     );
@@ -53,8 +53,8 @@ describe("Hardware action forms", () => {
     fireEvent.click(screen.getByRole("radio", {name: "Fill to max"}));
     fireEvent.click(screen.getByRole("button", {name: "Start"}));
     const [url, request] = global.fetch.mock.calls[0];
-    expect(url).toContain("/jobs/run/job_name/run_pump/");
-    expect(JSON.parse(request.body).options).toEqual({name: "Water", continuously: null, source_of_event: "UI"});
+    expect(url).toContain("/jobs/run/job_name/pump/");
+    expect(JSON.parse(request.body)).toMatchObject({args: ["water"], options: {continuously: null, source_of_event: "UI"}});
     rerender(controls(18));
     expect(screen.getByRole("button", {name: "Start"})).toBeDisabled();
   });

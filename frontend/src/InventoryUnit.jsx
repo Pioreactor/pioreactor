@@ -12,6 +12,7 @@ import CircularProgress from '@mui/material/CircularProgress';
 import { useMQTT } from './providers/MQTTContext';
 import { useConfirm } from 'material-ui-confirm';
 import Button from '@mui/material/Button';
+import Tooltip from '@mui/material/Tooltip';
 import Backdrop from '@mui/material/Backdrop';
 import MoreVertIcon from '@mui/icons-material/MoreVert';
 import Grid from '@mui/material/Grid';
@@ -521,7 +522,7 @@ function UnitCard({unit, isLeader, versions, setVersions, children}) {
 
   const indicatorDotColor = getIndicatorDotColor(state);
   const indicatorDotShadow = 2;
-  const indicatorLabel = state === null ? null : getIndicatorLabel(state, true);
+  const indicatorLabel = getIndicatorLabel(state, true);
 
   return (
     <Card sx={{ minWidth: 275 }}>
@@ -529,8 +530,12 @@ function UnitCard({unit, isLeader, versions, setVersions, children}) {
 
         <Box sx={{display: "flex", alignItems: "center", gap: 1, flexWrap: "wrap"}}>
           <Typography variant="h6" component="h2">System</Typography>
-          <div className="indicator-dot" style={{boxShadow: `0 0 ${indicatorDotShadow}px ${indicatorDotColor}, inset 0 0 12px ${indicatorDotColor}`}}/>
-          {indicatorLabel && <Typography variant="body2" color="text.secondary">{indicatorLabel}</Typography>}
+          <Tooltip title={indicatorLabel} placement="top">
+            <div>
+              <div className="indicator-dot" style={{boxShadow: `0 0 ${indicatorDotShadow}px ${indicatorDotColor}, inset 0 0 12px ${indicatorDotColor}`}}/>
+            </div>
+          </Tooltip>
+          {state !== null && <Typography variant="body2" color="text.secondary">{indicatorLabel}</Typography>}
         </Box>
 
         <Divider sx={{my: "5px"}} />

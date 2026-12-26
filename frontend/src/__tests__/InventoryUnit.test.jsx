@@ -323,7 +323,7 @@ test("offers only installable models and installs Peristaltic v1.0 on the select
   setupWorker();
   fireEvent.click(await screen.findByRole("button", {name: "Add pump"}));
   const tiles = within(screen.getByRole("dialog")).getAllByRole("button").filter((b) => b.hasAttribute("aria-pressed"));
-  expect(tiles.map((b) => b.textContent.trim())).toEqual(["Peristaltic v1.0", "Aeration kit"]);
+  expect(tiles.map((b) => b.textContent.trim())).toEqual(["Peristaltic v1.0", "Aeration kit", "Generic PWM pump"]);
   fireEvent.click(screen.getByRole("button", {name: "Aeration kit"}));
   fireEvent.click(screen.getByRole("button", {name: "Change model"}));
   expect(screen.getByRole("button", {name: "Aeration kit"})).toHaveAttribute("aria-pressed", "true");
@@ -342,6 +342,25 @@ test("offers only installable models and installs Peristaltic v1.0 on the select
   }));
 });
 
+test("installs and edits a generic PWM pump using the liquid pump form", async () => {
+  setupWorker();
+  fireEvent.click(await screen.findByRole("button", {name: "Add pump"}));
+  fireEvent.click(screen.getByRole("button", {name: "Generic PWM pump"}));
+  expect(screen.getByText(/Calibrate it before use/)).toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText(/Pump name/), {target: {value: "feed"}});
+  const values = {model: "generic-pwm", port: "2", name: "feed", tracking: "inflow", role: null};
+  global.fetch.mockResolvedValueOnce(response({pumps: [{...values, id: "pump_1"}], ports: ["3","4"], hat: "1.5"}));
+  fireEvent.click(screen.getByRole("button", {name: "Add pump"}));
+  expect(await screen.findByText("Generic PWM pump · PWM port 2")).toBeInTheDocument();
+  expect(global.fetch).toHaveBeenCalledWith("/api/workers/worker1/pumps", expect.objectContaining({
+    method: "POST", body: JSON.stringify({action: "add", pump_id: "", values})
+  }));
+  expect(screen.getByRole("button", {name: "Calibrate"})).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", {name: "Edit"}));
+  expect(within(screen.getByRole("dialog")).getByText("Generic PWM pump")).toBeInTheDocument();
+  expect(screen.getByLabelText(/Pump name/)).toHaveValue("feed");
+});
+
 test.each([
   ["Wash   water", "wash_water"],
   ["wash-water.2", "wash_water_2"],
@@ -354,14 +373,53 @@ test.each([
   expect(screen.getByLabelText(/Pump name/)).toHaveValue(corrected);
 });
 
-test("rejects a pump name ending in _pump", async () => {
+test.each([
+  ["media", "Inflow", "Media"],
+  ["alt_media", "Inflow", "Alternate media"],
+  ["waste", "Outflow", "Waste"],
+])("automatically assigns tracking and role for %s", async (name, tracking, role) => {
   setupWorker();
   fireEvent.click(await screen.findByRole("button", {name: "Add pump"}));
   fireEvent.click(screen.getByRole("button", {name: "Peristaltic v1.0"}));
-  fireEvent.change(screen.getByLabelText(/Pump name/), {target: {value: "Feed pump"}});
-  expect(screen.getByLabelText(/Pump name/)).toHaveAccessibleDescription("Leave _pump off the end of the name.");
+  fireEvent.change(screen.getByLabelText(/Pump name/), {target: {value: name}});
+  expect(screen.getByRole("combobox", {name: "Volume tracking"})).toHaveTextContent(tracking);
+  expect(screen.getByRole("combobox", {name: "Role in built-in automations"})).toHaveTextContent(role);
+  const values = {port: "2", name, tracking: tracking.toLowerCase(), role: name};
+  global.fetch.mockResolvedValueOnce(response({pumps: [{...values, id: "pump_1"}], ports: ["3","4"], hat: "1.5"}));
+  fireEvent.click(screen.getByRole("button", {name: "Add pump"}));
+  await screen.findByText(name);
+  expect(global.fetch).toHaveBeenCalledWith("/api/workers/worker1/pumps", expect.objectContaining({
+    method: "POST", body: JSON.stringify({action: "add", pump_id: "", values})
+  }));
+});
+
+test("restores manual choices after a reserved name and refuses occupied roles", async () => {
+  setupWorker(undefined, "1.5", [feed], ["2", "4"]);
+  fireEvent.click(await screen.findByRole("button", {name: "Add pump"}));
+  fireEvent.click(screen.getByRole("button", {name: "Generic PWM pump"}));
+  const input = screen.getByLabelText(/Pump name/);
+  const tracking = screen.getByRole("combobox", {name: "Volume tracking"});
+  fireEvent.mouseDown(tracking);
+  fireEvent.click(await screen.findByRole("option", {name: "Untracked"}));
+  fireEvent.change(input, {target: {value: "waste"}});
+  expect(tracking).toHaveTextContent("Outflow");
+  expect(tracking).toHaveAttribute("aria-disabled", "true");
+  fireEvent.change(input, {target: {value: "waste_water"}});
+  expect(tracking).toHaveTextContent("Untracked");
+  expect(screen.getByRole("combobox", {name: "Role in built-in automations"})).toHaveTextContent("Not assigned");
+  fireEvent.change(input, {target: {value: "media"}});
+  expect(screen.getByText(/role already in use/)).toBeInTheDocument();
   expect(screen.getByRole("button", {name: "Add pump"})).toBeDisabled();
-  fireEvent.change(screen.getByLabelText(/Pump name/), {target: {value: "feed"}});
+});
+
+test("limits pump names to 64 characters and allows the _pump suffix", async () => {
+  setupWorker();
+  fireEvent.click(await screen.findByRole("button", {name: "Add pump"}));
+  fireEvent.click(screen.getByRole("button", {name: "Peristaltic v1.0"}));
+  fireEvent.change(screen.getByLabelText(/Pump name/), {target: {value: "a".repeat(65)}});
+  expect(screen.getByRole("button", {name: "Add pump"})).toBeDisabled();
+  fireEvent.change(screen.getByLabelText(/Pump name/), {target: {value: "Feed pump"}});
+  expect(screen.getByLabelText(/Pump name/)).toHaveValue("feed_pump");
   expect(screen.getByRole("button", {name: "Add pump"})).toBeEnabled();
 });
 

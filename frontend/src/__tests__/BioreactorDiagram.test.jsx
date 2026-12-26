@@ -70,7 +70,7 @@ describe("BioreactorDiagram model", () => {
     });
     const airTube = layout.tubes.find(tube => tube.id === "air");
 
-    expect(airTube.label).toBe("air-bubbler");
+    expect(airTube.label).toBe("Aeration kit");
     expect(airTube.load).toBe("air_bubbler");
     expect(airTube.tipY).toBeGreaterThan(layout.liquidSurfaceY);
     expect(airTube.airStone.y + airTube.airStone.height).toBeLessThan(
@@ -267,6 +267,34 @@ describe("BioreactorDiagram SVG", () => {
     sendTelemetry("pwms/channel_dc", {timestamp: "2026-01-01T00:00:00.000Z", channels: {1: 10}});
     expect(window.requestAnimationFrame).not.toHaveBeenCalled();
     expect(diagram.getByRole("img").querySelector("desc")).toHaveTextContent("Stirring on");
+  });
+
+  test("uses pump names while preserving role positions and custom pump activity", () => {
+    const diagram = renderDiagram({
+      config: {...config, PWM: {2: "media", 3: "pump:water", 4: "waste"}},
+      pumps: [
+        {port: "4", name: "drain"},
+        {port: "2", name: "glucose"},
+        {port: "3", name: "water"},
+      ],
+    });
+    const svg = diagram.getByRole("img");
+    expect(svg.querySelector('[data-tube="media"] text')).toHaveTextContent("glucose");
+    expect(svg.querySelector('[data-tube="waste"] text')).toHaveTextContent("drain");
+    const custom = svg.querySelector('[data-tube="alt_media"]');
+    expect(custom.querySelector("text")).toHaveTextContent("water");
+    sendTelemetry("pwms/channel_dc", {channels: {3: 25}});
+    expect(custom).toHaveAttribute("stroke-width", "4");
+    expect(diagram.getByRole("alert")).toBeVisible();
+  });
+
+  test("keeps a long pump name available on the short spare tube", () => {
+    const name = "water_for_dilution";
+    const diagram = renderDiagram({config: {...config, PWM: {2: `pump:${name}`}}});
+    const tube = diagram.getByRole("img").querySelector('[data-tube="waste"]');
+    expect(tube.querySelector("rect")).toHaveAttribute("height", "100");
+    expect(tube.querySelector("title")).toHaveTextContent(name);
+    expect(tube.querySelector("text")).toHaveTextContent("water_for_…");
   });
 
   test("highlights an installed air bubbler without showing the liquid-pump warning", () => {

@@ -255,9 +255,7 @@ def _pump_action(
 
     installation = installation or pump_registry.for_device(pump_registry.dosing_pumps(), pump_device)
     action_name = (
-        "run_pump"
-        if installation and not installation.role
-        else _get_action_name_for_pump_device(pump_device)
+        "pump" if installation and not installation.role else _get_action_name_for_pump_device(pump_device)
     )
     if logger is None:
         logger = create_logger(action_name, experiment=experiment, unit=unit)
@@ -332,7 +330,9 @@ def _pump_action(
         # An automation-owned dose has no independent job or MQTT stop listener.
         assert mqtt_client is not None
 
-        if (continuous_inflow or ml is not None) and is_default_calibration(calibration):
+        if is_default_calibration(calibration) and (
+            continuous_inflow or ml is not None or isinstance(installation, pump_registry.GenericPWMPump)
+        ):
             message = f"Active calibration not found for {pump_label}. Calibrate it in Inventory."
             logger.error(message)
             raise exc.CalibrationError(message)
@@ -364,7 +364,7 @@ def _pump_action(
                 volume_change=0.0,
                 event=(
                     action_name
-                    if action_name != "run_pump"
+                    if action_name != "pump"
                     else ("add_pump" if installation.tracking == "inflow" else "remove_pump")
                 ),
                 pump_name=installation.name,
@@ -549,14 +549,14 @@ def run_pump(name: str, **kwargs: Any) -> pt.mL:
     if not pump:
         if kwargs.get("cancel_event") is not None:
             raise exc.CalibrationError(f"Pump `{name}` is not installed.")
-        create_logger("run_pump").warning(f"Skipping missing pump `{name}`.")
+        create_logger("pump").warning(f"Skipping missing pump `{name}`.")
         return 0.0
     role = pump.role or ("media" if pump.tracking == "inflow" else "waste")
     return _pump_action(cast(PumpCalibrationDevices, role + "_pump"), installation=pump, **kwargs)
 
 
-@click.command("run_pump")
-@click.option("--name", required=True)
+@click.command("pump")
+@click.argument("name")
 @click.option("--duration", type=float)
 @click.option("--ml", type=float)
 @click.option("--continuously", is_flag=True)
@@ -564,4 +564,5 @@ def run_pump(name: str, **kwargs: Any) -> pt.mL:
 def click_run_pump(
     name: str, duration: float | None, ml: float | None, continuously: bool, source_of_event: str
 ) -> None:
+    """Run an installed pump by name. Specify one of --ml, --duration or --continuously."""
     run_pump(name, duration=duration, ml=ml, continuously=continuously, source_of_event=source_of_event)

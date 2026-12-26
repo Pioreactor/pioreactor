@@ -45,17 +45,28 @@ def run_update_migration() -> None:
     runpy.run_path(str(script))
 
 
-def test_registration_and_calibration_identity(client: FlaskClient) -> None:
+@pytest.mark.parametrize("model", ["peristaltic-v1.0", "generic-pwm"])
+def test_registration_and_calibration_identity(client: FlaskClient, model: str) -> None:
     runner = CliRunner()
-    result = runner.invoke(
-        pumps, ["add", "--name", "feed", "--port", "2", "--tracking", "inflow", "--role", "media"]
-    )
+    args = ["add", "feed", "--port", "2", "--tracking", "inflow", "--role", "media"]
+    if model == "generic-pwm":
+        args.extend(["--model", model])
+    result = runner.invoke(pumps, args)
     assert result.exit_code == 0, result.output
     device = registry.installed()[0].id
     assert device not in result.output
     assert decode(result.output)["pumps"][0]["name"] == "feed"
     assert registry.read_pwm()["2"] == ""
     assert device in get_calibration_protocols()
+    if model == "generic-pwm":
+        with pytest.raises(CalibrationError, match="Calibrate it in Inventory"):
+            pump.run_pump(
+                "feed",
+                duration=0.1,
+                mqtt_client=FakeMQTTClient(),
+                cancel_event=Event(),
+                experiment="test_registry",
+            )
     assert "media_pump" not in get_calibration_protocols()
     session = client.post(
         "/unit_api/calibrations/sessions",
@@ -92,6 +103,7 @@ def test_registration_and_calibration_identity(client: FlaskClient) -> None:
     ) == pytest.approx(0.1)
     assert events[-1]["event"] == "add_alt_media"
     assert events[-1]["pump_name"] == "renamed"
+    assert events[-1]["pump_model"] == model
     registry.update_registry("remove", device)
     assert calibrations.load_active_calibration(device) is None
     assert calibration.exists_on_disk_for_device(device)
@@ -235,7 +247,7 @@ def test_reject_conflicts_and_placeholders() -> None:
     for invalid in (
         {"name": "feed"},
         {"name": "Wash"},
-        {"name": "wash_pump"},
+        {"name": "a" * 65},
         {"name": ""},
         {"name": "wash water"},
         {"name": "wash-water"},
@@ -373,16 +385,24 @@ def test_pump_labels_follow_renames_without_rekeying_calibrations(client: FlaskC
         result = runner.invoke(calibration, ["list", "--device", "pump:wash_water"])
     assert result.exit_code == 0, result.output
     assert registry.read_pwm()["2"] == ""
-    assert "wash_water" in result.output and "water-test" in result.output
+    assert "pump:wash_water" in result.output and "water-test" in result.output
     assert device not in result.output
     protocols = client.get("/unit_api/calibration_protocols").get_json()
     protocol = next(p for p in protocols if p["target_device"] == device)
-    assert protocol["device_label"] == "wash_water"
-    assert "wash_water" in protocol["description"]
-    assert "wash_water" in str(protocol["requirements"])
+    assert protocol["device_label"] == "wash_water (pump)"
+    assert protocol["title"] == "Calibrate wash_water (pump)"
+    assert registry.cfg.get_config.__wrapped__()["PWM"]["2"] == "pump:wash_water"
+    result = runner.invoke(calibration, ["protocols"])
+    assert result.exit_code == 0, result.output
+    assert "pump:wash_water: duration_based" in result.output
+    assert device not in result.output
+    result = runner.invoke(calibration, ["list", "--device", "pump:water"])
+    assert result.exit_code != 0 and "Unknown pump device" in result.output
+    assert "wash_water (pump)" in protocol["description"]
+    assert "wash_water (pump)" in str(protocol["requirements"])
     with patch.object(unit_api, "CALIBRATION_PATH", calibrations.CALIBRATION_PATH):
         details = client.get(f"/unit_api/calibrations/{device}/water-test").get_json()
-        assert details["device_label"] == "wash_water"
+        assert details["device_label"] == "wash_water (pump)"
         assert details["is_active"]
     assert runner.invoke(pumps, ["remove", "wash_water"]).exit_code == 0
     assert registry.device_label(device) == "Removed pump"
@@ -394,7 +414,7 @@ def test_runtime_and_merged_pwm_follow_registry(
     monkeypatch.setenv("DOT_PIOREACTOR", str(tmp_path))
     (tmp_path / "unit_config.ini").write_text("[PWM]\n2=media\n4=fan\n")
     run_update_migration()
-    registry.update_registry("edit", "media_pump", {"port": "3", "role": "alt_media"})
+    registry.update_registry("edit", "media_pump", {"name": "feed", "port": "3", "role": "alt_media"})
     runtime = registry.cfg.get_config.__wrapped__()
     assert runtime.has_option("PWM_reverse", "alt_media")
     assert runtime.get("PWM_reverse", "alt_media") == "3"
@@ -409,13 +429,60 @@ def test_runtime_and_merged_pwm_follow_registry(
     assert registry.read_pwm()["2"] == ""
 
 
+@pytest.mark.parametrize("name", registry.ROLES)
+def test_reserved_names_require_matching_role(name: str) -> None:
+    values = dict(name=name, port="2", tracking="outflow" if name == "waste" else "inflow")
+    with pytest.raises(ValueError, match="requires"):
+        registry.update_registry("add", values=values)
+    registry.update_registry("add", values=values | {"role": name})
+    (pump,) = registry.dosing_pumps()
+    with pytest.raises(ValueError, match="requires"):
+        registry.update_registry("edit", pump.id, {"role": "alt_media" if name == "media" else "media"})
+    assert registry.dosing_pumps() == [pump]
+
+
+def test_pump_suffix_is_part_of_the_name(client: FlaskClient) -> None:
+    from pioreactor.cli.calibrations import calibration
+
+    for port, name in (("2", "waste"), ("3", "waste_pump")):
+        registry.update_registry(
+            "add",
+            values=dict(name=name, port=port, tracking="outflow", role="waste" if name == "waste" else None),
+        )
+    protocols = client.get("/unit_api/calibration_protocols").get_json()
+    labels = {p["target_device"]: p.get("device_label") for p in protocols}
+    result = CliRunner().invoke(calibration, ["protocols"])
+    assert result.exit_code == 0, result.output
+    for installation in registry.dosing_pumps():
+        assert labels[installation.id] == f"{installation.name} (pump)"
+        assert f"pump:{installation.name}: duration_based" in result.output
+
+
+def test_cli_resolves_current_name_after_renaming_a_migrated_pump(tmp_path: Path) -> None:
+    from pioreactor.cli.calibrations import calibration
+
+    (tmp_path / "unit_config.ini").write_text("[PWM]\n2=media\n")
+    run_update_migration()
+    registry.update_registry("edit", "media_pump", {"name": "feed", "role": None})
+    registry.update_registry("add", values=dict(name="media", port="3", tracking="inflow", role="media"))
+    cal = pump.get_default_calibration()
+    cal.calibration_name = "original"
+    cal.set_as_active_calibration_for_device("media_pump")
+    runner = CliRunner()
+    with patch("pioreactor.cli.calibrations.CALIBRATION_PATH", calibrations.CALIBRATION_PATH):
+        feed = runner.invoke(calibration, ["list", "--device", "pump:feed"])
+        media = runner.invoke(calibration, ["list", "--device", "pump:media"])
+    assert feed.exit_code == 0 and "original" in feed.output
+    assert media.exit_code == 0 and "original" not in media.output
+
+
 def test_calibration_stays_with_its_pump_after_role_reassignment(tmp_path: Path) -> None:
     (tmp_path / "unit_config.ini").write_text("[PWM]\n2=media\n")
     cal = pump.get_default_calibration()
     cal.calibration_name = "original"
     cal.set_as_active_calibration_for_device("media_pump")
     run_update_migration()
-    registry.update_registry("edit", "media_pump", {"role": "alt_media"})
+    registry.update_registry("edit", "media_pump", {"name": "feed", "role": "alt_media"})
     registry.update_registry("add", values=dict(name="fresh", port="3", tracking="inflow", role="media"))
     with pytest.raises(CalibrationError, match="`fresh` must be calibrated"):
         check_pump_calibrations_and_pwm_channels_are_configured(("media_pump",))
@@ -476,3 +543,36 @@ def test_migrate_air_bubbler(tmp_path: Path) -> None:
     run_update_migration()
     assert registry.installed() == [liquid]
     assert registry.read_pwm()["4"] == ""
+
+
+def test_pump_cli_positional_names() -> None:
+    from pioreactor.cli.run import run
+
+    runner = CliRunner()
+    assert (
+        runner.invoke(pumps, ["add", "--name", "water", "--port", "2", "--tracking", "inflow"]).exit_code == 2
+    )
+    assert runner.invoke(pumps, ["add", "water", "--port", "2", "--tracking", "inflow"]).exit_code == 0
+    assert runner.invoke(pumps, ["edit", "water", "--name", "feed"]).exit_code == 0
+    with patch.object(pump, "run_pump") as execute:
+        result = runner.invoke(run, ["pump", "feed", "--ml", "5"])
+        assert result.exit_code == 0, result.output
+        execute.assert_called_once_with(
+            "feed", duration=None, ml=5.0, continuously=False, source_of_event="CLI"
+        )
+    assert runner.invoke(pumps, ["remove", "feed"]).exit_code == 0
+    assert registry.installed() == []
+
+
+def test_named_inflow_checks_positional_name_before_dispatch(client: FlaskClient) -> None:
+    registry.update_registry("add", values=dict(name="water", port="2", tracking="inflow"))
+    with patch("pioreactor.web.unit_api.is_rate_limited", return_value=False), patch(
+        "pioreactor.web.unit_api.get_bioreactor_value", return_value=0.0
+    ), patch.object(tasks, "pio_run") as dispatch:
+        response = client.post(
+            "/unit_api/jobs/run/job_name/pump",
+            json={"args": ["water"], "options": {"ml": 1000}, "env": {"EXPERIMENT": "test"}},
+        )
+        assert response.status_code == 400, response.data
+        assert "safety threshold" in response.get_json()["error"]
+        dispatch.assert_not_called()

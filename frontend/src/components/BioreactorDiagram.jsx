@@ -10,6 +10,25 @@ function roundTo1(x) {
   return `${Math.round(x * 10) / 10}`;
 }
 
+function TubeLabel({ tube }) {
+  const height = tube.tipY - tube.y;
+  // Reserve six pixels at each end and eight per monospace character.
+  const limit = Math.floor((height - 12) / 8);
+  const truncated = tube.label.length > limit;
+  return (
+    <>
+      {truncated && <title>{tube.label}</title>}
+      <text
+        transform={`translate(${tube.x + tube.width / 2} ${tube.y + height / 2}) rotate(-90)`}
+        fontFamily="monospace" fontSize={13} fontWeight={600}
+        fill={tube.active ? "#000" : "var(--diagram-ink)"} stroke="none"
+      >
+        {truncated ? tube.label.slice(0, limit - 1) + "…" : tube.label}
+      </text>
+    </>
+  );
+}
+
 function pseudoRandom(x, y) {
   return Math.abs(Math.sin(x * 976.34 + y)) % 1;
 }
@@ -47,7 +66,7 @@ function clampVolume(value, fallbackValue, size) {
   return Math.min(fallbackValue, size);
 }
 
-const BioreactorDiagram = ({ experiment, unit, config, size, liquidVolume, maxVolume }) => {
+const BioreactorDiagram = ({ experiment, unit, config, pumps, size, liquidVolume, maxVolume }) => {
   const liquidClipId = useId();
   const { client, subscribeToTopic, unsubscribeFromTopic } = useMQTT();
 
@@ -102,7 +121,6 @@ const BioreactorDiagram = ({ experiment, unit, config, size, liquidVolume, maxVo
     ? Math.min(Math.max(rpmEstimate, 100), rpmClampMax)
     : 0;
   const heat = dutyCyclesByLoad.heating > 0;
-  const liquidPumpActive = ['media', 'alt_media', 'waste'].some(load => dutyCyclesByLoad[load] > 0);
 
   const defaultVolume = size === 20 ? 14 : 20;
   const volume = clampVolume(
@@ -122,12 +140,14 @@ const BioreactorDiagram = ({ experiment, unit, config, size, liquidVolume, maxVo
       volume,
       maxVolume: cappedMaxVolume,
       pwmConfig,
+      pumps,
     });
     return {
       ...layout,
       tubes: layout.tubes.map(tube => ({ ...tube, active: dutyCyclesByLoad[tube.load] > 0 })),
     };
-  }, [bioreactor, size, volume, cappedMaxVolume, dutyCyclesByLoad, pwmConfig]);
+  }, [bioreactor, size, volume, cappedMaxVolume, dutyCyclesByLoad, pwmConfig, pumps]);
+  const liquidPumpActive = tubes.some(tube => tube.active && !tube.airStone);
 
   const onMessage = useCallback((topic, message) => {
     if (!message || !topic) return;
@@ -348,12 +368,7 @@ const BioreactorDiagram = ({ experiment, unit, config, size, liquidVolume, maxVo
               x={tube.x} y={tube.y} width={tube.width} height={tube.tipY - tube.y}
               rx={tube.radius} fill={tube.active ? '#EABC74' : 'var(--diagram-surface)'}
             />
-            <text
-              transform={`translate(${tube.x + tube.width / 2} ${tube.y + (tube.tipY - tube.y) / 2}) rotate(-90)`}
-              fill={tube.active ? "#000" : "var(--diagram-ink)"} stroke="none"
-            >
-              {tube.label}
-            </text>
+            {tube.label && <TubeLabel tube={tube} />}
             {tube.airStone && (
               <rect
                 x={tube.airStone.x} y={tube.airStone.y} width={tube.airStone.width}

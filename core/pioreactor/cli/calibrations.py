@@ -17,23 +17,21 @@ from pioreactor.calibrations.utils import crunch_data_and_confirm_with_user
 from pioreactor.calibrations.utils import curve_to_callable
 from pioreactor.calibrations.utils import plot_data
 from pioreactor.plugin_management import load_plugins
-from pioreactor.pump_registry import device_label
+from pioreactor.pump_registry import device_label as registry_device_label
 from pioreactor.pump_registry import dosing_pumps
+
+
+def device_label(device: str) -> str:
+    return registry_device_label(device, cli=True)
 
 
 def _resolve_device(ctx: click.Context, param: click.Parameter, value: str | None) -> str | None:
     if value is None or not value.startswith("pump:"):
         return value
-    name = value.removeprefix("pump:")
     for pump in dosing_pumps():
-        if pump.name == name:
+        if pump.selector == value:
             return pump.id
-    raise click.BadParameter(f"Unknown pump `{name}`.")
-
-
-def _device_option(device: str) -> str:
-    pump = next((p for p in dosing_pumps() if p.id == device), None)
-    return "pump:" + pump.name if pump else device_label(device)
+    raise click.BadParameter(f"Unknown pump device `{value}`.")
 
 
 def green(string: str) -> str:
@@ -100,7 +98,7 @@ def _display_calibrations_by_device(device: str) -> None:
     "device",
     callback=_resolve_device,
     required=True,
-    help="Target device, e.g. od, stirring or pump:Water.",
+    help="Target device, e.g. od, stirring or pump:water.",
 )
 @click.option("--protocol-name", required=False, help="name of protocol, defaults to basic builtin protocol")
 @click.option("-y", is_flag=True, help="Skip asking for confirmation for active.")
@@ -190,7 +188,7 @@ def run_calibration(ctx: click.Context, device: str, protocol_name: str | None, 
             if len(output_rows) == 1:
                 for calibration, calibration_device, _ in output_rows:
                     click.echo(
-                        f"Okay. You can use 'pio calibrations set-active --device {quote(_device_option(calibration_device))} --name {quote(calibration.calibration_name)}' to set this calibration as the active one."
+                        f"Okay. You can use 'pio calibrations set-active --device {quote(device_label(calibration_device))} --name {quote(calibration.calibration_name)}' to set this calibration as the active one."
                     )
             else:
                 click.echo(
@@ -215,7 +213,7 @@ def list_protocols() -> None:
     for device, protocols in get_calibration_protocols().items():
         sorted_protocols = sorted(protocols.values(), key=lambda protocol: protocol.priority)
         protocol_names = [protocol.protocol_name for protocol in sorted_protocols]
-        click.echo(f"{bold(_device_option(device))}: {', '.join(protocol_names)}")
+        click.echo(f"{bold(device_label(device))}: {', '.join(protocol_names)}")
 
 
 @calibration.command(name="display")

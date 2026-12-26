@@ -15,6 +15,7 @@ import {
   Typography,
 } from "@mui/material";
 import Add from "@mui/icons-material/Add";
+import WaterDropOutlined from "@mui/icons-material/WaterDropOutlined";
 import CheckCircle from "@mui/icons-material/CheckCircle";
 import { useConfirm } from "material-ui-confirm";
 import { textIcon } from "../theme";
@@ -36,12 +37,32 @@ const labels = {
 };
 const peristaltic = { name: "Peristaltic", version: "v1.0", src: "/static/svgs/peristaltic-v1.0.svg" };
 const aerationKit = { name: "Aeration kit", src: "/static/svgs/aeration-kit.svg" };
-const models = [peristaltic, aerationKit];
-const modelFor = (pump) => isAerationKit(pump) ? aerationKit : peristaltic;
+const generic = { name: "Generic PWM pump", id: "generic-pwm" };
+const models = [peristaltic, aerationKit, generic];
+function modelFor(pump) {
+  if (isAerationKit(pump)) return aerationKit;
+  return pump.model === generic.id ? generic : peristaltic;
+}
 const toPumpName = (text) => text.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_/, "");
 const noRole = "Not assigned";
 const roles = { Inflow: ["Media", "Alternate media"], Outflow: ["Waste"], Untracked: [] };
+
+function pumpNameError(name, others) {
+  if (others.some((p) => p.name === name)) return "This name is in use on this unit.";
+  if (name.length > 64) return "Use at most 64 characters.";
+  if (others.some((p) => p.role === name)) {
+    return "This name is reserved for a role already in use. Choose another name.";
+  }
+  return "";
+}
 function image(model, width, height) {
+  if (model === generic) {
+    return (
+      <Box sx={{ width, height, display: "grid", placeItems: "center" }}>
+        <WaterDropOutlined color="action" fontSize="large" />
+      </Box>
+    );
+  }
   return (
     <Box
       component="img"
@@ -51,10 +72,11 @@ function image(model, width, height) {
     />
   );
 }
-function Choice({ label, value, options, onChange, helperText }) {
+function Choice({ label, value, options, onChange, helperText, disabled }) {
   return (
     <TextField
       select
+      disabled={disabled}
       fullWidth
       label={label}
       value={value}
@@ -76,16 +98,21 @@ function Editor({ unit, pumps, current, close, save, saving, error }) {
   const [choosing, setChoosing] = useState(!current);
   const [port, setPort] = useState(current?.port ?? ports[0]);
   const [name, setName] = useState(current?.name ?? "");
-  const [tracking, setTracking] = useState(labels[current?.tracking] ?? "Inflow");
-  const [role, setRole] = useState(labels[current?.role] ?? noRole);
+  const [manualTracking, setTracking] = useState(labels[current?.tracking] ?? "Inflow");
+  const [manualRole, setRole] = useState(labels[current?.role] ?? noRole);
+  const nameError = pumpNameError(name, others);
+  const reserved = !nameError && ["media", "alt_media", "waste"].includes(name);
+  const role = reserved ? labels[name] : manualRole;
+  const tracking = reserved ? (name === "waste" ? "Outflow" : "Inflow") : manualTracking;
   const available = roles[tracking].filter((r) => !others.some((p) => labels[p.role] === r));
-  const nameError = others.some((p) => p.name === name)
-    ? "This name is in use on this unit."
-    : name.endsWith("_pump") && "Leave _pump off the end of the name.";
   const illustrated = illustratedHats.includes(unit.hat);
   const title = current ? "Edit pump" : "Add pump";
   const aeration = model === aerationKit;
   const valid = aeration || (name && !nameError);
+  function chooseModel(choice) {
+    setModel(choice);
+    setChoosing(false);
+  }
   const portPicker = illustrated ? (
     <PwmPortPicker value={port} freePorts={ports} otherPumps={others} onChange={setPort} />
   ) : (
@@ -129,24 +156,23 @@ function Editor({ unit, pumps, current, close, save, saving, error }) {
         <DialogContent sx={{ pt: 0, px: { xs: 2, sm: 3 } }}>
           <Box sx={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 1.5 }}>
             {models.map((m) => {
+              const compact = m === generic;
               const selected = m === model;
               const installed = m === aerationKit && pumps.some(isAerationKit);
               return (
                 <ButtonBase
-                  key={m.src}
+                  key={m.name}
                   aria-pressed={selected}
                   disabled={installed}
-                  onClick={() => {
-                    setModel(m);
-                    setChoosing(false);
-                  }}
+                  onClick={() => chooseModel(m)}
                   sx={{
                     display: "flex",
-                    flexDirection: { xs: "column", sm: "row" },
-                    justifyContent: "flex-start",
+                    flexDirection: compact ? "row" : { xs: "column", sm: "row" },
+                    justifyContent: compact ? "center" : "flex-start",
                     textAlign: { xs: "center", sm: "left" },
                     gap: 1.5,
-                    p: 1.5,
+                    py: 1.5,
+                    px: compact ? 0.5 : 1.5,
                     border: 1,
                     borderColor: selected ? "primary.main" : "divider",
                     borderRadius: 1,
@@ -162,12 +188,12 @@ function Editor({ unit, pumps, current, close, save, saving, error }) {
                     },
                   }}
                 >
-                  {selected && (
+                  {selected && !compact && (
                     <CheckCircle fontSize="small" color="primary" sx={{ position: "absolute", top: 8, right: 8 }} />
                   )}
-                  {image(m, { xs: "90%", sm: 130 }, { xs: 86, sm: 130 })}
+                  {!compact && image(m, { xs: "90%", sm: 130 }, { xs: 86, sm: 130 })}
                   <Box component="span" sx={{ minWidth: 0 }}>
-                    <Typography component="span" sx={{ display: "block", fontWeight: 500 }}>
+                    <Typography component="span" variant={compact ? "body2" : "body1"} sx={{ display: "block", fontWeight: 500 }}>
                       {m.name}
                     </Typography>{" "}
                     {m.version && (
@@ -201,6 +227,7 @@ function Editor({ unit, pumps, current, close, save, saving, error }) {
                   save(action, current, { model: AERATION_MODEL, port });
                 } else {
                   save(action, current, {
+                    ...(model === generic && { model: generic.id }),
                     port,
                     name,
                     tracking: tracking.toLowerCase(),
@@ -220,6 +247,11 @@ function Editor({ unit, pumps, current, close, save, saving, error }) {
                   </Button>
                 )}
               </Stack>
+              {model === generic && (
+                <Typography variant="body2" color="text.secondary">
+                  Check that your pump is compatible with this HAT’s PWM output. Calibrate it before use.
+                </Typography>
+              )}
               {error && <Alert severity="error">{error}</Alert>}
               {aeration ? (
                 <>
@@ -242,12 +274,15 @@ function Editor({ unit, pumps, current, close, save, saving, error }) {
                       value={name}
                       onChange={(e) => setName(toPumpName(e.target.value))}
                       error={Boolean(nameError)}
-                      helperText={nameError || "Use this name in commands and profiles."}
+                      helperText={nameError || (reserved
+                        ? "This name sets the automation role and volume tracking."
+                        : "Use this name in commands and profiles.")}
                     />
                     {portPicker}
                   </Stack>
                   <Choice
                     label="Volume tracking"
+                    disabled={reserved}
                     value={tracking}
                     options={Object.keys(roles)}
                     onChange={(t) => {
@@ -264,6 +299,7 @@ function Editor({ unit, pumps, current, close, save, saving, error }) {
                   />
                   <Choice
                     label="Role in built-in automations"
+                    disabled={reserved}
                     value={role}
                     options={[noRole, ...available]}
                     onChange={setRole}
@@ -346,51 +382,51 @@ export default function PumpInventory({ unit }) {
           Add pump
         </Button>
       </Stack>
-      {!ports.length && (
-        <Typography variant="body2" color="text.secondary">
-          No free PWM ports.
-        </Typography>
-      )}
       {message && !editing && <Alert severity="error">{message}</Alert>}
       {!pumps.length && <EmptyState>No pumps installed.</EmptyState>}
       {pumps.map((p, index) => (
-        <Box key={p.id} sx={{ py: 1, borderTop: index ? 1 : 0, borderColor: "divider" }}>
-          <Stack direction="row" spacing={1.5} sx={{ alignItems: "center" }}>
+        <Box key={p.id} sx={{ containerType: "inline-size", py: 1, borderTop: index ? 1 : 0, borderColor: "divider" }}>
+          <Box
+            sx={{
+              display: "grid",
+              gridTemplateColumns: "auto minmax(0, 1fr)",
+              columnGap: 1.5,
+              alignItems: "center",
+              "@container (min-width: 500px)": {
+                gridTemplateColumns: "auto minmax(0, 1fr) auto",
+              },
+            }}
+          >
             {image(modelFor(p), 64, 54)}
             <Box sx={{ minWidth: 0, overflowWrap: "anywhere" }}>
               <Typography sx={{ fontWeight: 500 }}>{p.name}</Typography>
               <Typography variant="body2" color="text.secondary">
-                {!isAerationKit(p) && "Peristaltic v1.0 · "}PWM port {p.port}
+                {!isAerationKit(p) && (modelFor(p) === generic ? "Generic PWM pump · " : "Peristaltic v1.0 · ")}PWM port {p.port}
               </Typography>
-              {!isAerationKit(p) && (
-                <Typography variant="body2" color="text.secondary">
-                  {labels[p.tracking]}{p.role && ` · ${labels[p.role]} role`}
-                </Typography>
-              )}
             </Box>
-          </Stack>
-          <Stack direction="row" sx={{ justifyContent: "flex-end", flexWrap: "wrap" }}>
-            {!isAerationKit(p) && (
-              <Button
-                disabled={saving}
-                onClick={() =>
-                  setProtocol({
-                    target_device: p.id,
-                    protocol_name: "duration_based",
-                    title: "Calibrate " + p.name,
-                  })
-                }
-              >
-                Calibrate
+            <Stack direction="row" sx={{ gridColumn: "-2 / -1", flexWrap: "wrap", ml: -1, "& button": { minWidth: 0, px: 1 } }}>
+              {!isAerationKit(p) && (
+                <Button
+                  disabled={saving}
+                  onClick={() =>
+                    setProtocol({
+                      target_device: p.id,
+                      protocol_name: "duration_based",
+                      title: `Calibrate ${p.name} (pump)`,
+                    })
+                  }
+                >
+                  Calibrate
+                </Button>
+              )}
+              <Button disabled={saving} onClick={() => edit(p)}>
+                Edit
               </Button>
-            )}
-            <Button disabled={saving} onClick={() => edit(p)}>
-              Edit
-            </Button>
-            <Button disabled={saving} color="secondary" onClick={() => save("remove", p)}>
-              Remove
-            </Button>
-          </Stack>
+              <Button disabled={saving} color="secondary" onClick={() => save("remove", p)}>
+                Remove
+              </Button>
+            </Stack>
+          </Box>
         </Box>
       ))}
       <Divider />
