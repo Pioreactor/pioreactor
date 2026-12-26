@@ -1876,14 +1876,6 @@ def get_automation_descriptors(automation_type: str) -> ResponseReturnValue:
             automation_type,
             report_error=lambda message: publish_to_error_log(message, "unit_get_automation_descriptors"),
         )
-        if automation_type == "dosing":
-            from pioreactor.pump_registry import REQUIRED_ROLES, dosing_pumps
-
-            roles = {p.role for p in dosing_pumps()}
-            descriptors = [
-                d for d in descriptors if roles.issuperset(REQUIRED_ROLES.get(d.automation_name, ()))
-            ]
-            return attach_cache_control(jsonify(descriptors), max_age=0)
         return attach_cache_control(jsonify(descriptors))
     except Exception as e:
         publish_to_error_log(str(e), "unit_get_automation_descriptors")

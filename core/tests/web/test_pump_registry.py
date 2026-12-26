@@ -301,19 +301,12 @@ def test_incompatible_manual_edit_and_unsupported_request(
     assert registry.read_pwm()["2"] == ""
 
 
-def test_missing_hardware_skips_whole_action(monkeypatch: pytest.MonkeyPatch) -> None:
-    from pioreactor.background_jobs import dosing_automation
+def test_missing_pump_skips_the_whole_manual_sequence(monkeypatch: pytest.MonkeyPatch) -> None:
     from pioreactor.actions import pumps as sequence
 
     registry.update_registry("add", values=dict(name="feed", port="2", tracking="inflow", role="media"))
-    monkeypatch.setattr(
-        dosing_automation, "start_dosing_automation", lambda **kw: pytest.fail("unexpected start")
-    )
     monkeypatch.setitem(sequence.registered_pumps, "media", lambda **kw: pytest.fail("partial run"))
-    runner = CliRunner()
-    result = runner.invoke(dosing_automation.click_dosing_automation, ["--automation-name", "chemostat"])
-    assert result.exit_code == 0, result.exception
-    result = runner.invoke(sequence.click_pumps, ["--media", "1", "--waste", "1"])
+    result = CliRunner().invoke(sequence.click_pumps, ["--media", "1", "--waste", "1"])
     assert result.exit_code == 0, result.exception
 
 
@@ -333,9 +326,11 @@ def test_empty_registry_supersedes_old_defaults_after_cleanup(tmp_path: Path) ->
     assert not (tmp_path / "storage" / "pumps.json").exists()
 
 
-def test_automation_choices_follow_installed_roles(
+def test_automations_are_offered_without_pumps_but_refuse_to_start(
     client: FlaskClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from pioreactor.background_jobs.dosing_automation import click_dosing_automation
+
     monkeypatch.setenv("DOT_PIOREACTOR", str(tmp_path))
     folder = tmp_path / "ui" / "automations" / "dosing"
     folder.mkdir(parents=True)
@@ -344,16 +339,14 @@ def test_automation_choices_follow_installed_roles(
             f"automation_name: {name}\ndisplay_name: {name}\ndescription: {name}\n"
         )
 
-    def choices() -> set[str]:
-        response = client.get("/unit_api/automations/descriptors/dosing")
-        assert response.status_code == 200
-        return {item["automation_name"] for item in response.get_json()}
+    response = client.get("/unit_api/automations/descriptors/dosing")
+    assert {item["automation_name"] for item in response.get_json()} == {"chemostat", "fed_batch", "custom"}
 
-    assert choices() == {"custom"}
-    registry.update_registry("add", values=dict(name="feed", port="2", tracking="inflow", role="media"))
-    assert choices() == {"custom", "fed_batch"}
-    registry.update_registry("add", values=dict(name="drain", port="3", tracking="outflow", role="waste"))
-    assert choices() == {"custom", "fed_batch", "chemostat"}
+    result = CliRunner().invoke(
+        click_dosing_automation, ["--automation-name", "chemostat", "--exchange-volume-ml", "1"]
+    )
+    assert isinstance(result.exception, CalibrationError)
+    assert str(result.exception) == "No installed pump assigned to `media_pump`. Add one in Inventory."
 
 
 def test_pump_labels_follow_renames_without_rekeying_calibrations(client: FlaskClient) -> None:

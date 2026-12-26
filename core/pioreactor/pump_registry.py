@@ -17,12 +17,6 @@ type Role = Literal["media", "alt_media", "waste"]
 ROLES: tuple[Role, ...] = ("media", "alt_media", "waste")
 AERATION_MODEL = "aeration-kit-v1.0"
 PUMP_LOADS = (*ROLES, "air_bubbler")
-REQUIRED_ROLES = {
-    "chemostat": ("media", "waste"),
-    "turbidostat": ("media", "waste"),
-    "fed_batch": ("media",),
-    "pid_morbidostat": ROLES,
-}
 
 
 class Pump(msgspec.Struct, tag="peristaltic-v1.0", tag_field="model", forbid_unknown_fields=True):

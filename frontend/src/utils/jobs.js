@@ -323,7 +323,6 @@ export async function getAutomationDescriptors(unit, automationType) {
     ? `/api/workers/${unit}/automations/descriptors/${automationType}`
     : `/api/automations/descriptors/${automationType}`;
 
-  if (isWorkerScoped && automationType === "dosing") automationDescriptorsRequestCache.delete(cacheKey);
   return getCachedJson(automationDescriptorsRequestCache, cacheKey, endpoint, {
     createError: (response) => new Error(`Error ${response.status}.`),
   });

@@ -31,7 +31,9 @@ def check_pump_calibrations_and_pwm_channels_are_configured(
     for pump_device in pump_devices:
         pump = pump_registry.for_device(pumps, pump_device)
         if pump is None:
-            raise exc.CalibrationError(f"No installed pump assigned to `{pump_device}`.")
+            raise exc.CalibrationError(
+                f"No installed pump assigned to `{pump_device}`. Add one in Inventory."
+            )
         pump_registry.validate_ports(pwm, [pump])
         if not isinstance(load_active_calibration(pump.id), structs.SimplePeristalticPumpCalibration):
             raise exc.CalibrationError(f"Pump `{pump.name}` must be calibrated first.")
@@ -488,12 +490,6 @@ def click_dosing_automation(ctx: click.Context, automation_name: str) -> None:
     Start a dosing automation
     """
 
-    missing = pump_registry.missing_roles(pump_registry.REQUIRED_ROLES.get(automation_name, ()))
-    if missing:
-        create_logger("dosing_automation").warning(
-            f"Skipping `{automation_name}`. Missing pumps: {', '.join(missing)}."
-        )
-        return
     with start_dosing_automation(
         automation_name=automation_name,
         **{ctx.args[i][2:].replace("-", "_"): ctx.args[i + 1] for i in range(0, len(ctx.args), 2)},

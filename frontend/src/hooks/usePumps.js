@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import { resetDescriptorCaches } from "../utils/jobs";
 
 export const AERATION_MODEL = "aeration-kit-v1.0";
 export const isAerationKit = (pump) => pump.model === AERATION_MODEL;
@@ -34,7 +33,6 @@ export default function usePumps(unit) {
   }, [unit]);
   async function changePump(change) {
     const data = await requestPumps(unit, change);
-    resetDescriptorCaches();
     setResult({ unit, data });
   }
   const current = result?.unit === unit ? result : null;
