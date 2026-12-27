@@ -16,7 +16,7 @@ type Role = Literal["media", "alt_media", "waste"]
 
 ROLES: tuple[Role, ...] = ("media", "alt_media", "waste")
 GENERIC_PWM_MODEL = "generic-pwm"
-AERATION_MODEL = "aeration-kit-v1.0"
+AERATION_MODEL = "aeration-pump-v1.0"
 PUMP_LOADS = (*ROLES, "air_bubbler")
 
 
@@ -56,15 +56,15 @@ class GenericPWMPump(Pump, tag=GENERIC_PWM_MODEL):
     model: ClassVar[str] = GENERIC_PWM_MODEL
 
 
-class AerationKit(msgspec.Struct, tag=AERATION_MODEL, tag_field="model", forbid_unknown_fields=True):
+class AerationPump(msgspec.Struct, tag=AERATION_MODEL, tag_field="model", forbid_unknown_fields=True):
     id: str
     port: str
     model: ClassVar[str] = AERATION_MODEL
-    name: ClassVar[str] = "Aeration kit"
+    name: ClassVar[str] = "Aeration"
     assignment: ClassVar[str] = "air_bubbler"
 
 
-type Installation = Pump | GenericPWMPump | AerationKit
+type Installation = Pump | GenericPWMPump | AerationPump
 
 
 def _read(storage: cache) -> list[Installation]:
@@ -164,9 +164,9 @@ def change_installation(
     if action not in ("add", "edit", "remove"):
         raise ValueError("Unknown pump operation.")
     current = next((p for p in pumps if p.id == pump_id), None)
-    aeration = isinstance(current, AerationKit) if current else values.get("model") == AERATION_MODEL
+    aeration = isinstance(current, AerationPump) if current else values.get("model") == AERATION_MODEL
     if aeration and any(is_pio_job_running(["air_bubbler", "air_bubbler_continuous"])):
-        raise ValueError("Stop aeration before changing the aeration kit.")
+        raise ValueError("Stop aeration before changing the aeration pump.")
     if not aeration and any(
         is_pio_job_running(["dosing_automation", "add_media", "add_alt_media", "remove_waste", "pump"])
     ):
@@ -187,8 +187,8 @@ def change_installation(
     if current and "model" in values and values["model"] != data["model"]:
         raise ValueError("Remove the pump before changing its model.")
     candidate = msgspec.convert(data | values, type=Installation)
-    if isinstance(candidate, AerationKit) and any(isinstance(p, AerationKit) for p in others):
-        raise ValueError("An aeration kit is already installed.")
+    if isinstance(candidate, AerationPump) and any(isinstance(p, AerationPump) for p in others):
+        raise ValueError("An aeration pump is already installed.")
     if any(p.name == candidate.name for p in others):
         raise ValueError("This pump name is already in use.")
     if (

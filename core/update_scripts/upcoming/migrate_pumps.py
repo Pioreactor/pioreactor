@@ -8,7 +8,7 @@ from pioreactor import config as cfg
 from pioreactor import exc
 from pioreactor.calibrations import load_active_calibration
 from pioreactor.logging import create_logger
-from pioreactor.pump_registry import AerationKit
+from pioreactor.pump_registry import AerationPump
 from pioreactor.pump_registry import available_ports
 from pioreactor.pump_registry import Installation
 from pioreactor.pump_registry import Pump
@@ -36,7 +36,7 @@ def legacy_pumps(pwm: dict[str, str]) -> list[Installation]:
         if role in ports
     ]
     if "air_bubbler" in ports:
-        pumps.append(AerationKit(id="air_bubbler", port=ports["air_bubbler"]))
+        pumps.append(AerationPump(id="air_bubbler", port=ports["air_bubbler"]))
     return sorted(pumps, key=lambda p: p.port)
 
 

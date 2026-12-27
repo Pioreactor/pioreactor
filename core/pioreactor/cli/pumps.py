@@ -23,7 +23,7 @@ def pumps(action: str, pump_name: str | None, **options: str | None) -> None:
     pio pumps add water --port 2 --tracking inflow
     pio pumps edit water --name feed
     pio pumps remove feed
-    pio pumps add --model aeration-kit-v1.0 --port 3
+    pio pumps add --model aeration-pump-v1.0 --port 3
     """
     if action != "edit" and options["name"] is not None:
         raise click.UsageError("Use a positional pump name. --name is only for renaming a pump.")
@@ -38,7 +38,7 @@ def pumps(action: str, pump_name: str | None, **options: str | None) -> None:
             if action == "add":
                 if values.get("model") == AERATION_MODEL:
                     if pump_name is not None:
-                        raise click.UsageError("The aeration kit takes no pump name.")
+                        raise click.UsageError("The aeration pump takes no pump name.")
                 elif not pump_name:
                     raise click.UsageError("Provide a pump name after add.")
                 else:

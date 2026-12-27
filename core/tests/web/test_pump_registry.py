@@ -490,28 +490,28 @@ def test_calibration_stays_with_its_pump_after_role_reassignment(tmp_path: Path)
     assert calibrations.load_active_calibration("media_pump") == cal
 
 
-def test_aeration_kit_is_port_only(client: FlaskClient) -> None:
-    result = CliRunner().invoke(pumps, ["add", "--model", "aeration-kit-v1.0", "--port", "3"])
+def test_aeration_pump_is_port_only(client: FlaskClient) -> None:
+    result = CliRunner().invoke(pumps, ["add", "--model", "aeration-pump-v1.0", "--port", "3"])
     assert result.exit_code == 0, result.output
-    (kit,) = registry.installed()
-    assert isinstance(kit, registry.AerationKit)
+    (air_pump,) = registry.installed()
+    assert isinstance(air_pump, registry.AerationPump)
     assert decode(result.output)["pumps"] == [
-        {"model": "aeration-kit-v1.0", "name": "Aeration kit", "port": "3"}
+        {"model": "aeration-pump-v1.0", "name": "Aeration", "port": "3"}
     ]
     assert registry.dosing_pumps() == []
-    assert kit.id not in get_calibration_protocols()
+    assert air_pump.id not in get_calibration_protocols()
     assert registry.cfg.get_config.__wrapped__().get("PWM_reverse", "air_bubbler") == "3"
     for values in (
-        {"model": "aeration-kit-v1.0", "port": "4"},
+        {"model": "aeration-pump-v1.0", "port": "4"},
         {"name": "water", "tracking": "inflow", "port": "3"},
     ):
         with pytest.raises(ValueError):
             registry.update_registry("add", values=values)
     for values in ({"tracking": "inflow"}, {"role": "media"}, {"name": "gas"}, {"model": "peristaltic-v1.0"}):
         with pytest.raises(ValueError):
-            registry.update_registry("edit", kit.id, values)
+            registry.update_registry("edit", air_pump.id, values)
     response = client.post(
-        "/unit_api/pumps", json={"action": "edit", "pump_id": kit.id, "values": {"port": "4"}}
+        "/unit_api/pumps", json={"action": "edit", "pump_id": air_pump.id, "values": {"port": "4"}}
     )
     assert response.status_code == 200, response.data
     assert response.get_json()["ports"] == ["2", "3"]
@@ -519,9 +519,9 @@ def test_aeration_kit_is_port_only(client: FlaskClient) -> None:
     with patch.object(registry, "is_pio_job_running", return_value=[False, True]) as running, pytest.raises(
         ValueError, match="Stop aeration"
     ):
-        registry.update_registry("remove", kit.id)
+        registry.update_registry("remove", air_pump.id)
     running.assert_called_once_with(["air_bubbler", "air_bubbler_continuous"])
-    registry.update_registry("remove", kit.id)
+    registry.update_registry("remove", air_pump.id)
     assert "air_bubbler" not in registry.cfg.get_config.__wrapped__()["PWM_reverse"]
 
 
@@ -531,14 +531,14 @@ def test_migrate_air_bubbler(tmp_path: Path) -> None:
     local = tmp_path / "unit_config.ini"
     local.write_text("[PWM]\n3=fan\n4=air_bubbler\n")
     run_update_migration()
-    liquid, kit = registry.installed()
+    liquid, air_pump = registry.installed()
     assert liquid.name == "media"
-    assert isinstance(kit, registry.AerationKit) and kit.port == "4"
-    assert kit.model == "aeration-kit-v1.0"
+    assert isinstance(air_pump, registry.AerationPump) and air_pump.port == "4"
+    assert air_pump.model == "aeration-pump-v1.0"
     assert "air_bubbler" not in shared.read_text() + local.read_text()
     assert registry.read_pwm()["3"] == "fan"
-    # A stale config on retry must not reinstall a kit removed in Inventory.
-    registry.update_registry("remove", kit.id)
+    # A stale config on retry must not reinstall an aeration pump removed in Inventory.
+    registry.update_registry("remove", air_pump.id)
     local.write_text("[PWM]\n3=fan\n4=air_bubbler\n")
     run_update_migration()
     assert registry.installed() == [liquid]

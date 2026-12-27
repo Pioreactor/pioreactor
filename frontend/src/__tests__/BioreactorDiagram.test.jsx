@@ -1,4 +1,4 @@
-import { act, cleanup, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render } from "@testing-library/react";
 
 const mockSubscribeToTopic = jest.fn();
 const mockUnsubscribeFromTopic = jest.fn();
@@ -13,15 +13,11 @@ jest.mock("../providers/MQTTContext", () => ({
 }));
 
 const BioreactorDiagram = require("../components/BioreactorDiagram").default;
-const {
-  getBioreactorTubeLayout,
-  getPwmDutyCyclesByLoad,
-} = require("../components/bioreactorDiagramModel");
+const { getBioreactorTubeLayout } = require("../components/bioreactorDiagramModel");
 
 const config = {
   PWM: {
     1: "stirring",
-    2: "media",
     5: "heating",
   },
   bioreactor: {
@@ -30,30 +26,19 @@ const config = {
   },
 };
 
-describe("BioreactorDiagram model", () => {
-  test("maps active PWM channels to configured load names", () => {
-    expect(getPwmDutyCyclesByLoad(
-      { 4: 35, 2: 20 },
-      { 2: "media", 4: "air_bubbler" },
-    )).toEqual({ air_bubbler: 35, media: 20 });
-  });
+const feed = {model: "peristaltic-v1.0", port: "2", name: "glucose", role: "media", tracking: "inflow"};
+const waste = {model: "peristaltic-v1.0", port: "4", name: "drain", role: "waste", tracking: "outflow"};
+const air = {model: "aeration-pump-v1.0", name: "Aeration", port: "4"};
 
-  test.each([
-    ["media", "media"],
-    ["alt_media", "alt-media"],
-    ["waste", "efflux"],
-  ])("labels the $load tube only when configured", (load, expectedLabel) => {
+describe("BioreactorDiagram model", () => {
+  test("fills spare positions by PWM port without inferring a waste tube from tracking", () => {
     const layout = getBioreactorTubeLayout({
       bioreactor: { x: 100, y: 65, width: 200, height: 400 },
-      size: 20,
-      volume: 14,
-      maxVolume: 20,
-      pwmConfig: { 2: load },
+      size: 20, volume: 14, maxVolume: 20,
+      pumps: [{...waste, role: null}, {...feed, role: null}],
     });
-    const pumpTubes = layout.tubes.filter(tube => ["media", "alt_media", "waste"].includes(tube.id));
-
-    expect(pumpTubes.find(tube => tube.id === load).label).toBe(expectedLabel);
-    expect(pumpTubes.filter(tube => tube.id !== load).every(tube => tube.label === "")).toBe(true);
+    expect(layout.tubes.map(t => t.label)).toEqual(["glucose", "drain", "", ""]);
+    expect(layout.wasteTubeTipY).toBeNull();
   });
 
   test.each([
@@ -66,12 +51,12 @@ describe("BioreactorDiagram model", () => {
       size,
       volume,
       maxVolume: size,
-      pwmConfig: { 4: "air_bubbler" },
+      pumps: [air],
     });
     const airTube = layout.tubes.find(tube => tube.id === "air");
 
-    expect(airTube.label).toBe("Aeration kit");
-    expect(airTube.load).toBe("air_bubbler");
+    expect(airTube.label).toBe("Aeration");
+    expect(airTube.pump).toBe(air);
     expect(airTube.tipY).toBeGreaterThan(layout.liquidSurfaceY);
     expect(airTube.airStone.y + airTube.airStone.height).toBeLessThan(
       bioreactor.y + bioreactor.height,
@@ -89,7 +74,7 @@ describe("BioreactorDiagram model", () => {
     const airTube = layout.tubes.find(tube => tube.id === "air");
 
     expect(airTube.label).toBe("");
-    expect(airTube.load).toBeNull();
+    expect(airTube.pump).toBeUndefined();
     expect(airTube.airStone).toBeUndefined();
   });
 });
@@ -160,7 +145,7 @@ describe("BioreactorDiagram SVG", () => {
     (size) => {
       const diagram = renderDiagram({
         size, liquidVolume: 10, maxVolume: 15,
-        config: {...config, PWM: {...config.PWM, 3: "waste"}},
+        pumps: [waste],
       });
       const svg = diagram.getByRole("img", {name: "Bioreactor diagram"});
       expect(diagram.getByText("10 mL")).toBeInTheDocument();
@@ -225,7 +210,7 @@ describe("BioreactorDiagram SVG", () => {
   });
 
   test.each([20, 40])("updates the %i mL telemetry and shows the pump warning outside the SVG", (size) => {
-    const diagram = renderDiagram({size});
+    const diagram = renderDiagram({size, pumps: [feed]});
     const svg = diagram.getByRole("img", {name: "Bioreactor diagram"});
     const led = svg.querySelector('[data-led="A"] rect');
     const heater = svg.querySelector('[data-part="heater"] rect');
@@ -245,7 +230,7 @@ describe("BioreactorDiagram SVG", () => {
       expect(element.getAttribute("fill")).not.toBe(initialFills[index]);
     });
     diagram.rerender(
-      <BioreactorDiagram experiment="experiment-1" unit="unit-1" config={config} size={size} liquidVolume={15} />,
+      <BioreactorDiagram experiment="experiment-1" unit="unit-1" config={config} size={size} pumps={[feed]} liquidVolume={15} />,
     );
     expect(diagram.getByText("15 mL")).toBeInTheDocument();
     sendTelemetry("pwms/channel_dc", {timestamp: "2026-01-01T00:00:00.000Z", channels: {}});
@@ -263,42 +248,52 @@ describe("BioreactorDiagram SVG", () => {
     window.matchMedia.mockImplementation(query => ({
       matches: true, media: query, addEventListener: jest.fn(), removeEventListener: jest.fn(),
     }));
-    const diagram = renderDiagram();
-    sendTelemetry("pwms/channel_dc", {timestamp: "2026-01-01T00:00:00.000Z", channels: {1: 10}});
+    const diagram = renderDiagram({pumps: [feed]});
+    sendTelemetry("pwms/channel_dc", {channels: {1: 10, 2: 35}});
     expect(window.requestAnimationFrame).not.toHaveBeenCalled();
     expect(diagram.getByRole("img").querySelector("desc")).toHaveTextContent("Stirring on");
   });
 
   test("uses pump names while preserving role positions and custom pump activity", () => {
     const diagram = renderDiagram({
-      config: {...config, PWM: {2: "media", 3: "pump:water", 4: "waste"}},
-      pumps: [
-        {port: "4", name: "drain"},
-        {port: "2", name: "glucose"},
-        {port: "3", name: "water"},
-      ],
+      config: {...config, PWM: {2: "waste", 3: "air_bubbler", 4: "media"}},
+      pumps: [waste, feed, {port: "3", name: "water", tracking: "untracked", model: "generic-pwm"}],
     });
     const svg = diagram.getByRole("img");
     expect(svg.querySelector('[data-tube="media"] text')).toHaveTextContent("glucose");
     expect(svg.querySelector('[data-tube="waste"] text')).toHaveTextContent("drain");
     const custom = svg.querySelector('[data-tube="alt_media"]');
     expect(custom.querySelector("text")).toHaveTextContent("water");
+    expect(custom.querySelector("path")).toBeNull();
+    const inlet = svg.querySelector('[data-tube="media"]');
+    const outlet = svg.querySelector('[data-tube="waste"]');
+    expect(inlet.querySelector("g").getAttribute("transform")).toContain("scale(1 1)");
+    expect(outlet.querySelector("g").getAttribute("transform")).toContain("scale(1 -1)");
+    sendTelemetry("pwms/channel_dc", {channels: {2: 15}});
+    expect(inlet).toHaveAttribute("stroke-width", "4");
+    expect(svg.querySelector("animateTransform")).toBeNull();
     sendTelemetry("pwms/channel_dc", {channels: {3: 25}});
     expect(custom).toHaveAttribute("stroke-width", "4");
     expect(diagram.getByRole("alert")).toBeVisible();
   });
 
-  test("keeps a long pump name available on the short spare tube", () => {
+  test("keeps a long pump name available on the short spare tube", async () => {
     const name = "water_for_dilution";
-    const diagram = renderDiagram({config: {...config, PWM: {2: `pump:${name}`}}});
+    const diagram = renderDiagram({pumps: [{...feed, role: null, name}]});
     const tube = diagram.getByRole("img").querySelector('[data-tube="waste"]');
     expect(tube.querySelector("rect")).toHaveAttribute("height", "100");
-    expect(tube.querySelector("title")).toHaveTextContent(name);
-    expect(tube.querySelector("text")).toHaveTextContent("water_for_…");
+    fireEvent.mouseOver(tube);
+    const tooltip = await diagram.findByRole("tooltip");
+    expect(tooltip).toHaveTextContent(name);
+    expect(tooltip).toHaveTextContent("Peristaltic · PWM port 2");
+    expect(tooltip).toHaveTextContent("Inflow · Idle");
+    sendTelemetry("pwms/channel_dc", {channels: {2: 20}});
+    expect(tooltip).toHaveTextContent("Inflow · Running");
+    expect(tube.querySelector("text")).toHaveTextContent("water_f…");
   });
 
   test("highlights an installed air bubbler without showing the liquid-pump warning", () => {
-    const diagram = renderDiagram({config: {...config, PWM: {...config.PWM, 4: "air_bubbler"}}});
+    const diagram = renderDiagram({pumps: [air]});
     const svg = diagram.getByRole("img", {name: "Bioreactor diagram"});
     const airStone = svg.querySelector('[data-tube="air"] rect:last-child');
     const initialFill = airStone.getAttribute("fill");

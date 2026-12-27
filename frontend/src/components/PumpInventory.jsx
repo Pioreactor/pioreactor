@@ -14,6 +14,7 @@ import {
   TextField,
   Typography,
 } from "@mui/material";
+import ExpandMore from "@mui/icons-material/ExpandMore";
 import Add from "@mui/icons-material/Add";
 import WaterDropOutlined from "@mui/icons-material/WaterDropOutlined";
 import CheckCircle from "@mui/icons-material/CheckCircle";
@@ -25,7 +26,7 @@ import EmptyState from "./EmptyState";
 import LoadingState from "./LoadingState";
 import CalibrationSessionDialog from "./CalibrationSessionDialog";
 import PwmPortPicker, { illustratedHats } from "./PwmPortPicker";
-import usePumps, { AERATION_MODEL, isAerationKit } from "../hooks/usePumps";
+import usePumps, { AERATION_MODEL, isAerationPump, pumpHardwareLabel } from "../hooks/usePumps";
 
 const labels = {
   media: "Media",
@@ -35,12 +36,11 @@ const labels = {
   outflow: "Outflow",
   untracked: "Untracked",
 };
-const peristaltic = { name: "Peristaltic", version: "v1.0", src: "/static/svgs/peristaltic-v1.0.svg" };
-const aerationKit = { name: "Aeration kit", src: "/static/svgs/aeration-kit.svg" };
+const peristaltic = { name: "Peristaltic", src: "/static/svgs/peristaltic-v1.0.svg" };
+const aerationPump = { name: "Aeration", src: "/static/svgs/aeration-kit.svg" };
 const generic = { name: "Generic PWM pump", id: "generic-pwm" };
-const models = [peristaltic, aerationKit, generic];
 function modelFor(pump) {
-  if (isAerationKit(pump)) return aerationKit;
+  if (isAerationPump(pump)) return aerationPump;
   return pump.model === generic.id ? generic : peristaltic;
 }
 const toPumpName = (text) => text.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_/, "");
@@ -95,6 +95,7 @@ function Editor({ unit, pumps, current, close, save, saving, error }) {
   const others = pumps.filter((p) => p !== current);
   const ports = current ? [current.port, ...unit.ports] : unit.ports;
   const [model, setModel] = useState(current ? modelFor(current) : null);
+  const [moreOpen, setMoreOpen] = useState(false);
   const [choosing, setChoosing] = useState(!current);
   const [port, setPort] = useState(current?.port ?? ports[0]);
   const [name, setName] = useState(current?.name ?? "");
@@ -107,11 +108,67 @@ function Editor({ unit, pumps, current, close, save, saving, error }) {
   const available = roles[tracking].filter((r) => !others.some((p) => labels[p.role] === r));
   const illustrated = illustratedHats.includes(unit.hat);
   const title = current ? "Edit pump" : "Add pump";
-  const aeration = model === aerationKit;
+  const aeration = model === aerationPump;
   const valid = aeration || (name && !nameError);
   function chooseModel(choice) {
     setModel(choice);
     setChoosing(false);
+  }
+  function choices(models) {
+    return (
+      <Box sx={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 1.5 }}>
+        {models.map((m) => {
+          const compact = m === generic;
+          const selected = m === model;
+          const installed = m === aerationPump && pumps.some(isAerationPump);
+          return (
+            <ButtonBase
+              key={m.name}
+              aria-pressed={selected}
+              disabled={installed}
+              onClick={() => chooseModel(m)}
+              sx={{
+                display: "flex",
+                flexDirection: compact ? "row" : { xs: "column", sm: "row" },
+                justifyContent: compact ? "center" : "flex-start",
+                textAlign: { xs: "center", sm: "left" },
+                gap: 1.5,
+                py: 1.5,
+                px: compact ? 0.5 : 1.5,
+                border: 1,
+                borderColor: selected ? "primary.main" : "divider",
+                borderRadius: 1,
+                bgcolor: selected ? "action.selected" : "background.paper",
+                boxShadow: selected ? (theme) => `inset 0 0 0 1px ${theme.palette.primary.main}` : "none",
+                "&.Mui-disabled img": { opacity: 0.42 },
+                "&.Mui-disabled": { color: "text.secondary" },
+                "&:hover": { borderColor: "primary.main", bgcolor: "action.hover" },
+                "&:focus-visible": {
+                  outline: "2px solid",
+                  outlineColor: "primary.main",
+                  outlineOffset: 2,
+                },
+              }}
+            >
+              {selected && !compact && (
+                <CheckCircle fontSize="small" color="primary" sx={{ position: "absolute", top: 8, right: 8 }} />
+              )}
+              {!compact && image(m, { xs: "90%", sm: 130 }, { xs: 86, sm: 130 })}
+              <Box component="span" sx={{ minWidth: 0 }}>
+                <Typography component="span" variant={compact ? "body2" : "body1"} sx={{ display: "block", fontWeight: 500 }}>
+                  {m.name}
+                </Typography>{" "}
+                {installed && (
+                  <Typography component="span" variant="caption" sx={{ display: "block" }}>
+                    Already installed
+                  </Typography>
+                )}
+              </Box>
+            </ButtonBase>
+          );
+        })}
+      </Box>
+    );
   }
   const portPicker = illustrated ? (
     <PwmPortPicker value={port} freePorts={ports} otherPumps={others} onChange={setPort} />
@@ -153,64 +210,18 @@ function Editor({ unit, pumps, current, close, save, saving, error }) {
         <Close disabled={saving} onClick={close} />
       </DialogTitle>
       {choosing ? (
-        <DialogContent sx={{ pt: 0, px: { xs: 2, sm: 3 } }}>
-          <Box sx={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 1.5 }}>
-            {models.map((m) => {
-              const compact = m === generic;
-              const selected = m === model;
-              const installed = m === aerationKit && pumps.some(isAerationKit);
-              return (
-                <ButtonBase
-                  key={m.name}
-                  aria-pressed={selected}
-                  disabled={installed}
-                  onClick={() => chooseModel(m)}
-                  sx={{
-                    display: "flex",
-                    flexDirection: compact ? "row" : { xs: "column", sm: "row" },
-                    justifyContent: compact ? "center" : "flex-start",
-                    textAlign: { xs: "center", sm: "left" },
-                    gap: 1.5,
-                    py: 1.5,
-                    px: compact ? 0.5 : 1.5,
-                    border: 1,
-                    borderColor: selected ? "primary.main" : "divider",
-                    borderRadius: 1,
-                    bgcolor: selected ? "action.selected" : "background.paper",
-                    boxShadow: selected ? (theme) => `inset 0 0 0 1px ${theme.palette.primary.main}` : "none",
-                    "&.Mui-disabled img": { opacity: 0.42 },
-                    "&.Mui-disabled": { color: "text.secondary" },
-                    "&:hover": { borderColor: "primary.main", bgcolor: "action.hover" },
-                    "&:focus-visible": {
-                      outline: "2px solid",
-                      outlineColor: "primary.main",
-                      outlineOffset: 2,
-                    },
-                  }}
-                >
-                  {selected && !compact && (
-                    <CheckCircle fontSize="small" color="primary" sx={{ position: "absolute", top: 8, right: 8 }} />
-                  )}
-                  {!compact && image(m, { xs: "90%", sm: 130 }, { xs: 86, sm: 130 })}
-                  <Box component="span" sx={{ minWidth: 0 }}>
-                    <Typography component="span" variant={compact ? "body2" : "body1"} sx={{ display: "block", fontWeight: 500 }}>
-                      {m.name}
-                    </Typography>{" "}
-                    {m.version && (
-                      <Typography component="span" variant="body2" color="text.secondary" sx={{ display: "block" }}>
-                        {m.version}
-                      </Typography>
-                    )}
-                    {installed && (
-                      <Typography component="span" variant="caption" sx={{ display: "block" }}>
-                        Already installed
-                      </Typography>
-                    )}
-                  </Box>
-                </ButtonBase>
-              );
-            })}
-          </Box>
+        <DialogContent sx={{ pt: 0, pb: 1.5, px: { xs: 2, sm: 3 } }}>
+          {choices([peristaltic, aerationPump])}
+          <Divider sx={{ mt: 2, mb: 1 }} />
+          <Button
+            aria-expanded={moreOpen}
+            onClick={() => setMoreOpen(!moreOpen)}
+            sx={{ width: "100%", justifyContent: "space-between", color: "text.primary", px: 0 }}
+          >
+            More
+            <ExpandMore sx={{ transform: moreOpen ? "rotate(180deg)" : "none" }} />
+          </Button>
+          {moreOpen && choices([generic])}
         </DialogContent>
       ) : (
         <>
@@ -239,7 +250,7 @@ function Editor({ unit, pumps, current, close, save, saving, error }) {
               <Stack direction="row" sx={{ alignItems: "center" }} spacing={1.5}>
                 {image(model, 84, 62)}
                 <Typography sx={{ flex: 1, fontWeight: 500 }}>
-                  {model.name} {model.version}
+                  {model.name}
                 </Typography>
                 {!current && (
                   <Button disabled={saving} onClick={() => setChoosing(true)}>
@@ -270,7 +281,7 @@ function Editor({ unit, pumps, current, close, save, saving, error }) {
                       fullWidth
                       required
                       label="Pump name"
-                      placeholder="e.g. glucose"
+                      placeholder="e.g. media"
                       value={name}
                       onChange={(e) => setName(toPumpName(e.target.value))}
                       error={Boolean(nameError)}
@@ -353,7 +364,7 @@ export default function PumpInventory({ unit }) {
     if (action === "remove") {
       const { confirmed } = await confirm({
         title: `Remove ${pump.name}?`,
-        description: isAerationKit(pump) ? "The PWM port will be freed." : "The PWM port will be freed. Calibration history will remain available.",
+        description: isAerationPump(pump) ? "The PWM port will be freed." : "The PWM port will be freed. Calibration history will remain available.",
         confirmationText: "Remove pump",
         confirmationButtonProps: { color: "primary", variant: "contained" },
         cancellationButtonProps: { color: "secondary" },
@@ -401,11 +412,11 @@ export default function PumpInventory({ unit }) {
             <Box sx={{ minWidth: 0, overflowWrap: "anywhere" }}>
               <Typography sx={{ fontWeight: 500 }}>{p.name}</Typography>
               <Typography variant="body2" color="text.secondary">
-                {!isAerationKit(p) && (modelFor(p) === generic ? "Generic PWM pump · " : "Peristaltic v1.0 · ")}PWM port {p.port}
+                {pumpHardwareLabel(p)}
               </Typography>
             </Box>
             <Stack direction="row" sx={{ gridColumn: "-2 / -1", flexWrap: "wrap", ml: -1, "& button": { minWidth: 0, px: 1 } }}>
-              {!isAerationKit(p) && (
+              {!isAerationPump(p) && (
                 <Button
                   disabled={saving}
                   onClick={() =>

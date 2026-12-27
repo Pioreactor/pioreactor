@@ -3,18 +3,12 @@ import { Box, FormControl, FormControlLabel, FormLabel, Radio, RadioGroup, Typog
 // HAT v1.0, v1.1 and v1.2 share the port layout shown in the drawings.
 export const illustratedHats = ["1.0", "1.1", "1.2"];
 
-// Outline of port 2's socket. Coordinates belong to the overlay's viewBox, which covers the whole drawing.
-const socket = [[585, 452], [732, 464], [697, 560], [690, 690], [528, 670], [532, 532]];
-const outlines = Object.fromEntries(
-  [1, 2, 3, 4].map((port) => [
-    port,
-    socket.map(([x, y]) => `${x + (port - 2) * 167},${y + (port - 2) * 13.5}`).join(" "),
-  ]),
-);
+// Port 1 in the HAT drawing's coordinates. Each socket repeats along the same incline.
+const socket = "20.55,13.55 27.45,14.13 25.73,18.01 25.73,25.01 17.95,24.35 17.95,17.35";
 
 // The sockets are dark in both colour schemes, so the highlight doesn't follow the theme.
 const socketStyles = {
-  "& polygon": { fill: "transparent", stroke: "transparent", strokeWidth: 7, strokeLinejoin: "round" },
+  "& polygon": { fill: "transparent", stroke: "transparent", strokeWidth: 0.34, strokeLinejoin: "round" },
   "& .free": { cursor: "pointer" },
   "& .free:hover": { fill: "#B9A5FF33", stroke: "#B9A5FF" },
   "& .taken": { fill: "#000000A0" },
@@ -63,18 +57,19 @@ export default function PwmPortPicker({ value, freePorts, otherPumps, onChange }
           />
           <Box
             component="svg"
-            viewBox="0 158 1211 591"
+            viewBox="0 0 59 28.8"
             aria-hidden="true"
             sx={{ position: "absolute", inset: 0, width: "100%", height: "100%", ...socketStyles }}
           >
             {ports
-              .filter((port) => outlines[port])
+              .filter((port) => ["1", "2", "3", "4"].includes(port))
               .map((port) => (
                 <polygon
                   key={port}
                   data-port={port}
                   className={socketClass(port)}
-                  points={outlines[port]}
+                  points={socket}
+                  transform={`translate(${(port - 1) * 8.075} ${(port - 1) * 0.69})`}
                   onClick={freePorts.includes(port) ? () => onChange(port) : undefined}
                 />
               ))}

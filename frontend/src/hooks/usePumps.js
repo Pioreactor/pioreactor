@@ -1,7 +1,14 @@
 import { useEffect, useState } from "react";
 
-export const AERATION_MODEL = "aeration-kit-v1.0";
-export const isAerationKit = (pump) => pump.model === AERATION_MODEL;
+export const AERATION_MODEL = "aeration-pump-v1.0";
+export const isAerationPump = (pump) => pump.model === AERATION_MODEL;
+
+export function pumpHardwareLabel(pump) {
+  const port = `PWM port ${pump.port}`;
+  if (isAerationPump(pump)) return port;
+  const model = pump.model === "generic-pwm" ? "Generic PWM pump" : "Peristaltic";
+  return `${model} · ${port}`;
+}
 
 async function requestPumps(unit, change, signal) {
   const response = await fetch(`/api/workers/${encodeURIComponent(unit)}/pumps`, {
@@ -36,6 +43,6 @@ export default function usePumps(unit) {
     setResult({ unit, data });
   }
   const current = result?.unit === unit ? result : null;
-  const dosingPumps = current?.data?.pumps.filter((p) => !isAerationKit(p));
+  const dosingPumps = current?.data?.pumps.filter((p) => !isAerationPump(p));
   return { ...current, dosingPumps, changePump };
 }

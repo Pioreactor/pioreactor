@@ -319,15 +319,15 @@ test("does not mount controls for an unknown or broadcast target", async () => {
   expect(global.fetch).toHaveBeenCalledTimes(1);
 });
 
-test("offers only installable models and installs Peristaltic v1.0 on the selected worker", async () => {
+test("offers only installable models and installs Peristaltic on the selected worker", async () => {
   setupWorker();
   fireEvent.click(await screen.findByRole("button", {name: "Add pump"}));
   const tiles = within(screen.getByRole("dialog")).getAllByRole("button").filter((b) => b.hasAttribute("aria-pressed"));
-  expect(tiles.map((b) => b.textContent.trim())).toEqual(["Peristaltic v1.0", "Aeration kit", "Generic PWM pump"]);
-  fireEvent.click(screen.getByRole("button", {name: "Aeration kit"}));
+  expect(tiles.map((b) => b.textContent.trim())).toEqual(["Peristaltic", "Aeration"]);
+  fireEvent.click(screen.getByRole("button", {name: "Aeration"}));
   fireEvent.click(screen.getByRole("button", {name: "Change model"}));
-  expect(screen.getByRole("button", {name: "Aeration kit"})).toHaveAttribute("aria-pressed", "true");
-  fireEvent.click(screen.getByRole("button", {name: "Peristaltic v1.0"}));
+  expect(screen.getByRole("button", {name: "Aeration"})).toHaveAttribute("aria-pressed", "true");
+  fireEvent.click(screen.getByRole("button", {name: "Peristaltic"}));
   expect(screen.getByRole("combobox", {name: "PWM port"})).toHaveTextContent("2");
   expect(screen.getByRole("combobox", {name: "Role in built-in automations"})).toHaveTextContent("Not assigned");
   expect(screen.getByText(/run this pump manually or by name in profiles/)).toBeInTheDocument();
@@ -336,7 +336,7 @@ test("offers only installable models and installs Peristaltic v1.0 on the select
   global.fetch.mockResolvedValueOnce(response({pumps: [{...values, id: "pump_1"}], ports: ["3","4"], hat:"1.5"}));
   fireEvent.click(screen.getByRole("button", {name: "Add pump"}));
   expect(await screen.findByText("glucose")).toBeInTheDocument();
-  expect(screen.getByText("Peristaltic v1.0 · PWM port 2")).toBeInTheDocument();
+  expect(screen.getByText("Peristaltic · PWM port 2")).toBeInTheDocument();
   expect(global.fetch).toHaveBeenCalledWith("/api/workers/worker1/pumps", expect.objectContaining({
     method: "POST", body: JSON.stringify({action: "add", pump_id: "", values: {port:"2",name:"glucose",tracking:"inflow",role:null}})
   }));
@@ -345,6 +345,13 @@ test("offers only installable models and installs Peristaltic v1.0 on the select
 test("installs and edits a generic PWM pump using the liquid pump form", async () => {
   setupWorker();
   fireEvent.click(await screen.findByRole("button", {name: "Add pump"}));
+  fireEvent.click(screen.getByRole("button", {name: "More", expanded: false}));
+  fireEvent.click(screen.getByRole("button", {name: "Generic PWM pump"}));
+  fireEvent.click(screen.getByRole("button", {name: "Change model"}));
+  expect(screen.getByRole("button", {name: "Generic PWM pump", pressed: true})).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", {name: "More", expanded: true}));
+  expect(screen.queryByRole("button", {name: "Generic PWM pump"})).toBeNull();
+  fireEvent.click(screen.getByRole("button", {name: "More"}));
   fireEvent.click(screen.getByRole("button", {name: "Generic PWM pump"}));
   expect(screen.getByText(/Calibrate it before use/)).toBeInTheDocument();
   fireEvent.change(screen.getByLabelText(/Pump name/), {target: {value: "feed"}});
@@ -368,7 +375,7 @@ test.each([
 ])("corrects the pump name %p to %p as it is typed", async (typed, corrected) => {
   setupWorker();
   fireEvent.click(await screen.findByRole("button", {name: "Add pump"}));
-  fireEvent.click(screen.getByRole("button", {name: "Peristaltic v1.0"}));
+  fireEvent.click(screen.getByRole("button", {name: "Peristaltic"}));
   fireEvent.change(screen.getByLabelText(/Pump name/), {target: {value: typed}});
   expect(screen.getByLabelText(/Pump name/)).toHaveValue(corrected);
 });
@@ -380,7 +387,7 @@ test.each([
 ])("automatically assigns tracking and role for %s", async (name, tracking, role) => {
   setupWorker();
   fireEvent.click(await screen.findByRole("button", {name: "Add pump"}));
-  fireEvent.click(screen.getByRole("button", {name: "Peristaltic v1.0"}));
+  fireEvent.click(screen.getByRole("button", {name: "Peristaltic"}));
   fireEvent.change(screen.getByLabelText(/Pump name/), {target: {value: name}});
   expect(screen.getByRole("combobox", {name: "Volume tracking"})).toHaveTextContent(tracking);
   expect(screen.getByRole("combobox", {name: "Role in built-in automations"})).toHaveTextContent(role);
@@ -396,6 +403,7 @@ test.each([
 test("restores manual choices after a reserved name and refuses occupied roles", async () => {
   setupWorker(undefined, "1.5", [feed], ["2", "4"]);
   fireEvent.click(await screen.findByRole("button", {name: "Add pump"}));
+  fireEvent.click(screen.getByRole("button", {name: "More", expanded: false}));
   fireEvent.click(screen.getByRole("button", {name: "Generic PWM pump"}));
   const input = screen.getByLabelText(/Pump name/);
   const tracking = screen.getByRole("combobox", {name: "Volume tracking"});
@@ -415,7 +423,7 @@ test("restores manual choices after a reserved name and refuses occupied roles",
 test("limits pump names to 64 characters and allows the _pump suffix", async () => {
   setupWorker();
   fireEvent.click(await screen.findByRole("button", {name: "Add pump"}));
-  fireEvent.click(screen.getByRole("button", {name: "Peristaltic v1.0"}));
+  fireEvent.click(screen.getByRole("button", {name: "Peristaltic"}));
   fireEvent.change(screen.getByLabelText(/Pump name/), {target: {value: "a".repeat(65)}});
   expect(screen.getByRole("button", {name: "Add pump"})).toBeDisabled();
   fireEvent.change(screen.getByLabelText(/Pump name/), {target: {value: "Feed pump"}});
@@ -428,7 +436,7 @@ const feed = {id: "pump_feed", name: "Feed", port: "3", tracking: "inflow", role
 test.each(["1.0", "1.1", "1.2"])("picks a PWM port from the HAT v%s drawing or its list", async (hat) => {
   setupWorker(undefined, hat, [feed], ["2"]);
   fireEvent.click(await screen.findByRole("button", {name: "Add pump"}));
-  fireEvent.click(screen.getByRole("button", {name: "Peristaltic v1.0"}));
+  fireEvent.click(screen.getByRole("button", {name: "Peristaltic"}));
   expect(screen.queryByRole("combobox", {name: "PWM port"})).toBeNull();
   expect(screen.getByRole("radio", {name: "Port 2 Available"})).toBeChecked();
   expect(screen.getByRole("radio", {name: "Port 3 Used by Feed"})).toBeDisabled();
@@ -456,17 +464,17 @@ test("saves the port clicked on the HAT drawing", async () => {
 });
 
 
-test("adds and edits an aeration kit with only its PWM port", async () => {
+test("adds and edits an aeration pump with only its PWM port", async () => {
   setupWorker(undefined, "1.2");
   fireEvent.click(await screen.findByRole("button", {name: "Add pump"}));
-  fireEvent.click(screen.getByRole("button", {name: "Aeration kit"}));
+  fireEvent.click(screen.getByRole("button", {name: "Aeration"}));
   expect(screen.queryByLabelText(/Pump name/)).toBeNull();
   expect(screen.queryByText("Volume tracking")).toBeNull();
   expect(screen.queryByText("Role in built-in automations")).toBeNull();
   fireEvent.click(screen.getByRole("radio", {name: "Port 3 Available"}));
-  const values = {model: "aeration-kit-v1.0", port: "3"};
-  const kit = {...values, name: "Aeration kit", id: "kit"};
-  global.fetch.mockResolvedValueOnce(response({pumps: [kit], ports: ["2","4"], hat: "1.2"}));
+  const values = {model: "aeration-pump-v1.0", port: "3"};
+  const airPump = {...values, name: "Aeration", id: "airPump"};
+  global.fetch.mockResolvedValueOnce(response({pumps: [airPump], ports: ["2","4"], hat: "1.2"}));
   fireEvent.click(screen.getByRole("button", {name: "Add pump"}));
   expect(await screen.findByText("PWM port 3")).toBeInTheDocument();
   expect(global.fetch).toHaveBeenCalledWith("/api/workers/worker1/pumps", expect.objectContaining({
@@ -477,5 +485,5 @@ test("adds and edits an aeration kit with only its PWM port", async () => {
   expect(screen.getByRole("radio", {name: "Port 3 Available"})).toBeChecked();
   fireEvent.click(screen.getByRole("button", {name: "Cancel"}));
   fireEvent.click(screen.getByRole("button", {name: "Add pump"}));
-  expect(screen.getByRole("button", {name: /Aeration kit Already installed/})).toBeDisabled();
+  expect(screen.getByRole("button", {name: /Aeration Already installed/})).toBeDisabled();
 });
