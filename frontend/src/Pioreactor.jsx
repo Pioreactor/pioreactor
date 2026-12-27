@@ -264,7 +264,7 @@ function PioreactorHeader({unit, assignedExperiment, isActive, selectExperiment,
 
 function SettingsActionsDialog(props) {
   const [open, setOpen] = useState(false);
-  const {dosingPumps: installedPumps} = usePumps(open ? props.unit : null);
+  const {dosingPumps: installedPumps, error: pumpError} = usePumps(open ? props.unit : null);
   const [snackbarOpen, setSnackbarOpen] = useState(false);
   const [snackbarMessage, setSnackbarMessage] = useState("");
   const [tabValue, setTabValue] = useState(0);
@@ -618,7 +618,7 @@ function SettingsActionsDialog(props) {
         >
         <Tab label="Activities"/>
         <Tab label="Parameters"/>
-        <Tab label="Dosing" sx={{display: installedPumps.length ? undefined : "none"}}/>
+        <Tab label="Dosing"/>
         <Tab label="LEDs"/>
         <Tab label="Self-test"/>
       </Tabs>
@@ -954,7 +954,7 @@ function SettingsActionsDialog(props) {
         </TabPanel>
 
         <TabPanel value={tabValue} index={2}>
-          <InstalledPumpControls pumps={installedPumps} unit={props.unit} jobs={props.jobs} experiment={props.experiment}
+          <InstalledPumpControls pumps={installedPumps} error={pumpError} unit={props.unit} jobs={props.jobs} experiment={props.experiment}
             currentVolumeMl={dosingLiquidVolume} thresholdMl={props.modelDetails.reactor_max_fill_volume_ml} />
         </TabPanel>
 

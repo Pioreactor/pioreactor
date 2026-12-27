@@ -1,14 +1,29 @@
 import { Alert, Box, Divider, Typography } from "@mui/material";
+import { Link } from "react-router";
+import { inventoryPath } from "../utils/url";
+import LoadingState from "./LoadingState";
 import ActionDosingForm from "./ActionDosingForm";
 
 export default function InstalledPumpControls({
   pumps,
+  error,
   unit,
   experiment,
   jobs,
   currentVolumeMl,
   thresholdMl,
 }) {
+  if (error) return <Alert severity="error">{error}</Alert>;
+  if (!pumps) return <LoadingState label="Loading pumps" />;
+  if (!pumps.length) {
+    return (
+      <Alert severity="info">
+        No dosing pumps installed.{" "}
+        <Link to={inventoryPath(unit) + "#hardware-card"}>Add a pump in Inventory</Link>
+      </Alert>
+    );
+  }
+
   return (
     <>
       {pumps.some((p) => p.tracking === "inflow") && (

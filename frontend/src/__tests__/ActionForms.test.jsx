@@ -1,3 +1,4 @@
+import { MemoryRouter } from "react-router";
 import InstalledPumpControls from "../components/InstalledPumpControls";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { SnackbarProvider } from "notistack";
@@ -12,6 +13,21 @@ describe("Hardware action forms", () => {
 
   afterEach(() => {
     global.fetch = originalFetch;
+  });
+
+  test("only an empty pump inventory links to the unit's hardware card", () => {
+    const controls = (props) => (
+      <MemoryRouter>
+        <InstalledPumpControls unit="worker1" {...props} />
+      </MemoryRouter>
+    );
+    const {rerender} = render(controls({}));
+    expect(screen.queryByRole("link")).toBeNull();
+    rerender(controls({error: "Could not access pumps."}));
+    expect(screen.getByText("Could not access pumps.")).toBeInTheDocument();
+    expect(screen.queryByRole("link")).toBeNull();
+    rerender(controls({pumps: []}));
+    expect(screen.getByRole("link", {name: "Add a pump in Inventory"})).toHaveAttribute("href", "/inventory/worker1#hardware-card");
   });
 
   test("independent pumps submit their own name and duration", () => {

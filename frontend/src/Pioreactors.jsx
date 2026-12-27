@@ -496,7 +496,7 @@ function SettingsActionsDialog({
   settingsCollections,
 }) {
   const [open, setOpen] = useState(false);
-  const {dosingPumps: installedPumps} = usePumps(open ? unit : null);
+  const {dosingPumps: installedPumps, error: pumpError} = usePumps(open ? unit : null);
   const [config, setConfig] = useState({})
   const [snackbarOpen, setSnackbarOpen] = useState(false);
   const [snackbarMessage, setSnackbarMessage] = useState("");
@@ -872,7 +872,7 @@ function SettingsActionsDialog({
         >
         <Tab label="Activities"/>
         <Tab label="Parameters"/>
-        <Tab label="Dosing" sx={{display: installedPumps.length ? undefined : "none"}}/>
+        <Tab label="Dosing"/>
         <Tab label="LEDs"/>
         <Tab label="Self-test"/>
       </Tabs>
@@ -1206,7 +1206,7 @@ function SettingsActionsDialog({
         </>} />
 
         <TabPanel value={tabValue} index={2} render={() =>
-          <InstalledPumpControls pumps={installedPumps} unit={unit} jobs={jobs} experiment={experiment}
+          <InstalledPumpControls pumps={installedPumps} error={pumpError} unit={unit} jobs={jobs} experiment={experiment}
             currentVolumeMl={dosingLiquidVolume} thresholdMl={modelDetails.reactor_max_fill_volume_ml} />
         } />
 

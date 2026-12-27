@@ -36,6 +36,6 @@ export default function usePumps(unit) {
     setResult({ unit, data });
   }
   const current = result?.unit === unit ? result : null;
-  const dosingPumps = current?.data?.pumps.filter((p) => !isAerationKit(p)) ?? [];
+  const dosingPumps = current?.data?.pumps.filter((p) => !isAerationKit(p));
   return { ...current, dosingPumps, changePump };
 }
