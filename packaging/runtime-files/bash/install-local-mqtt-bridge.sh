@@ -16,7 +16,8 @@ cat > "$units/mosquitto.service.d/30-pioreactor-local-bridge.conf" <<'UNIT'
 After=firstboot.service everyboot.service
 Before=pioreactor_startup_run@monitor.service
 [Service]
-ExecCondition=/usr/bin/python3 -I /usr/local/libexec/pioreactor/prepare-mosquitto.py
+# Mosquitto 2.1 sets User=mosquitto. Only this helper writes root-owned configuration.
+ExecCondition=!/usr/bin/python3 -I /usr/local/libexec/pioreactor/prepare-mosquitto.py
 UNIT
 
 # Replace the image's leader-only condition so an opted-in worker also records. Exit 3 skips a unit

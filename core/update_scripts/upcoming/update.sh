@@ -6,10 +6,27 @@ export LC_ALL=C
 
 # Both images can lead, so every unit gets the same broker and writer start conditions.
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
-bash "$SCRIPT_DIR/install-local-mqtt-bridge.sh"
-systemctl daemon-reload
-bash "$SCRIPT_DIR/install-browser-mqtt.sh"
-systemctl try-restart mosquitto.service
+# Prepare the listener policy and root-only setup helper before dpkg restarts the broker.
+if dpkg-query -W -f='${db:Status-Status}' mosquitto 2>/dev/null | grep -qx installed; then
+    broker_pid=$(systemctl show -p MainPID --value mosquitto.service)
+    broker_config() {
+        sha256sum /etc/mosquitto/mosquitto.conf /etc/mosquitto/conf.d/*.conf \
+            /etc/mosquitto/ui.{acl,pw} /etc/systemd/system/mosquitto.service.d/30-pioreactor-local-bridge.conf \
+            /usr/local/libexec/pioreactor/prepare-mosquitto.py 2>/dev/null || :
+    }
+    before=$(broker_config)
+    bash "$SCRIPT_DIR/install-local-mqtt-bridge.sh"
+    systemctl daemon-reload
+    bash "$SCRIPT_DIR/install-browser-mqtt.sh"
+fi
+bash "$SCRIPT_DIR/install-trixie-packages.sh" offline
+if [[ -n ${broker_pid:-} && $broker_pid != 0 ]]; then
+    # Only restart for changed configuration when the package upgrade didn't already do so.
+    if [[ $before != "$(broker_config)" && $broker_pid == "$(systemctl show -p MainPID --value mosquitto.service)" ]]; then
+        systemctl try-restart mosquitto.service
+    fi
+    systemctl is-active --quiet mosquitto.service
+fi
 
 # Sample the volume and alt-media charts, like the OD charts. Without this, they load every row of the experiment.
 for chart in 03_alt_media_fraction.yaml 08_current_volume_ml.yaml; do
