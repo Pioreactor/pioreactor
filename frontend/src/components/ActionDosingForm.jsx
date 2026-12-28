@@ -39,7 +39,10 @@ export default function ActionPumpForm(props) {
   const [formErrorML, setFormErrorML] = useState(false)
 
   const parsedML = mL === EMPTYSTATE ? null : Number.parseFloat(mL);
-  const isAddAction = action.startsWith("add")
+  const fieldId = props.pump?.id ?? action
+  const named = action.startsWith("pump:")
+  const isAddAction = named ? props.pump.tracking === "inflow" : action.startsWith("add")
+  const description = props.pump ? "Running " + props.pump.name : actionToAct[action]
   const isVolumeMode = dosingMethod === "volume";
   const isDurationMode = dosingMethod === "duration";
   const hasVolumeInput = mL !== EMPTYSTATE;
@@ -61,16 +64,16 @@ export default function ActionPumpForm(props) {
       var msg = ""
       if (isVolumeMode){
         params = { ml: parseFloat(mL), source_of_event: "UI"};
-        msg = `${actionToAct[action]} until ${mL}mL is ${isAddAction ? "added" : "removed"}.`
+        msg = `${description} until ${mL}mL is ${isAddAction ? "added" : "removed"}.`
       } else if (isDurationMode) {
         params = { duration: parseFloat(duration), source_of_event: "UI"}
-        msg = `${actionToAct[action]} for ${duration} seconds.`
+        msg = `${description} for ${duration} seconds.`
       } else {
         params = {continuously: null, source_of_event: "UI"}
-        msg = isAddAction ? `${actionToAct[action]} to the maximum safe volume.` : `${actionToAct[action]} continuously`
+        msg = isAddAction ? `${description} to the maximum safe volume.` : `${description} continuously`
       }
 
-      runPioreactorJob(unit, experiment, action, [], params)
+      runPioreactorJob(unit, experiment, named ? "pump" : action, named ? [props.pump.name] : [], params)
       setSnackbarMsg(msg)
       setOpenSnackbar(true);
     }
@@ -103,11 +106,11 @@ export default function ActionPumpForm(props) {
   }
 
   return (
-    <Box id={action} sx={{padding: "10px 0px 0px 0px"}}>
+    <Box id={fieldId} sx={{padding: "10px 0px 0px 0px"}}>
       <FormControl>
         <RadioGroup
           aria-label="how to dose"
-          name="how-to-dose-media"
+          name={"how-to-dose-" + fieldId}
           value={dosingMethod}
           onChange={handleRadioChange}
         >
@@ -119,7 +122,7 @@ export default function ActionPumpForm(props) {
               error={formErrorML || textfieldError}
               value={mL}
               size="small"
-              id={action + "_mL"}
+              id={fieldId + "_mL"}
               variant="outlined"
               type="number"
               onChange={(e) => handleNumericChange(e, setML, setFormErrorML)}
@@ -146,7 +149,7 @@ export default function ActionPumpForm(props) {
               value={duration}
               error={formErrorDuration || textfieldError}
               size="small"
-              id={action + "_duration"}
+              id={fieldId + "_duration"}
               variant="outlined"
               type="number"
               disabled={!isDurationMode}
@@ -162,7 +165,7 @@ export default function ActionPumpForm(props) {
               }}
               />
           </Box>
-          <FormControlLabel value="continuously" control={<Radio />} label={isAddAction ? `Fill to max` : "Run continuously"} />
+          {(!named || isAddAction) && <FormControlLabel value="continuously" control={<Radio />} label={isAddAction ? `Fill to max` : "Run continuously"} />}
         </RadioGroup>
       </FormControl>
 
@@ -183,7 +186,7 @@ export default function ActionPumpForm(props) {
           size="small"
           color="secondary"
           variant="contained"
-          disabled={ (job?.state !== "ready") && (unit !== "$broadcast")} // always allow for "stop" in the "Manage all" dialog
+          disabled={ !named && (job?.state !== "ready") && (unit !== "$broadcast")} // always allow for "stop" in the "Manage all" dialog
           onClick={stopPump}
         >
           Stop

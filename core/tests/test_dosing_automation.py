@@ -18,6 +18,7 @@ from msgspec.json import encode
 from pioreactor import bioreactor
 from pioreactor import exc
 from pioreactor import pubsub
+from pioreactor import pump_registry
 from pioreactor import structs
 from pioreactor.actions.pump import add_media
 from pioreactor.automations import events
@@ -41,8 +42,14 @@ from pioreactor.whoami import get_unit_name
 from tests.utils import assert_no_retained_message
 from tests.utils import dosing_events_to_bioreactor_projector
 from tests.utils import FakeMQTTClient
+from tests.utils import install_pumps
+from tests.utils import installed_pump_pin
+from tests.utils import TEST_PUMPS
 from tests.utils import wait_for
 from tests.utils import wait_for_broker
+
+
+pytestmark = pytest.mark.usefixtures("installed_pumps")
 
 
 def close(x: float, y: float) -> bool:
@@ -129,12 +136,6 @@ def fast_dosing_timers(monkeypatch):
     )
 
 
-@pytest.fixture(autouse=True)
-def use_expected_alt_media_pwm_channel():
-    with temporary_config_change(config, "PWM_reverse", "alt_media", "4"):
-        yield
-
-
 def set_active_pump_calibrations(ml_per_second: float) -> None:
     cal = structs.SimplePeristalticPumpCalibration(
         calibration_name=f"fast_dosing_test_calibration_{ml_per_second:g}ml_s",
@@ -163,38 +164,34 @@ def fastest_pumps() -> None:
     set_active_pump_calibrations(ml_per_second=100.0)
 
 
-def test_waste_exchanging_automations_require_waste_pwm_channel() -> None:
-    original_waste_pwm_channel = config.get("PWM_reverse", "waste")
-    config.remove_option("PWM_reverse", "waste")
+def test_waste_exchanging_automations_require_a_waste_pump() -> None:
+    install_pumps([pump for pump in TEST_PUMPS if pump.role != "waste"])
 
-    try:
-        with pytest.raises(exc.CalibrationError, match="`waste` must be assigned"):
-            Chemostat(
-                exchange_volume_ml=0.25,
-                duration=60,
-                unit=unit,
-                experiment="test_chemostat_requires_waste_pwm_channel",
-            )
+    with pytest.raises(exc.CalibrationError, match="No installed pump assigned to `waste_pump`"):
+        Chemostat(
+            exchange_volume_ml=0.25,
+            duration=60,
+            unit=unit,
+            experiment="test_chemostat_requires_a_waste_pump",
+        )
 
-        with pytest.raises(exc.CalibrationError, match="`waste` must be assigned"):
-            Turbidostat(
-                exchange_volume_ml=0.25,
-                target_biomass=1.0,
-                biomass_signal="normalized_od",
-                unit=unit,
-                experiment="test_turbidostat_requires_waste_pwm_channel",
-            )
+    with pytest.raises(exc.CalibrationError, match="No installed pump assigned to `waste_pump`"):
+        Turbidostat(
+            exchange_volume_ml=0.25,
+            target_biomass=1.0,
+            biomass_signal="normalized_od",
+            unit=unit,
+            experiment="test_turbidostat_requires_a_waste_pump",
+        )
 
-        with pytest.raises(exc.CalibrationError, match="`waste` must be assigned"):
-            PIDMorbidostat(
-                target_normalized_od=1.0,
-                target_growth_rate=0.09,
-                duration=60,
-                unit=unit,
-                experiment="test_pid_morbidostat_requires_waste_pwm_channel",
-            )
-    finally:
-        config.set("PWM_reverse", "waste", original_waste_pwm_channel)
+    with pytest.raises(exc.CalibrationError, match="No installed pump assigned to `waste_pump`"):
+        PIDMorbidostat(
+            target_normalized_od=1.0,
+            target_growth_rate=0.09,
+            duration=60,
+            unit=unit,
+            experiment="test_pid_morbidostat_requires_a_waste_pump",
+        )
 
 
 def test_silent_automation_updates_cached_readings_without_dosing() -> None:
@@ -269,7 +266,6 @@ def test_silent_automation_updates_cached_readings_without_dosing() -> None:
         assert algo.previous_od == {"2": 0.05}
 
 
-@pytest.mark.slow
 @pytest.mark.usefixtures("fast_dosing_timers")
 def test_turbidostat_doses_when_normalized_od_reaches_or_exceeds_target(
     monkeypatch: pytest.MonkeyPatch,
@@ -997,7 +993,6 @@ def test_turbidostat_allows_target_biomass_changes() -> None:
         assert algo.target_biomass == 2.0
 
 
-@pytest.mark.slow
 @pytest.mark.usefixtures("fast_dosing_timers")
 def test_turbidostat_doses_when_raw_od_reaches_or_exceeds_target(monkeypatch: pytest.MonkeyPatch) -> None:
     experiment = "test_turbidostat_targeting_od"
@@ -1102,7 +1097,6 @@ def test_turbidostat_doses_when_raw_od_reaches_or_exceeds_target(monkeypatch: py
         assert wait_for(lambda: algo.latest_od == {"2": 0.1} and algo.latest_event is None)
 
 
-@pytest.mark.slow
 @pytest.mark.usefixtures("fast_dosing_timers", "fastest_pumps")
 def test_pid_morbidostat_adds_alt_media_when_od_is_near_target_and_growth_rate_is_low() -> None:
     experiment = "test_pid_morbidostat_automation"
@@ -1348,7 +1342,6 @@ def test_missing_first_reading_becomes_error_event(monkeypatch) -> None:
     assert "od_filtered" in result.message
 
 
-@pytest.mark.slow
 @pytest.mark.usefixtures("fast_dosing_timers", "fastest_pumps")
 def test_execute_io_action_preserves_current_volume_for_balanced_transfers() -> None:
     experiment = "test_execute_io_action"
@@ -1370,7 +1363,6 @@ def test_execute_io_action_preserves_current_volume_for_balanced_transfers() -> 
         assert ca.current_volume_ml == 15.0
 
 
-@pytest.mark.slow
 @pytest.mark.usefixtures("fast_dosing_timers")
 def test_execute_io_action_updates_alt_media_fraction_from_dosing_results() -> None:
     experiment = "test_execute_io_action2"
@@ -1520,7 +1512,7 @@ def test_execute_io_action_validates_all_pumps_before_any_dosing() -> None:
             return None
 
     with StubAutomation(unit=unit, experiment=experiment, duration=None, current_volume_ml=10.0) as job:
-        with pytest.raises(AttributeError):
+        with pytest.raises(exc.CalibrationError, match="salty_media"):
             job.execute_io_action(media_ml=0.5, salty_media_ml=0.5, waste_ml=1.0)
 
     assert calls == []
@@ -2288,7 +2280,6 @@ def test_chemostat_duration_change_before_first_run_reschedules_from_now(
         assert len(run_once_calls) == 1
 
 
-@pytest.mark.slow
 @pytest.mark.timeout(15)
 @pytest.mark.usefixtures("fast_dosing_timers")
 def test_chemostat_from_cli() -> None:
@@ -2321,7 +2312,6 @@ def test_chemostat_from_cli() -> None:
     assert run["data"]["exchange_volume_ml"] == 1.5
 
 
-@pytest.mark.slow
 @pytest.mark.usefixtures("fast_dosing_timers")
 def test_chemostat_reuses_persisted_alt_media_fraction_between_runs() -> None:
     experiment = "test_pass_in_alt_media_fraction"
@@ -2401,7 +2391,6 @@ def test_chemostat_from_zero_volume_accumulates_current_volume_from_doses() -> N
             assert wait_for(lambda: close(chemostat.current_volume_ml, 1.0), timeout=5.0)
 
 
-@pytest.mark.slow
 @pytest.mark.usefixtures("fast_dosing_timers")
 def test_execute_io_preserves_alt_media_fraction_across_mixed_media_dilutions() -> None:
     # https://forum.pioreactor.com/t/inconsistent-dosing-behavior-with-multiple-media/37/3
@@ -2465,7 +2454,6 @@ def test_execute_io_preserves_alt_media_fraction_across_mixed_media_dilutions() 
             assert wait_for(lambda: automation_job.alt_media_fraction > 0.5, timeout=5.0)
 
 
-@pytest.mark.slow
 @pytest.mark.usefixtures("fast_dosing_timers")
 def test_public_add_media_does_not_double_count_with_running_dosing_automation() -> None:
     experiment = "test_public_add_media_does_not_double_count_with_running_dosing_automation"
@@ -2512,24 +2500,51 @@ def test_bioreactor_mqtt_updates_dosing_job() -> None:
 
 
 @pytest.mark.usefixtures("fast_dosing_timers", "fastest_pumps")
-def test_execute_io_action_supports_custom_pump_methods() -> None:
-    class ExternalAutomation(DosingAutomationJob):
-        automation_name = "_test_external_automation"
+def test_execute_io_action_uses_installed_inflow_by_name() -> None:
+    glucose = pump_registry.Pump(id="alt_media_pump", name="glucose", port="4", tracking="inflow")
+    install_pumps([*TEST_PUMPS[:2], glucose])
 
-        def add_salty_media_to_bioreactor(self, *, ml: float, cancel_event: Event, **kwargs: Any) -> float:
-            return ml / 2
+    class CustomExchange(Silent):
+        automation_name = "_test_named_inflow"
 
-        def add_acid_media_to_bioreactor(self, *, ml: float, cancel_event: Event, **kwargs: Any) -> float:
-            return ml
+        def add_glucose_to_bioreactor(self, **kwargs: Any) -> float:
+            pytest.fail("Named additions must use the installed pump")
 
-    with start_dosing_automation(
-        ExternalAutomation.automation_name,
-        unit=unit,
-        experiment="test_execute_io_action_supports_custom_pump_methods",
-    ) as job:
-        result = job.execute_io_action(waste_ml=1.0, salty_media_ml=0.75, acid_media_ml=0.25)
+    with CustomExchange(unit=unit, experiment="named_inflow", current_volume_ml=10) as job:
+        result = job.execute_io_action(waste_ml=1.0, media_ml=0.25, glucose_ml=0.75)
 
-    assert result == pytest.approx({"waste_ml": 1.0, "salty_media_ml": 0.375, "acid_media_ml": 0.25})
+    assert result == pytest.approx({"waste_ml": 1.0, "media_ml": 0.25, "glucose_ml": 0.75})
+
+
+def test_named_exchange_requires_waste_before_running_inflow(monkeypatch: pytest.MonkeyPatch) -> None:
+    glucose = pump_registry.Pump(id="alt_media_pump", name="glucose", port="4", tracking="inflow")
+    install_pumps([glucose])
+    monkeypatch.setattr(
+        "pioreactor.background_jobs.dosing_automation.run_named_pump",
+        lambda *args, **kwargs: pytest.fail("Started before checking waste"),
+    )
+    with Silent(unit=unit, experiment="missing_named_waste", current_volume_ml=10) as job:
+        with pytest.raises(exc.CalibrationError, match="waste_pump"):
+            job.execute_io_action(waste_ml=0.5, glucose_ml=0.5)
+        assert job.state == job.SLEEPING
+
+
+@pytest.mark.parametrize("tracking", ["outflow", "untracked", "inflow"])
+def test_named_additions_require_calibrated_inflow_before_any_dosing(tracking: str) -> None:
+    install_pumps(
+        [*TEST_PUMPS[:2], pump_registry.Pump(id="pump_test", name="glucose", port="4", tracking=tracking)]
+    )
+
+    class CustomExchange(Silent):
+        automation_name = "_test_invalid_named_inflow"
+
+        def add_media_to_bioreactor(self, **kwargs: Any) -> float:
+            pytest.fail("No liquid should move before validation")
+
+    with CustomExchange(unit=unit, experiment="invalid_named_inflow", current_volume_ml=10) as job:
+        with pytest.raises(exc.CalibrationError, match="glucose"):
+            job.execute_io_action(waste_ml=1.0, media_ml=0.25, glucose_ml=0.75)
+        assert job.state == job.SLEEPING
 
 
 def test_execute_io_action_rejects_invalid_pump_arguments() -> None:
@@ -2547,8 +2562,7 @@ def test_execute_io_action_rejects_invalid_pump_arguments() -> None:
             # waste < volume
             ca.execute_io_action(waste_ml=1.0, media_ml=2.0)
 
-        with pytest.raises(AttributeError):
-            # add_salty_media_to_bioreactor
+        with pytest.raises(exc.CalibrationError, match="salty_media"):
             ca.execute_io_action(waste_ml=1.0, salty_media_ml=1.0)
 
 
@@ -2564,7 +2578,6 @@ def test_run_logs_timeout_when_called_while_sleeping() -> None:
             assert wait_for(lambda: any("Timed out" in item["message"] for item in bucket), timeout=3.0)
 
 
-@pytest.mark.slow
 def test_chemostat_pauses_when_current_volume_crosses_safety_threshold() -> None:
     experiment = "test_automation_will_pause_itself_if_pumping_goes_above_safety_threshold"
 
@@ -2828,7 +2841,6 @@ def test_overflow_check_uses_volume_tracked_during_the_exchange() -> None:
 
 
 def test_pause_resume_does_not_revive_an_existing_exchange(monkeypatch: pytest.MonkeyPatch) -> None:
-    from pioreactor.actions import pump as pumps
     from unittest.mock import MagicMock
 
     with Silent(unit=unit, experiment="pause_resume_exchange", current_volume_ml=10) as job:
@@ -2850,7 +2862,7 @@ def test_pause_resume_does_not_revive_an_existing_exchange(monkeypatch: pytest.M
         assert not start.called
         assert job.state == job.READY
         with local_intermittent_storage("pwm_locks") as cache:
-            assert pumps._get_pin("waste_pump") not in cache
+            assert installed_pump_pin("waste_pump") not in cache
 
 
 def test_pump_failure_pauses_before_further_additions(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2872,6 +2884,25 @@ def test_pump_failure_pauses_before_further_additions(monkeypatch: pytest.Monkey
                 job.execute_io_action(media_ml=3, waste_ml=3)
         assert job.state == job.SLEEPING
         assert additions == [1]
+
+
+def test_missing_pump_pauses_a_custom_automation_before_removing_waste() -> None:
+    # Custom automations don't declare their pumps, so nothing checks them at startup.
+    install_pumps([pump for pump in TEST_PUMPS if pump.role != "media"])
+    removals: list[float] = []
+
+    class CustomExchange(Silent):
+        automation_name = "_test_custom_exchange"
+
+        def remove_waste_from_bioreactor(self, **kwargs: Any) -> float:
+            removals.append(kwargs["ml"])
+            return kwargs["ml"]
+
+    with CustomExchange(unit=unit, experiment="missing_pump_pauses", current_volume_ml=10) as job:
+        with pytest.raises(exc.CalibrationError, match="No installed pump assigned to `media_pump`"):
+            job.execute_io_action(media_ml=1, waste_ml=1)
+        assert job.state == job.SLEEPING
+        assert not removals
 
 
 def test_event_runner_can_disconnect_itself_without_deadlock(monkeypatch: pytest.MonkeyPatch) -> None:

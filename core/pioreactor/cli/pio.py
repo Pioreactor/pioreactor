@@ -27,6 +27,7 @@ from pioreactor.paths import get_pio_venv_path
 lazy_subcommands = {
     "run": "pioreactor.cli.run.run",
     "plugins": "pioreactor.cli.plugins.plugins",
+    "pumps": "pioreactor.cli.pumps.pumps",
     "calibrations": "pioreactor.cli.calibrations.calibration",
     "estimators": "pioreactor.cli.estimators.estimators",
     "usb": "pioreactor.cli.usb.usb",
@@ -750,6 +751,13 @@ def set_config_value(
         target_config_path = global_config_path
     else:
         target_config_path = local_config_path
+        if section_name == "PWM":
+            from pioreactor.pump_registry import installed, read_pwm, validate_ports
+
+            try:
+                validate_ports(read_pwm() | {parameter_name: value}, installed())
+            except ValueError as error:
+                raise click.ClickException(str(error)) from error
 
     set_config_value_in_file(target_config_path, section_name, parameter_name, value)
 

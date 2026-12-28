@@ -27,9 +27,11 @@ def _make_context(data: dict[str, object] | None = None) -> SessionContext:
     return SessionContext(session=session, mode="cli", inputs=SessionInputs(None), collected_calibrations=[])
 
 
-def test_get_execute_pump_for_device_unknown_raises() -> None:
-    with pytest.raises(ValueError, match="Unknown pump device"):
-        pump_duration_based._get_execute_pump_for_device(cast(PumpCalibrationDevices, "unknown"))
+def test_calibrating_a_removed_pump_raises() -> None:
+    with pytest.raises(ValueError, match="no longer installed"):
+        pump_duration_based._get_execute_pump_for_device("pump_removed")
+    with pytest.raises(ValueError, match="no longer installed"):
+        pump_duration_based.start_duration_based_session("pump_removed")
 
 
 @pytest.mark.parametrize("pump_device", ["media_pump", "alt_media_pump", "waste_pump"])
@@ -62,9 +64,8 @@ def test_start_pump_session_rejects_conflicting_jobs(
 
 @pytest.mark.parametrize("pump_device", ["media_pump", "alt_media_pump", "waste_pump"])
 def test_start_pump_session_allows_stopped_pumps_and_unrelated_jobs(
-    pump_device: PumpCalibrationDevices, monkeypatch: pytest.MonkeyPatch
+    pump_device: PumpCalibrationDevices, installed_pumps: None
 ) -> None:
-    monkeypatch.setitem(pump_duration_based.config["PWM_reverse"], pump_device.removesuffix("_pump"), "4")
     with JobManager() as job_manager:
         pump_job_id = job_manager.register_and_set_running(
             unit="unit1",
@@ -151,3 +152,15 @@ def test_tracer_volume_spreads_durations_across_dose_range() -> None:
     assert ctx.data["durations_to_test"] == pytest.approx(
         [min_duration] * 4 + [(min_duration + max_duration) / 2] * 2 + [max_duration] * 4
     )
+
+
+def test_wizard_displays_pump_name_but_keeps_the_device_key() -> None:
+    ctx = _make_context({"pump_name": "wash_water"})
+    ctx.session.target_device = "pump_" + "1" * 32
+    name = pump_duration_based.NameInput().render(ctx)
+    tubing = pump_duration_based.TubingIntoWater().render(ctx)
+    assert name.fields[0].default.startswith("wash_water-")
+    assert "wash_water" in (tubing.title or "")
+    assert "wash_water" in (tubing.body or "")
+    assert ctx.session.target_device not in str((name, tubing))
+    assert pump_duration_based._get_pump_device(ctx) == "pump_" + "1" * 32

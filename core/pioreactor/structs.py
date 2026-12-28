@@ -148,6 +148,8 @@ class DosingEvent(JSONPrintedStruct):
     event: str
     source_of_event: str | None
     timestamp: t.Annotated[datetime, Meta(tz=True)]
+    pump_name: str | None = None
+    pump_model: str | None = None
 
 
 class MeasuredRPM(JSONPrintedStruct):
@@ -285,7 +287,11 @@ class CalibrationBase(Struct, tag_field="calibration_type", kw_only=True):
         self.__post_init__()
         write_file_atomically(out_file, yaml_encode(self))
 
-        logger.info(f"Saved {device} calibration `{self.calibration_name}` to {out_file}")
+        from pioreactor.pump_registry import device_label
+
+        label = device_label(device)
+        location = f" to {out_file}" if label == device else ""
+        logger.info(f"Saved {label} calibration `{self.calibration_name}`{location}")
         return str(out_file)
 
     def set_as_active_calibration_for_device(self, device: str) -> None:
@@ -301,7 +307,9 @@ class CalibrationBase(Struct, tag_field="calibration_type", kw_only=True):
         with local_persistent_storage("active_calibrations") as c:
             c[device] = calibration_name
 
-        logger.info(f"Set {device} calibration `{self.calibration_name}` as active")
+        from pioreactor.pump_registry import device_label
+
+        logger.info(f"Set {device_label(device)} calibration `{self.calibration_name}` as active")
 
     def remove_as_active_calibration_for_device(self, device: str) -> None:
         from pioreactor.utils import local_persistent_storage
@@ -313,7 +321,9 @@ class CalibrationBase(Struct, tag_field="calibration_type", kw_only=True):
         with local_persistent_storage("active_calibrations") as c:
             if c.get(device) == calibration_name:
                 del c[device]
-                logger.info(f"Removed {device} calibration `{self.calibration_name}` as active")
+                from pioreactor.pump_registry import device_label
+
+                logger.info(f"Removed {device_label(device)} calibration `{self.calibration_name}` as active")
 
     def exists_on_disk_for_device(self, device: str) -> bool:
         from pioreactor.calibrations import CALIBRATION_PATH
@@ -904,3 +914,9 @@ class SelfTestResult(Struct):
     passed: bool
     error: str | None
     measurements: dict[str, t.Any]
+
+
+class PumpChange(Struct, forbid_unknown_fields=True):
+    action: t.Literal["add", "edit", "remove"]
+    pump_id: str = ""
+    values: dict[str, str | None] = {}

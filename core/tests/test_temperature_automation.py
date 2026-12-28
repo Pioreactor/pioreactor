@@ -19,7 +19,6 @@ def skip_sensor_delays(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("pioreactor.background_jobs.temperature_automation.sleep", lambda _: None)
 
 
-@pytest.mark.slow
 def test_thermostat_automation() -> None:
     experiment = "test_thermostat_automation"
     with Thermostat(target_temperature=50, unit=unit, experiment=experiment) as automation_job:

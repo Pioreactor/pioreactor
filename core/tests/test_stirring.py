@@ -302,7 +302,6 @@ def test_publish_target_rpm() -> None:
         assert float(message.payload) == 500
 
 
-@pytest.mark.slow
 def test_publish_measured_rpm() -> None:
     exp = "test_publish_measured_rpm"
 
@@ -325,7 +324,6 @@ def test_publish_measured_rpm() -> None:
         assert json.loads(message.payload)["measured_rpm"] == 500
 
 
-@pytest.mark.slow
 def test_rpm_isnt_updated_if_there_is_no_rpm_measurement() -> None:
     exp = "test_rpm_isnt_updated_if_there_is_no_rpm_measurement"
 
@@ -373,7 +371,6 @@ def test_stirring_with_calibration() -> None:
         assert st.duty_cycle == pytest.approx(50.0, abs=5.0)
 
 
-@pytest.mark.slow
 def test_stirring_wont_fire_last_100dc_on_od_reading_end(monkeypatch: pytest.MonkeyPatch) -> None:
     exp = "test_stirring_wont_fire_last_100dc_on_od_reading_end"
     updates: list[dict[str, float]] = []
@@ -679,7 +676,6 @@ def test_dodging_without_rpm_feedback_pauses_and_resumes() -> None:
         assert st.duty_cycle == pytest.approx(40.0)
 
 
-@pytest.mark.slow
 def test_block_until_rpm_is_close_to_target_will_timeout() -> None:
     exp = "test_block_until_rpm_is_close_to_target_will_timeout"
     rpm_calculator = RpmCalculator()

@@ -271,7 +271,7 @@ export default function UsbDriveCard({unit}) {
                   </TableHead>
                   <TableBody>
                     {usbRows.map((partition) => (
-                      <TableRow key={partition.device}>
+                      <TableRow key={partition.device} sx={{"&:last-child td": {borderBottom: 0}}}>
                         <TableCell sx={{padding: "6px 0px"}}>
                           {partition.display_name || "-"}
                         </TableCell>

@@ -14,6 +14,7 @@ import pytest
 from flask import Flask
 from msgspec.json import encode
 from pioreactor import pubsub
+from pioreactor import pump_registry
 from pioreactor import types as pt
 from pioreactor.config import config
 from pioreactor.logging import CustomLogger
@@ -21,8 +22,11 @@ from pioreactor.mureq import Response
 from pioreactor.pubsub import publish
 from pioreactor.structs import ODReadings
 from pioreactor.structs import RawODReading
+from pioreactor.utils import local_persistent_storage
 from pioreactor.utils.timing import to_datetime
 
+from .utils import install_pumps
+from .utils import TEST_PUMPS
 from .utils import wait_for_broker
 
 
@@ -117,6 +121,22 @@ def clean_test_artifacts_after_test(
     yield
 
     artifact_cleaner.clean(request.node.name)
+
+
+@pytest.fixture
+def installed_pumps(monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, None]:
+    """Install a media, alt-media and waste pump, then restore the developer's own registry."""
+    # A developer's config can give a pump port to another load.
+    monkeypatch.setattr(pump_registry, "read_pwm", lambda: {"1": "stirring", "5": "heating"})
+    with local_persistent_storage("pumps") as storage:
+        previous = storage.get("installed")
+    install_pumps(TEST_PUMPS)
+    yield
+    with local_persistent_storage("pumps") as storage:
+        if previous is None:
+            storage.pop("installed", None)
+        else:
+            storage["installed"] = previous
 
 
 @pytest.fixture()

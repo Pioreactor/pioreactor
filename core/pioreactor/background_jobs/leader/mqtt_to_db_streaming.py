@@ -283,6 +283,11 @@ def parse_dosing_events(topic: str, payload: pt.MQTTMessagePayload) -> ParsedSql
         "volume_change_ml": dosing_event.volume_change,
         "event": dosing_event.event,
         "source_of_event": dosing_event.source_of_event,
+        **(
+            {"pump_name": dosing_event.pump_name, "pump_model": dosing_event.pump_model}
+            if dosing_event.pump_name
+            else {}
+        ),
     }
 
 

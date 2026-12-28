@@ -17,11 +17,15 @@ from pioreactor.config import config
 from pioreactor.utils import local_intermittent_storage
 from pioreactor.utils.pwm import PWM
 from tests.utils import FakeMQTTClient
+from tests.utils import install_pumps
+from tests.utils import installed_pump_pin
+from tests.utils import TEST_PUMPS
 
 
 def configure(root: str) -> None:
     config.set("storage", "temporary_cache", str(Path(root) / "temporary.sqlite"))
     config.set("storage", "persistent_cache", str(Path(root) / "persistent.sqlite"))
+    install_pumps(TEST_PUMPS)
 
 
 def child(mode: str, root: str, stop: str) -> None:
@@ -52,7 +56,7 @@ def child(mode: str, root: str, stop: str) -> None:
         pump = pumps.PWMPump(
             "probe",
             "probe",
-            pumps._get_pin("waste_pump"),
+            installed_pump_pin("waste_pump"),
             pumps.get_default_calibration(),
             mqtt_client=client,
             logger=logger,
@@ -64,7 +68,7 @@ def child(mode: str, root: str, stop: str) -> None:
 
         def interrupt_action() -> None:
             deadline = time.monotonic() + 5
-            pin = pumps._get_pin("waste_pump")
+            pin = installed_pump_pin("waste_pump")
             while time.monotonic() < deadline:
                 with local_intermittent_storage("pwm_dc") as cache:
                     if cache.get(pin, 0) > 0:
@@ -119,7 +123,7 @@ def child(mode: str, root: str, stop: str) -> None:
         job._set_periodic_timer(1, skip_first_run=False, run_after_seconds=0)
 
     deadline = time.monotonic() + 5
-    pin = pumps._get_pin("waste_pump")
+    pin = installed_pump_pin("waste_pump")
     while time.monotonic() < deadline:
         with local_intermittent_storage("pwm_dc") as cache:
             if cache.get(pin, 0) > 0:

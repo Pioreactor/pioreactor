@@ -1,3 +1,4 @@
+import ModelPicker from "./ModelPicker";
 import { useEffect, useMemo, useState } from "react";
 import Dialog from "@mui/material/Dialog";
 import DialogTitle from "@mui/material/DialogTitle";
@@ -6,17 +7,12 @@ import DialogActions from "@mui/material/DialogActions";
 import Button from "@mui/material/Button";
 import Box from "@mui/material/Box";
 import Typography from "@mui/material/Typography";
-import MenuItem from "@mui/material/MenuItem";
-import Select from "@mui/material/Select";
-import FormControl from "@mui/material/FormControl";
-import InputLabel from "@mui/material/InputLabel";
 import CircularProgress from "@mui/material/CircularProgress";
 import Alert from "@mui/material/Alert";
 import Stack from "@mui/material/Stack";
 import Snackbar from './Snackbar';
 import { styled } from "@mui/material/styles";
 import PioreactorIcon from "./PioreactorIcon";
-import ListSubheader from '@mui/material/ListSubheader';
 import DialogCloseButton from "./DialogCloseButton";
 import { byUnit, sortNatural } from "../utils/naturalSort";
 
@@ -121,15 +117,6 @@ const MissingWorkerModelModal = ({ triggerCheckKey = 0 }) => {
     loadData();
   }, [triggerCheckKey]);
 
-  const groupedModels = useMemo(() => {
-    const safeModels = availableModels ?? [];
-    return {
-      standard: safeModels.filter((model) => !model.is_contrib && !model.is_legacy),
-      contrib: safeModels.filter((model) => model.is_contrib),
-      legacy: safeModels.filter((model) => model.is_legacy && !model.is_contrib),
-    };
-  }, [availableModels]);
-
   const anyMissingSelection = useMemo(
     () =>
       workersNeedingInfo.some(
@@ -137,13 +124,6 @@ const MissingWorkerModelModal = ({ triggerCheckKey = 0 }) => {
       ),
     [workersNeedingInfo, selections]
   );
-
-  const handleSelectionChange = (unit) => (event) => {
-    setSelections((current) => ({
-      ...current,
-      [unit]: event.target.value,
-    }));
-  };
 
   const handleSubmit = async () => {
     if (anyMissingSelection) {
@@ -158,16 +138,14 @@ const MissingWorkerModelModal = ({ triggerCheckKey = 0 }) => {
 
       await Promise.all(
         workersNeedingInfo.map((worker) => {
-          const [model_name, model_version] = (selections[worker.pioreactor_unit] || "").split(
-            "::"
-          );
+          const {model_name, model_version} = selections[worker.pioreactor_unit];
           return fetch(`/api/workers/${worker.pioreactor_unit}/model`, {
             method: "PUT",
             headers: {
               Accept: "application/json",
               "Content-Type": "application/json",
             },
-            body: JSON.stringify({ model_name, model_version }),
+            body: JSON.stringify({ model_name, model_version: String(model_version) }),
           }).then((response) => {
             if (!response.ok) {
               return response
@@ -246,50 +224,13 @@ const MissingWorkerModelModal = ({ triggerCheckKey = 0 }) => {
                   <Typography variant="body2"  sx={{ mb: 1 }}>
                     Model information missing. Choose a model to proceed.
                   </Typography>
-                  <FormControl required sx={{minWidth: "195px", maxWidth: "400px"}} variant="outlined" size="small">
-                    <InputLabel id={`model-select-${worker.pioreactor_unit}`}>Model</InputLabel>
-                    <Select
-                      labelId={`model-select-${worker.pioreactor_unit}`}
-                      value={selections[worker.pioreactor_unit] || ""}
-                      label="Model"
-                      onChange={handleSelectionChange(worker.pioreactor_unit)}
-                      disabled={isSubmitting}
-                    >
-                      {groupedModels.standard.length > 0 && (
-                        <ListSubheader disableSticky>Latest</ListSubheader>
-                      )}
-                      {groupedModels.standard.map((model) => (
-                        <MenuItem
-                          key={`${model.model_name}-${model.model_version}`}
-                          value={`${model.model_name}::${model.model_version}`}
-                        >
-                          {model.display_name || `${model.model_name} v${model.model_version}`}
-                        </MenuItem>
-                      ))}
-                      {groupedModels.contrib.length > 0 && (
-                        <ListSubheader disableSticky>Custom</ListSubheader>
-                      )}
-                      {groupedModels.contrib.map((model) => (
-                        <MenuItem
-                          key={`${model.model_name}-${model.model_version}`}
-                          value={`${model.model_name}::${model.model_version}`}
-                        >
-                          {model.display_name || `${model.model_name} v${model.model_version}`}
-                        </MenuItem>
-                      ))}
-                      {groupedModels.legacy.length > 0 && (
-                        <ListSubheader disableSticky>Legacy</ListSubheader>
-                      )}
-                      {groupedModels.legacy.map((model) => (
-                        <MenuItem
-                          key={`${model.model_name}-${model.model_version}`}
-                          value={`${model.model_name}::${model.model_version}`}
-                        >
-                          {model.display_name || `${model.model_name} v${model.model_version}`}
-                        </MenuItem>
-                      ))}
-                    </Select>
-                  </FormControl>
+                  <ModelPicker
+                    unit={worker.pioreactor_unit}
+                    models={availableModels}
+                    value={selections[worker.pioreactor_unit]}
+                    onChange={model => setSelections(current => ({...current, [worker.pioreactor_unit]: model}))}
+                    disabled={isSubmitting}
+                  />
                 </WorkerRow>
               ))}
             </Stack>

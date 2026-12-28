@@ -250,7 +250,6 @@ import pioreactor.background_jobs.growth_rate_calculating
                 )
             ) == {"2": 1.0, "1": 1.0}
 
-    @pytest.mark.slow
     def test_shock_from_dosing_works(self) -> None:
         unit = get_unit_name()
         experiment = "test_shock_from_dosing_works"
@@ -297,7 +296,6 @@ import pioreactor.background_jobs.growth_rate_calculating
                     publish(topic, create_encoded_od_raw_batched(["1"], [0.40], ["90"], timestamp))
                     assert wait_for(lambda: calc._post_dose_observations_remaining == 1 - i)
 
-    @pytest.mark.slow
     def test_90_angle(self) -> None:
         unit = get_unit_name()
         experiment = "test_90_angle"

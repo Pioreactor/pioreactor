@@ -165,7 +165,7 @@ def test_testing_data_is_filtered() -> None:
 
 
 def test_dosing_and_led_change_events_land_in_db(
-    streaming_database: tuple[sqlite3.Cursor, str], monkeypatch: pytest.MonkeyPatch
+    streaming_database: tuple[sqlite3.Cursor, str], monkeypatch: pytest.MonkeyPatch, installed_pumps: None
 ) -> None:
     from pioreactor.actions.led_intensity import led_intensity
     from pioreactor.actions.pump import add_media
@@ -463,3 +463,31 @@ def test_self_test_events_land_in_db(
         ).fetchall()
         == [("example", "history-test", 210), ("second", "history-test", 210)]
     )
+
+
+def test_named_pump_events_keep_identity_and_only_roll_up_roles(
+    streaming_database: tuple[sqlite3.Cursor, str],
+) -> None:
+    cursor, experiment = streaming_database
+    for event in ("add_pump", "add_media"):
+        payload = encode(
+            structs.DosingEvent(
+                volume_change=1.0,
+                event=event,
+                source_of_event="test",
+                timestamp=current_utc_datetime(),
+                pump_name="glucose",
+                pump_model="peristaltic-v1.0",
+            )
+        )
+        row = m2db.parse_dosing_events(f"pioreactor/unit/{experiment}/events/dosing", payload)
+        cursor.execute(
+            "INSERT INTO dosing_events (experiment,pioreactor_unit,timestamp,volume_change_ml,event,source_of_event,pump_name,pump_model) VALUES (:experiment,:pioreactor_unit,:timestamp,:volume_change_ml,:event,:source_of_event,:pump_name,:pump_model)",
+            row,
+        )
+        if event == "add_pump":
+            assert cursor.execute("SELECT count(*) FROM pioreactor_unit_activity_data").fetchone() == (0,)
+    assert cursor.execute("SELECT add_media_ml FROM pioreactor_unit_activity_data").fetchall() == [(1.0,)]
+    assert cursor.execute("SELECT DISTINCT pump_name,pump_model FROM dosing_events").fetchall() == [
+        ("glucose", "peristaltic-v1.0")
+    ]

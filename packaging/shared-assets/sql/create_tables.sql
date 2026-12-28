@@ -108,6 +108,8 @@ CREATE TABLE IF NOT EXISTS dosing_events (
     timestamp TEXT NOT NULL,
     event TEXT NOT NULL,
     volume_change_ml REAL NOT NULL,
+    pump_name TEXT,
+    pump_model TEXT,
     source_of_event TEXT,
     FOREIGN KEY (experiment) REFERENCES experiments (
         experiment

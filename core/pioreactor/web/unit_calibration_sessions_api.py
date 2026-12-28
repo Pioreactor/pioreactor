@@ -93,7 +93,7 @@ def start_calibration_session() -> ResponseReturnValue:
     logger.debug(
         "Started browser protocol session: session_id=%s, target_device=%s, protocol_name=%s",
         session.session_id,
-        session.target_device,
+        session.data.get("pump_name", session.target_device),
         session.protocol_name,
     )
     response = _session_response(session)

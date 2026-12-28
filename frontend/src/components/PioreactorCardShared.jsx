@@ -362,7 +362,7 @@ export function CalibrateDialog({
                     return (
                       <TableRow key={`${calName}-${device}`}>
                         <TableCell align="left" sx={{ padding: "6px 0px" }}>
-                          {device}
+                          {calibration.device_label ?? device}
                         </TableCell>
                         <TableCell align="left" sx={{ padding: "6px 0px" }}>
                           <Chip
@@ -758,10 +758,10 @@ export function UnitSettingDisplay(props) {
 
     const pwmDcs = JSON.parse(value).channels;
     const PWMMap = props.config["PWM"] || {};
-    const renamed1 = PWMMap[1] ? PWMMap[1].replace("_", " ") : null;
-    const renamed2 = PWMMap[2] ? PWMMap[2].replace("_", " ") : null;
-    const renamed3 = PWMMap[3] ? PWMMap[3].replace("_", " ") : null;
-    const renamed4 = PWMMap[4] ? PWMMap[4].replace("_", " ") : null;
+    const [renamed1, renamed2, renamed3, renamed4] = [1, 2, 3, 4].map(port => {
+      const load = PWMMap[port];
+      return load?.startsWith("pump:") ? load.slice(5) : load?.replace("_", " ");
+    });
 
     return (
       <React.Fragment>

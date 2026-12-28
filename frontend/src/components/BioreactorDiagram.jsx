@@ -1,13 +1,67 @@
 import { useRef, useEffect, useState, useCallback, useMemo, useId } from 'react';
 import Box from '@mui/material/Box';
+import Tooltip from '@mui/material/Tooltip';
+import { pumpHardwareLabel } from '../hooks/usePumps';
 import Alert from '@mui/material/Alert';
 import { uiColors } from '../theme/colors';
 import useMediaQuery from '@mui/material/useMediaQuery';
 import { useMQTT } from '../providers/MQTTContext';
-import { getBioreactorTubeLayout, getPwmDutyCyclesByLoad } from './bioreactorDiagramModel';
+import { getBioreactorTubeLayout } from './bioreactorDiagramModel';
 
 function roundTo1(x) {
   return `${Math.round(x * 10) / 10}`;
+}
+
+function TubeLabel({ tube, direction }) {
+  const top = tube.y + (direction ? 24 : 0);
+  const height = tube.tipY - top;
+  // Reserve six pixels at each end and eight per monospace character.
+  const limit = Math.floor((height - 12) / 8);
+  const truncated = tube.label.length > limit;
+  return (
+    <text
+      transform={`translate(${tube.x + tube.width / 2} ${top + height / 2}) rotate(-90)`}
+      fontFamily="monospace" fontSize={13} fontWeight={600}
+      fill={tube.active ? "#000" : "var(--diagram-ink)"} stroke="none"
+    >
+      {truncated ? tube.label.slice(0, limit - 1) + "…" : tube.label}
+    </text>
+  );
+}
+
+function Tube({ tube }) {
+  const { pump, active, label, airStone, x, y, width } = tube;
+  const tracking = pump?.tracking;
+  const direction = tracking === 'inflow' ? 1 : tracking === 'outflow' ? -1 : 0;
+  const content = (
+    <g data-tube={tube.id} strokeWidth={active ? 4 : 3} tabIndex={pump ? 0 : undefined}>
+      <rect x={x} y={y} width={width} height={tube.tipY - y}
+        rx={tube.radius} fill={active ? '#EABC74' : 'var(--diagram-surface)'} />
+      {direction !== 0 && (
+        <g transform={`translate(${x + width / 2} ${y + 15}) scale(1 ${direction})`} stroke={active ? '#000' : 'var(--diagram-ink)'}>
+          <path d="M0 -6 V6 M-4 2 L0 6 L4 2" fill="none" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" />
+        </g>
+      )}
+      {label && <TubeLabel tube={tube} direction={direction} />}
+      {airStone && (
+        <rect x={airStone.x} y={airStone.y} width={airStone.width} height={airStone.height}
+          rx={airStone.radius} fill={active ? '#EABC74' : '#99999B'} />
+      )}
+    </g>
+  );
+  if (!pump) return content;
+  const trackingLabel = {inflow: 'Inflow', outflow: 'Outflow', untracked: 'Untracked'}[tracking];
+  return (
+    <Tooltip arrow placement="top" title={
+      <>
+        <strong>{label}</strong><br />
+        {pumpHardwareLabel(pump)}<br />
+        {trackingLabel && trackingLabel + ' · '}{active ? 'Running' : 'Idle'}
+      </>
+    }>
+      {content}
+    </Tooltip>
+  );
 }
 
 function pseudoRandom(x, y) {
@@ -47,7 +101,7 @@ function clampVolume(value, fallbackValue, size) {
   return Math.min(fallbackValue, size);
 }
 
-const BioreactorDiagram = ({ experiment, unit, config, size, liquidVolume, maxVolume }) => {
+const BioreactorDiagram = ({ experiment, unit, config, pumps, size, liquidVolume, maxVolume }) => {
   const liquidClipId = useId();
   const { client, subscribeToTopic, unsubscribeFromTopic } = useMQTT();
 
@@ -92,17 +146,15 @@ const BioreactorDiagram = ({ experiment, unit, config, size, liquidVolume, maxVo
   const [temperature, setTemperature] = useState(null);
   const [nOD, setNOD] = useState(null);
   const [leds, setLeds] = useState({ A: 0, B: 0, C: 0, D: 0 });
-  const pwmConfig = config?.PWM;
-  const dutyCyclesByLoad = useMemo(
-    () => getPwmDutyCyclesByLoad(dutyCyclesByChannel, pwmConfig),
-    [dutyCyclesByChannel, pwmConfig],
-  );
-  const rpmEstimate = dutyCyclesByLoad.stirring * 26.66666667;
+  const dutyCycle = load => {
+    const port = Object.keys(config?.PWM ?? {}).find(key => config.PWM[key] === load);
+    return dutyCyclesByChannel[port];
+  };
+  const rpmEstimate = dutyCycle('stirring') * 26.66666667;
   const rpm = Number.isFinite(rpmEstimate) && rpmEstimate > 0
     ? Math.min(Math.max(rpmEstimate, 100), rpmClampMax)
     : 0;
-  const heat = dutyCyclesByLoad.heating > 0;
-  const liquidPumpActive = ['media', 'alt_media', 'waste'].some(load => dutyCyclesByLoad[load] > 0);
+  const heat = dutyCycle('heating') > 0;
 
   const defaultVolume = size === 20 ? 14 : 20;
   const volume = clampVolume(
@@ -115,19 +167,10 @@ const BioreactorDiagram = ({ experiment, unit, config, size, liquidVolume, maxVo
     size,
     size,
   );
-  const { liquidHeight, liquidSurfaceY, wasteTubeTipY, tubes } = useMemo(() => {
-    const layout = getBioreactorTubeLayout({
-      bioreactor,
-      size,
-      volume,
-      maxVolume: cappedMaxVolume,
-      pwmConfig,
-    });
-    return {
-      ...layout,
-      tubes: layout.tubes.map(tube => ({ ...tube, active: dutyCyclesByLoad[tube.load] > 0 })),
-    };
-  }, [bioreactor, size, volume, cappedMaxVolume, dutyCyclesByLoad, pwmConfig]);
+  const { liquidHeight, liquidSurfaceY, wasteTubeTipY, tubes } = getBioreactorTubeLayout({
+    bioreactor, size, volume, maxVolume: cappedMaxVolume, pumps, dutyCyclesByChannel,
+  });
+  const liquidPumpActive = tubes.some(tube => tube.active && !tube.airStone);
 
   const onMessage = useCallback((topic, message) => {
     if (!message || !topic) return;
@@ -221,7 +264,7 @@ const BioreactorDiagram = ({ experiment, unit, config, size, liquidVolume, maxVo
   if (nOD) {
     dynamicRects.push({ text: `nOD: ${roundTo1(nOD)}`, x: 210, width: 80 });
   }
-  const effluxLabelOnLiquid = visibleLiquidHeight > 0
+  const effluxLabelOnLiquid = wasteTubeTipY !== null && visibleLiquidHeight > 0
     && wasteTubeTipY + 23 >= liquidY
     && wasteTubeTipY + 23 <= liquidY + visibleLiquidHeight;
   const volumeLabelY = Math.max(liquidSurfaceY - 30, 40);
@@ -269,7 +312,8 @@ const BioreactorDiagram = ({ experiment, unit, config, size, liquidVolume, maxVo
         dominantBaseline="central"
       >
         <desc>
-          {`${roundTo1(volume)} mL liquid; efflux tube level ${roundTo1(cappedMaxVolume)} mL. `}
+          {`${roundTo1(volume)} mL liquid. `}
+          {wasteTubeTipY !== null && `Efflux tube level ${roundTo1(cappedMaxVolume)} mL. `}
           {`Stirring ${rpm > 0 ? 'on' : 'off'}. Heating ${heat ? 'on' : 'off'}.`}
         </desc>
         <path
@@ -304,16 +348,20 @@ const BioreactorDiagram = ({ experiment, unit, config, size, liquidVolume, maxVo
             </g>
           </g>
         )}
-        <line
-          x1={bioreactor.x + 2} x2={bioreactor.x + bioreactor.width - 2}
-          y1={wasteTubeTipY} y2={wasteTubeTipY} stroke="var(--diagram-muted)" strokeWidth={1} strokeDasharray="4 3"
-        />
-        <text
-          x={bioreactor.x + bioreactor.width / 2 + 60} y={wasteTubeTipY + 23}
-          fill={effluxLabelOnLiquid ? "var(--diagram-liquid-text)" : "var(--diagram-muted)"} stroke="none" fontSize={12} dominantBaseline="text-after-edge"
-        >
-          {roundTo1(cappedMaxVolume)} mL
-        </text>
+        {wasteTubeTipY !== null && (
+          <g>
+            <line
+              x1={bioreactor.x + 2} x2={bioreactor.x + bioreactor.width - 2}
+              y1={wasteTubeTipY} y2={wasteTubeTipY} stroke="var(--diagram-muted)" strokeWidth={1} strokeDasharray="4 3"
+            />
+            <text
+              x={bioreactor.x + bioreactor.width / 2 + 60} y={wasteTubeTipY + 23}
+              fill={effluxLabelOnLiquid ? "var(--diagram-liquid-text)" : "var(--diagram-muted)"} stroke="none" fontSize={12} dominantBaseline="text-after-edge"
+            >
+              {roundTo1(cappedMaxVolume)} mL
+            </text>
+          </g>
+        )}
         <rect
           x={cap.x} y={cap.y} width={cap.width} height={cap.height} rx={cap.radius}
           fill="var(--diagram-cap)" stroke="var(--diagram-cap-outline)" strokeWidth={6}
@@ -338,27 +386,7 @@ const BioreactorDiagram = ({ experiment, unit, config, size, liquidVolume, maxVo
             <text x={led.x + 20} y={led.y + 15} fill={leds[led.label] > 0 ? "#000" : "var(--diagram-ink)"} stroke="none">{led.label}</text>
           </g>
         ))}
-        {tubes.map(tube => (
-          <g key={tube.id} data-tube={tube.id} strokeWidth={tube.active ? 4 : 3}>
-            <rect
-              x={tube.x} y={tube.y} width={tube.width} height={tube.tipY - tube.y}
-              rx={tube.radius} fill={tube.active ? '#EABC74' : 'var(--diagram-surface)'}
-            />
-            <text
-              transform={`translate(${tube.x + tube.width / 2} ${tube.y + (tube.tipY - tube.y) / 2}) rotate(-90)`}
-              fill={tube.active ? "#000" : "var(--diagram-ink)"} stroke="none"
-            >
-              {tube.label}
-            </text>
-            {tube.airStone && (
-              <rect
-                x={tube.airStone.x} y={tube.airStone.y} width={tube.airStone.width}
-                height={tube.airStone.height} rx={tube.airStone.radius}
-                fill={tube.active ? '#EABC74' : '#99999B'}
-              />
-            )}
-          </g>
-        ))}
+        {tubes.map(tube => <Tube key={tube.id} tube={tube} />)}
         {dynamicRects.map(label => (
           <g key={label.x}>
             <rect x={label.x} y={260 + diagramYOffset} width={label.width} height={30} rx={3} />

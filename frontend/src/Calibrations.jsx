@@ -104,7 +104,8 @@ export function UploadCalibrationDialog({
         const devices = [...(devicesByUnit[0] || [])]
           .filter((name) => devicesByUnit.every((unitDevices) => unitDevices.has(name)))
           .sort();
-        if (!cancelled) setDeviceRegistry({ unit: selectedWorker, devices });
+        const labels = Object.fromEntries((registries[0] ?? []).map((p) => [p.target_device, p.device_label]));
+        if (!cancelled) setDeviceRegistry({ unit: selectedWorker, devices, labels });
       } catch (err) {
         if (!cancelled) setDeviceRegistry({ unit: selectedWorker, devices: [], error: err.message });
       }
@@ -262,7 +263,7 @@ export function UploadCalibrationDialog({
             >
               <MenuItem value="" disabled>{registryReady ? "Select a device" : "Loading devices..."}</MenuItem>
               {uploadDevices.map((name) => (
-                <MenuItem key={name} value={name}>{name}</MenuItem>
+                <MenuItem key={name} value={name}>{deviceRegistry.labels[name] ?? name}</MenuItem>
               ))}
             </Select>
           </FormControl>
@@ -402,11 +403,11 @@ function CalibrationCard(){
 function CalibrationData({ loading, rawData }) {
   const { pioreactorUnit, device } = useParams();
 
-  const [devices, setDevices] = useState([]);
-  const [workers, setWorkers] = useState([]);
-  const [calibrationDataByDevice, setCalibrationDataByDevice] = useState({});
-  const [selectedDevice, setSelectedDevice] = useState(device || '');
-  const [selectedUnit, setSelectedUnit] = useState(pioreactorUnit || '$broadcast');
+  const isDataComplete = rawData?.status === 'succeeded';
+  const allMachines = React.useMemo(() => isDataComplete ? getSuccessfulUnitTaskResults(rawData) : {}, [isDataComplete, rawData]);
+  const workers = sortNatural(Object.keys(allMachines));
+  const selectedUnit = workers.length === 1 && (!pioreactorUnit || pioreactorUnit === '$broadcast')
+    ? workers[0] : pioreactorUnit || '$broadcast';
   const [onlyActive, setOnlyActive] = useState(false);
   const [highlightedModel, setHighlightedModel] = useState({pioreactorUnit: null, calibrationName: null});
   const [hiddenCalibrationKeys, setHiddenCalibrationKeys] = useState({});
@@ -414,63 +415,34 @@ function CalibrationData({ loading, rawData }) {
     () => new ColorCycler(colors),
     []
   );
-  const hasMultipleWorkers = workers.length > 1;
+
   const getCalibrationKey = React.useCallback((unit, calibrationName) => `${unit}::${calibrationName}`, []);
   const navigate = useNavigate()
 
-  useEffect(() => {
-    if (!rawData || rawData.status !== 'succeeded') {
-      return;
+  const calibrationDataByDevice = React.useMemo(() => {
+    const byDevice = {};
+    for (const [unit, machine] of Object.entries(allMachines)) {
+      if (selectedUnit !== '$broadcast' && selectedUnit !== unit) continue;
+      for (const [key, rows] of Object.entries(machine ?? {})) {
+        if (!Array.isArray(rows)) continue;
+        // Historical device links still work, but removed pumps are never picker options.
+        if (rows[0]?.device_removed && !(unit === pioreactorUnit && key === device)) continue;
+        (byDevice[key] ??= []).push(...rows);
+      }
     }
-
-    const allMachines = getSuccessfulUnitTaskResults(rawData); // e.g. { worker: {...}, leader: {...}, ... }
-
-    // temporary structures
-    const deviceSet = new Set();
-    const deviceMap = {}; // deviceName -> array of calibrations
-
-    setWorkers(sortNatural(Object.keys(allMachines)))
-    //    Keys like media_pump, waste_pump, od, stirring, alt_media_pump, etc.
-    Object.values(allMachines).forEach((machine) => {
-      // machine is an object like:
-      // { media_pump: [ ... ], od: [ ... ], stirring: [ ... ] }
-
-      Object.entries(machine ?? {}).forEach(([deviceName, calibrations]) => {
-        // If calibrations is not an array, skip
-        if (!Array.isArray(calibrations)) return;
-
-        deviceSet.add(deviceName);
-
-        // Keep building up the calibration data in deviceMap
-        if (!deviceMap[deviceName]) {
-          deviceMap[deviceName] = [];
-        }
-        deviceMap[deviceName].push(...calibrations);
-      });
-    });
-
-    const deviceArray = Array.from(deviceSet).sort(); // sort for consistent dropdown order
-
-    setDevices(deviceArray);
-    setCalibrationDataByDevice(deviceMap);
-
-    setSelectedDevice((currentSelectedDevice) => currentSelectedDevice || deviceArray[0] || '');
-  }, [rawData]);
-
-  useEffect(() => {
-    if (!hasMultipleWorkers && selectedUnit === '$broadcast' && workers.length === 1) {
-      setSelectedUnit(workers[0]);
-    }
-  }, [hasMultipleWorkers, selectedUnit, workers]);
+    return byDevice;
+  }, [allMachines, selectedUnit, pioreactorUnit, device]);
+  const devices = Object.keys(calibrationDataByDevice).filter(key => !calibrationDataByDevice[key][0]?.device_removed).sort();
+  const selectedDevice = device && Object.hasOwn(calibrationDataByDevice, device) ? device : devices[0] || '';
 
   const handleSelectDeviceChange = (event) => {
-    setSelectedDevice(event.target.value);
     navigate(`/calibrations/${selectedUnit}/${event.target.value}`);
   };
 
   const handleSelectUnitChange = (event) => {
-    setSelectedUnit(event.target.value);
-    navigate(`/calibrations/${event.target.value}/${selectedDevice}`);
+    const unit = event.target.value;
+    const removed = allMachines[unit]?.[selectedDevice]?.[0]?.device_removed;
+    navigate(`/calibrations/${unit}/${removed ? '' : selectedDevice}`);
   };
 
   const handleOnlyActiveChange = (event) => {
@@ -491,31 +463,14 @@ function CalibrationData({ loading, rawData }) {
   }, [getCalibrationKey]);
 
 
-  const isDataComplete = rawData && rawData.status === 'succeeded';
+  const deviceLabels = Object.fromEntries(Object.entries(calibrationDataByDevice).map(
+    ([key, rows]) => [key, rows[0]?.device_label ?? key]
+  ));
+  const selectedLabel = deviceLabels[selectedDevice] ?? "";
 
   const filteredCalibrations = React.useMemo(() => {
-    if (!isDataComplete) {
-      return [];
-    }
-
-    const calibrationsForDevice = calibrationDataByDevice[selectedDevice] || [];
-    const allUnitsSelected = selectedUnit === '$broadcast';
-
-    return calibrationsForDevice.filter((cal) => {
-      if (allUnitsSelected && onlyActive) {
-        return cal.is_active;
-      }
-      if (allUnitsSelected && !onlyActive) {
-        return true;
-      }
-      if (!allUnitsSelected && onlyActive) {
-        return cal.pioreactor_unit === selectedUnit && cal.is_active;
-      }
-      if (!allUnitsSelected && !onlyActive) {
-        return cal.pioreactor_unit === selectedUnit;
-      }
-      return false;
-    }).sort((a, b) => {
+    const rows = calibrationDataByDevice[selectedDevice] ?? [];
+    return rows.filter(cal => !onlyActive || cal.is_active).sort((a, b) => {
       const aDate = dayjs(a.created_at);
       const bDate = dayjs(b.created_at);
 
@@ -531,7 +486,7 @@ function CalibrationData({ loading, rawData }) {
 
       return a.calibration_name.localeCompare(b.calibration_name);
     });
-  }, [isDataComplete, calibrationDataByDevice, selectedDevice, selectedUnit, onlyActive]);
+  }, [calibrationDataByDevice, selectedDevice, onlyActive]);
 
   const visibleCalibrations = React.useMemo(() => (
     filteredCalibrations.filter((cal) => {
@@ -566,7 +521,8 @@ function CalibrationData({ loading, rawData }) {
         selectedUnit={selectedUnit}
         onUnitChange={handleSelectUnitChange}
         devices={devices}
-        selectedDevice={selectedDevice}
+        deviceLabels={deviceLabels}
+        selectedDevice={devices.includes(selectedDevice) ? selectedDevice : ''}
         onDeviceChange={handleSelectDeviceChange}
         onlyActive={onlyActive}
         onActiveChange={handleOnlyActiveChange}
@@ -575,9 +531,9 @@ function CalibrationData({ loading, rawData }) {
       <CalibrationChart
         highlightedModel={highlightedModel}
         calibrations={visibleCalibrations}
-        deviceName={selectedDevice}
+        deviceName={selectedLabel}
         unitsColorMap={unitsColorMap}
-        title={`Calibrations for ${selectedDevice}`}
+        title={`Calibrations for ${selectedLabel}`}
       />
 
       <TableContainer onCopy={copySelectedTableRowsAsTsv} sx={{ px: { xs: 0, sm: 5 }, my: 1 }}>
@@ -646,7 +602,7 @@ function CalibrationData({ loading, rawData }) {
                       // to={leaderHostname === unitName ? "/leader" : "/pioreactors/" + unitName}
                       />
                   </TableCell>
-                  <TableCell align="left" sx={{padding: "6px 0px"}}>{selectedDevice}</TableCell>
+                  <TableCell align="left" sx={{padding: "6px 0px"}}>{cal.device_label ?? selectedDevice}</TableCell>
                   <TableCell align="left" data-copy-value={calName} sx={{padding: "6px 0px"}}>
 
                       <Chip

@@ -15,7 +15,6 @@ from pioreactor.utils.timing import current_utc_datetime
 from tests.utils import assert_no_retained_message
 
 
-@pytest.mark.slow
 def test_od_blank_saves_and_clears_cached_and_retained_means() -> None:
     unit = whoami.get_unit_name()
     experiment = "test_od_blank_saves_and_clears_cached_and_retained_means"

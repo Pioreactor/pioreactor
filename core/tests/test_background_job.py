@@ -1173,7 +1173,6 @@ def test_dodging_order(monkeypatch: pytest.MonkeyPatch) -> None:
     assert resumed_again >= read + job.OD_READING_DURATION + post_delay
 
 
-@pytest.mark.slow
 def test_dodging_when_od_reading_stops_first() -> None:
     unit = get_unit_name()
     experiment = "test_dodging_when_od_reading_stops_first"

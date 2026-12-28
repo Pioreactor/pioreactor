@@ -232,6 +232,8 @@ def calculate_updated_current_volume(
         # drop the whole event, and downstream overfill safety checks would never see it.
         vol = min(max(current_volume_ml + volume, 0.0), capacity_ml)
 
+    elif event == "remove_pump":
+        vol = max(0.0, current_volume_ml - volume)
     elif event == "remove_waste":
         # Waste removal is modeled as draining toward the passive overflow / efflux
         # height, not as pulling the reactor arbitrarily lower than that level.

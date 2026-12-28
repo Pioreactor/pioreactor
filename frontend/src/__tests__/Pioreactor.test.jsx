@@ -54,9 +54,10 @@ function jsonResponse(data, status = 200) {
   });
 }
 
-function mockApi({ assignment, worker = { pioreactor_unit: "unit1", is_active: 1 } }) {
+function mockApi({ assignment, worker = { pioreactor_unit: "unit1", is_active: 1 }, pumps = [] }) {
   let currentAssignment = assignment;
   global.fetch = jest.fn((url, options = {}) => {
+    if (url === "/api/workers/unit1/pumps") return jsonResponse({pumps, ports: []});
     if (url === "/api/workers/unit1") {
       return worker
         ? jsonResponse({ ...worker, experiment: currentAssignment })
@@ -97,6 +98,23 @@ describe("Pioreactor page for a worker outside the selected experiment", () => {
     jest.clearAllMocks();
   });
 
+  test("manages installed pump hardware directly from the unit card", async () => {
+    mockApi({assignment: "exp1", pumps: [
+      {id: "pump_1", name: "water", model: "peristaltic-v1.0", port: "2", has_active_calibration: true},
+      {id: "pump_2", name: "Aeration", model: "aeration-pump-v1.0", port: "3"},
+    ]});
+    renderPage();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.click(await screen.findByRole("button", {name: "Pumps"}));
+    expect(await screen.findByText("water")).toBeInTheDocument();
+    expect(screen.getByText("Peristaltic · PWM port 2")).toBeInTheDocument();
+    expect(screen.getByText("Aeration")).toBeInTheDocument();
+    expect(screen.getByRole("button", {name: "Recalibrate"})).toBeEnabled();
+    expect(screen.getAllByRole("button", {name: "Remove"})).toHaveLength(2);
+    fireEvent.click(screen.getAllByRole("button", {name: "Edit"})[0]);
+    expect(await screen.findByLabelText(/Pump name/)).toHaveValue("water");
+  });
+
   test("shows past data read-only when the worker moved to another experiment", async () => {
     mockApi({ assignment: "exp2" });
     renderPage();
@@ -134,6 +152,8 @@ describe("Pioreactor page for a worker outside the selected experiment", () => {
 
     await screen.findByText(/isn't assigned to an experiment/);
     expect(screen.getByRole("link", { name: "System and hardware" })).toHaveAttribute("href", "/inventory/unit1");
+    fireEvent.click(screen.getByRole("button", {name: "Pumps"}));
+    expect(await screen.findByRole("button", { name: "Add pump" })).toBeDisabled();
   });
 
   test("still reports an unknown worker as an error", async () => {

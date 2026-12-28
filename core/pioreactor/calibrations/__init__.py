@@ -46,6 +46,10 @@ def load_active_calibration(device: Literal["stirring"]) -> structs.SimpleStirri
     pass
 
 
+@overload
+def load_active_calibration(device: str) -> structs.AnyCalibration | None: ...
+
+
 def load_active_calibration(device: Device) -> structs.AnyCalibration | None:
     with local_persistent_storage("active_calibrations") as c:
         active_cal_name = c.get(device)
@@ -62,8 +66,10 @@ def load_calibration(device: Device, calibration_name: str) -> structs.AnyCalibr
     target_file = CALIBRATION_PATH / valid_device / f"{valid_calibration_name}.yaml"
 
     if not target_file.is_file():
+        from pioreactor.pump_registry import device_label
+
         raise FileNotFoundError(
-            f"Calibration {calibration_name} was not found in {CALIBRATION_PATH / valid_device}"
+            f"Calibration {calibration_name} was not found for {device_label(valid_device)}"
         )
     elif target_file.stat().st_size == 0:
         raise FileNotFoundError(f"Calibration {calibration_name} is empty")

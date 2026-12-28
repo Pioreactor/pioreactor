@@ -529,6 +529,28 @@ describe("PioreactorCard live-update flash", () => {
     jest.resetAllMocks();
   });
 
+  test("loads the selected unit's pumps only when its dialog opens", async () => {
+    render(
+      <ThemeProvider theme={createTheme()}>
+        <MemoryRouter>
+          <PioreactorCard unit="unit-1" experiment="experiment-1" isUnitActive config={{PWM: {}, leds: {}}} />
+        </MemoryRouter>
+      </ThemeProvider>,
+    );
+    const button = await screen.findByRole("button", {name: "Pumps"});
+    expect(global.fetch).not.toHaveBeenCalledWith("/api/workers/unit-1/pumps", expect.anything());
+    global.fetch.mockResolvedValueOnce({ok: true, json: async () => ({pumps: [], ports: ["2"]})});
+    fireEvent.click(button);
+    expect(await screen.findByText("No pumps installed.")).toBeInTheDocument();
+    expect(global.fetch).toHaveBeenCalledWith("/api/workers/unit-1/pumps", expect.anything());
+    fireEvent.click(screen.getByRole("button", {name: "Add pump"}));
+    expect(await screen.findByRole("button", {name: "Peristaltic"})).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", {name: "Close"}));
+    await waitFor(() => expect(screen.getByRole("button", {name: "Add pump"})).toBeVisible());
+    fireEvent.click(screen.getByRole("button", {name: "Close"}));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
   test("subscribes only to monitor state telemetry", async () => {
     render(
       <ThemeProvider theme={createTheme()}>

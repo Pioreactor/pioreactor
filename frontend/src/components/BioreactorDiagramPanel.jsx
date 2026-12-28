@@ -14,6 +14,7 @@ const DIAGRAM_BIOREACTOR_KEYS = ["current_volume_ml", "efflux_tube_volume_ml"];
 
 export default function BioreactorDiagramPanel({
   unit,
+  pumps,
   experiment,
   config,
   modelDetails,
@@ -75,6 +76,7 @@ export default function BioreactorDiagramPanel({
       experiment={experiment}
       unit={unit}
       config={config}
+      pumps={pumps}
       size={modelDetails.reactor_capacity_ml}
       liquidVolume={getBioreactorConfirmedValue(bioreactorValues, config, "current_volume_ml")}
       maxVolume={getBioreactorConfirmedValue(bioreactorValues, config, "efflux_tube_volume_ml")}

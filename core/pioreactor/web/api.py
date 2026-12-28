@@ -602,6 +602,9 @@ def _render_leader_merged_config() -> dict[str, dict[str, str]]:
         redact_config(_read_text(_get_shared_config_path())),
         redact_config(_read_text(_get_leader_unit_specific_config_path(), allow_missing=True)),
     )
+    from pioreactor.pump_registry import apply_pump_assignments
+
+    apply_pump_assignments(config)
     return config.as_dict()
 
 
@@ -2334,9 +2337,8 @@ def start_calibration_session(pioreactor_unit: str) -> ResponseReturnValue:
     payload = to_builtins(body)
 
     logger.debug(
-        "Starting browser protocol session on %s: target_device=%s, protocol_name=%s",
+        "Starting browser protocol session on %s: protocol_name=%s",
         pioreactor_unit,
-        body.target_device,
         body.protocol_name,
     )
 
@@ -3925,7 +3927,10 @@ def update_specific_config_for_pioreactor_unit(pioreactor_unit: str) -> Response
         if pioreactor_unit == HOSTNAME:
             parser = ConfigParserMod()
             parser.read_string(code)
-            build_config(_read_text(_get_shared_config_path()), code)
+            from pioreactor.pump_registry import installed, validate_ports
+
+            merged = build_config(_read_text(_get_shared_config_path()), code)
+            validate_ports(dict(merged["PWM"]) if "PWM" in merged else {}, installed())
             path = _get_leader_unit_specific_config_path()
             path.write_text(restore_config(code, path), encoding="utf-8")
         else:
@@ -4961,3 +4966,20 @@ def remove_workers_from_experiment(experiment: str) -> DelayedResponseReturnValu
     )
 
     return create_task_response(task)
+
+
+@api_bp.route("/workers/<pioreactor_unit>/pumps", methods=["GET", "POST"])
+def worker_pumps(pioreactor_unit: str) -> ResponseReturnValue:
+    worker = registered_worker_or_abort(pioreactor_unit)
+    response: MureqResponse | None = None
+    try:
+        if request.method == "POST":
+            payload = to_builtins(decode_request_body(structs.PumpChange))
+            response = post_into_unit(worker, "/unit_api/pumps", json=payload, timeout=15)
+            cache.invalidate_merged_config_cache(pioreactor_unit)
+        else:
+            response = get_from_unit(worker, "/unit_api/pumps", timeout=10)
+        response.raise_for_status()
+    except (HTTPErrorStatus, HTTPException):
+        abort_with_worker_error(response, f"Pump request failed on {pioreactor_unit}.")
+    return _proxy_worker_response(response)

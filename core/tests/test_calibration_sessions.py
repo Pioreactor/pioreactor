@@ -3,7 +3,6 @@ from collections.abc import Generator
 from typing import Any
 
 import pytest
-from pioreactor import types as pt
 from pioreactor.calibrations.registry import get_calibration_protocols
 from pioreactor.calibrations.registry import get_protocol
 from pioreactor.calibrations.session_flow import CalibrationComplete
@@ -295,8 +294,8 @@ def test_store_calibration_returns_saved_path_in_ui() -> None:
     }
 
 
-def test_protocols_expose_step_registries_and_start_sessions() -> None:
-    pump_protocol = get_protocol(pt.PUMP_DEVICES[0], "duration_based")
+def test_protocols_expose_step_registries_and_start_sessions(installed_pumps: None) -> None:
+    pump_protocol = get_protocol("media_pump", "duration_based")
     assert isinstance(pump_protocol.step_registry, dict)
     assert "intro_confirm_1" in pump_protocol.step_registry
     assert callable(getattr(pump_protocol, "start_session", None))

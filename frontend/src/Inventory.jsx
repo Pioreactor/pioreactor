@@ -1,3 +1,4 @@
+import ModelPicker from "./components/ModelPicker";
 import { getIndicatorDotColor, getIndicatorLabel } from "./utils/unitStatus";
 import useDocumentTitle from "./hooks/useDocumentTitle";
 import PageHeader from "./components/PageHeader";
@@ -10,16 +11,11 @@ import Grid from '@mui/material/Grid';
 import Card from '@mui/material/Card';
 import CardActions from '@mui/material/CardActions';
 import CardContent from '@mui/material/CardContent';
-import MenuItem from '@mui/material/MenuItem';
-import ListSubheader from '@mui/material/ListSubheader';
-import Select from '@mui/material/Select';
-import InputLabel from '@mui/material/InputLabel';
 import Chip from '@mui/material/Chip';
 import Typography from '@mui/material/Typography';
 import { useMQTT } from './providers/MQTTContext';
 import ManageInventoryMenu from './components/ManageInventoryMenu';
 import Box from '@mui/material/Box';
-import FormControl from '@mui/material/FormControl';
 import Button from '@mui/material/Button';
 import AddIcon from '@mui/icons-material/Add';
 import ErrorOutlineOutlinedIcon from '@mui/icons-material/ErrorOutlineOutlined';
@@ -105,7 +101,7 @@ function AddNewPioreactor({setWorkers, availableModels = []}){
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("");
   const [ipv4Address, setIpv4Address] = useState("");
-  const [model, setModel] = React.useState(["pioreactor_40ml", "1.5"])
+  const [model, setModel] = React.useState({model_name: "pioreactor_40ml", model_version: "1.5"})
 
   const [isError, setIsError] = useState(false)
   const [errorMsg, setErrorMsg] = useState("")
@@ -168,7 +164,7 @@ function AddNewPioreactor({setWorkers, availableModels = []}){
     setIsSuccess(false)
     setIsRunning(true)
     setExpectedPathMsg("Setting up your new Pioreactor...")
-    const requestBody = {name: name, model: model[0], version: model[1]};
+    const requestBody = {name: name, model: model.model_name, version: String(model.model_version)};
     if (trimmedIpv4Address) {
       requestBody.ipv4_address = trimmedIpv4Address;
     }
@@ -197,8 +193,8 @@ function AddNewPioreactor({setWorkers, availableModels = []}){
           {
             pioreactor_unit: name,
             is_active: true,
-            model_name: model[0],
-            model_version: model[1],
+            model_name: model.model_name,
+            model_version: String(model.model_version),
             ipv4_address: requestBody.ipv4_address || null,
           },
         ].sort((a, b) => compareNatural(a.pioreactor_unit, b.pioreactor_unit)))
@@ -214,13 +210,6 @@ function AddNewPioreactor({setWorkers, availableModels = []}){
     })
   }
 
-  const standard = availableModels.filter(m => !(m.is_contrib) && !(m.is_legacy));
-  const contrib = availableModels.filter(m => (m.is_contrib));
-  const legacy = availableModels.filter(m => (m.is_legacy));
-  const modelValue = `${model[0]}::${model[1]}`;
-  const selectValue = availableModels.some(
-    ({model_name, model_version}) => model_name === model[0] && String(model_version) === String(model[1])
-  ) ? modelValue : "";
   return (
     <React.Fragment>
     <Button
@@ -284,44 +273,9 @@ function AddNewPioreactor({setWorkers, availableModels = []}){
             onChange={handleNameChange}
             value={name}
           />
-          <FormControl required sx={{mt: "15px", ml: "10px", minWidth: "195px"}} variant="outlined" size="small">
-            <InputLabel id="add-model-label">Pioreactor model</InputLabel>
-            <Select
-              labelId="add-model-label"
-              value={selectValue}
-              onChange={(evt) => {
-                const [modelName, modelVersion] = String(evt.target.value).split('::');
-                setModel([modelName, modelVersion]);
-              }}
-              label="Pioreactor model"
-              MenuProps={{ disablePortal: true }}
-              renderValue={(val) => {
-                const [mn, mv] = String(val).split('::');
-                const m = availableModels.find(x => x.model_name === mn && String(x.model_version) === String(mv));
-                return m ? m.display_name : `${mn}, v${mv}`;
-              }}
-            >
-              {standard.length > 0 && <ListSubheader disableSticky>Latest</ListSubheader>}
-              {standard.map(({ model_name, model_version, display_name }) => (
-                <MenuItem key={`${model_name}-${model_version}`} value={`${model_name}::${model_version}`}>
-                  {display_name}
-                </MenuItem>
-              ))}
-              {contrib.length > 0 && <ListSubheader disableSticky>Custom</ListSubheader>}
-              {contrib.map(({ model_name, model_version, display_name }) => (
-                <MenuItem key={`${model_name}-${model_version}`} value={`${model_name}::${model_version}`}>
-                  {display_name}
-                </MenuItem>
-              ))}
-              {legacy.length > 0 && <ListSubheader disableSticky>Legacy</ListSubheader>}
-              {legacy.map(({ model_name, model_version, display_name }) => (
-                <MenuItem key={`${model_name}-${model_version}`} value={`${model_name}::${model_version}`}>
-                  {display_name}
-                </MenuItem>
-              ))}
-
-            </Select>
-          </FormControl>
+          <Box sx={{mt: "15px", ml: 1, display: "inline-flex", verticalAlign: "top", maxWidth: "100%"}}>
+            <ModelPicker models={availableModels} value={model} onChange={setModel} disabled={isRunning} />
+          </Box>
           <TextField
             size="small"
             id="new-pioreactor-ipv4"

@@ -137,7 +137,7 @@ def test_start_calibration_session_success(client, monkeypatch) -> None:
 
 
 def test_start_pump_session_reports_conflicts_without_saving(
-    client: FlaskClient, monkeypatch: pytest.MonkeyPatch
+    client: FlaskClient, monkeypatch: pytest.MonkeyPatch, installed_pumps: None
 ) -> None:
     save_session = Mock()
     monkeypatch.setattr(api, "save_calibration_session", save_session)

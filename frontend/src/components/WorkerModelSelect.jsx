@@ -1,23 +1,10 @@
 import { useState } from "react";
-import { Box, FormControl, ListSubheader, MenuItem, Select } from "@mui/material";
-import ErrorOutlineOutlinedIcon from "@mui/icons-material/ErrorOutlineOutlined";
+import ModelPicker from "./ModelPicker";
 import Snackbar from "./Snackbar";
-import { inactiveGrey, lostRed } from "../utils/color";
-
 export default function WorkerModelSelect({unit, model, models, onChange, inactive = false}) {
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState("");
-  const selected = models.find(item =>
-    item.model_name === model.model_name && String(item.model_version) === String(model.model_version)
-  );
-  const groups = [
-    ["Latest", models.filter(item => !item.is_contrib && !item.is_legacy)],
-    ["Custom", models.filter(item => item.is_contrib)],
-    ["Legacy", models.filter(item => item.is_legacy)],
-  ];
-
-  async function saveModel(event) {
-    const next = event.target.value;
+  async function saveModel(next) {
     setSaving(true);
     try {
       const response = await fetch(`/api/workers/${encodeURIComponent(unit)}/model`, {
@@ -40,32 +27,7 @@ export default function WorkerModelSelect({unit, model, models, onChange, inacti
 
   return (
     <>
-      <FormControl variant="standard" error={!selected} sx={{maxWidth: "100%"}}>
-        <Select
-          inputProps={{"aria-label": "Model"}}
-          value={selected ?? ""}
-          onChange={saveModel}
-          disabled={saving}
-          displayEmpty
-          disableUnderline
-          sx={{"& .MuiSelect-standard": {color: inactive ? inactiveGrey : "inherit"}}}
-          renderValue={() => saving ? "Saving..." : selected?.display_name || (
-            <Box component="span" sx={{display: "inline-flex", alignItems: "center", gap: 0.5, color: lostRed}}>
-              <ErrorOutlineOutlinedIcon fontSize="small" />
-              No model selected
-            </Box>
-          )}
-        >
-          {groups.flatMap(([label, items]) => items.length ? [
-            <ListSubheader key={label} disableSticky>{label}</ListSubheader>,
-            ...items.map(item => (
-              <MenuItem key={`${item.model_name}-${item.model_version}`} value={item}>
-                {item.display_name}
-              </MenuItem>
-            )),
-          ] : [])}
-        </Select>
-      </FormControl>
+      <ModelPicker inline unit={unit} models={models} value={model} onChange={saveModel} disabled={saving} inactive={inactive} />
       <Snackbar open={Boolean(message)} message={message} onClose={() => setMessage("")} />
     </>
   );

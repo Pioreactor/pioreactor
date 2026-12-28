@@ -5,7 +5,7 @@ const fieldSx = { width: { xs: "100%", sm: 200 }, maxWidth: "100%" };
 
 export default function CalibrationFilters({
   workers, selectedUnit, onUnitChange,
-  devices, selectedDevice, onDeviceChange,
+  devices, deviceLabels = {}, selectedDevice, onDeviceChange,
   onlyActive, onActiveChange, activeLabel,
 }) {
   return (
@@ -27,7 +27,7 @@ export default function CalibrationFilters({
         <FormLabel id="device-select-label">Device</FormLabel>
         <Select labelId="device-select-label" value={selectedDevice} onChange={onDeviceChange}>
           {devices.map((device) => (
-            <MenuItem key={device} value={device}>{device}</MenuItem>
+            <MenuItem key={device} value={device}>{deviceLabels[device] ?? device}</MenuItem>
           ))}
         </Select>
       </FormControl>

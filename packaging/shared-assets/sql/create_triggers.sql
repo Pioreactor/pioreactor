@@ -58,6 +58,7 @@ END;
 
 
 CREATE TRIGGER IF NOT EXISTS update_pioreactor_unit_activity_data_from_dosing_events AFTER INSERT ON dosing_events
+WHEN new.event IN ('add_media','remove_waste','add_alt_media')
 BEGIN
     INSERT INTO pioreactor_unit_activity_data(pioreactor_unit, experiment, timestamp, add_media_ml, remove_waste_ml, add_alt_media_ml) VALUES (
         new.pioreactor_unit, new.experiment, new.timestamp,

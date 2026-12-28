@@ -929,14 +929,16 @@ def calibration_execute_pump(pump_device: str, duration_s: float, hz: float, dc:
     from pioreactor.calibrations.protocols.pump_duration_based import _get_execute_pump_for_device
     from pioreactor.whoami import get_testing_experiment_name
 
+    from pioreactor.pump_registry import device_label
+
     logger.debug(
         "Starting pump calibration action: device=%s duration_s=%s hz=%s dc=%s",
-        pump_device,
+        device_label(pump_device),
         duration_s,
         hz,
         dc,
     )
-    execute_pump = _get_execute_pump_for_device(cast(pt.PumpCalibrationDevices, pump_device))
+    execute_pump = _get_execute_pump_for_device(pump_device)
     calibration = _build_transient_calibration(hz=hz, dc=dc, unit=get_unit_name())
     execute_pump(
         duration=duration_s,
@@ -1065,21 +1067,10 @@ def save_uploaded_calibration(path: str, raw_yaml: str) -> bool:
 
 @huey.task()
 def calibration_save_calibration(device: str, calibration_payload: dict[str, object]) -> dict[str, str]:
-    logger.debug(
-        "Starting calibration save: device=%s payload_keys=%s",
-        device,
-        sorted(calibration_payload.keys()),
-    )
     all_calibrations = subclass_union(CalibrationBase)
     calibration = json_decode(json_encode(calibration_payload), type=all_calibrations)
     path = calibration.save_to_disk_for_device(device)
     calibration.set_as_active_calibration_for_device(device)
-    logger.debug(
-        "Finished calibration save: device=%s calibration_name=%s path=%s",
-        device,
-        calibration.calibration_name,
-        path,
-    )
     return {"path": path, "device": device, "calibration_name": calibration.calibration_name}
 
 
@@ -2462,3 +2453,14 @@ def multicast_get_and_cache(
             ),
         )
     )
+
+
+@huey.task()
+def change_pump(action: str, pump_id: str, values: dict[str, str | None]) -> str:
+    from pioreactor.pump_registry import update_registry
+
+    try:
+        update_registry(action, pump_id, values)
+    except ValueError as error:
+        return str(error)
+    return ""

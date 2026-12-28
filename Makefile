@@ -90,11 +90,8 @@ precommit: venv ## Run pre-commit on all files
 test: venv  ## Run all pytest suites
 	@$(ACTIVATE) && pytest --rootdir=. $(CORE_DIR)/tests --timeout 300 --random-order --durations 15  --random-order-bucket=module -vv
 
-fast-test: venv  ## Run an optimized, low-threshold test suite
-	@$(ACTIVATE) && pytest --rootdir=. $(CORE_DIR)/tests --timeout 300 --random-order --durations 15  --random-order-bucket=module --random-order-seed=399714 -vv -m "not slow and not flakey and not xfail and not skip"
-
-slow-test: venv
-	@$(ACTIVATE) && pytest --rootdir=. $(CORE_DIR)/tests --timeout 300 --random-order --durations 15  --random-order-bucket=module -vv -m slow --random-order-seed=165038
+ci-test: venv  ## Run required pytest tests in CI
+	@$(ACTIVATE) && pytest --rootdir=. $(CORE_DIR)/tests --timeout 300 --random-order --durations 15  --random-order-bucket=module --random-order-seed=399714 -vv -m "not flakey and not xfail and not skip"
 
 flakey-test: venv
 	@$(ACTIVATE) && pytest --rootdir=. $(CORE_DIR)/tests --timeout 300 --random-order --durations 15  --random-order-bucket=module -vv -m "flakey or xfail or skip"  --random-order-seed=676208 --reruns 2 --reruns-delay 2

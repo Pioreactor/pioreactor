@@ -1,3 +1,6 @@
+import PumpHardwareDialog from "./components/PumpHardwareDialog";
+import InstalledPumpControls from "./components/InstalledPumpControls";
+import usePumps from "./hooks/usePumps";
 import { isSelfTestRunningState, SelfTestResultIcon, selfTestSecondary } from "./components/SelfTestResult";
 import { getIndicatorDotColor, getIndicatorLabel } from "./utils/unitStatus";
 import useDocumentTitle from "./hooks/useDocumentTitle";
@@ -54,7 +57,7 @@ import ChangeAutomationsDialog from "./components/ChangeAutomationsDialog"
 import ChangeDosingAutomationsDialog from "./components/ChangeDosingAutomationsDialog"
 import AdvancedConfigButton from "./components/AdvancedConfigDialog"
 import AutomationAdvancedConfigButton from "./components/AutomationAdvancedConfigDialog"
-import ActionDosingForm from "./components/ActionDosingForm"
+
 import ActionLEDForm from "./components/ActionLEDForm"
 import PioreactorIcon from "./components/PioreactorIcon"
 import PioreactorIconWithModel from "./components/PioreactorIconWithModel"
@@ -262,6 +265,7 @@ function PioreactorHeader({unit, assignedExperiment, isActive, selectExperiment,
 
 function SettingsActionsDialog(props) {
   const [open, setOpen] = useState(false);
+  const {dosingPumps: installedPumps, error: pumpError, refresh: refreshPumps} = usePumps(open ? props.unit : null);
   const [snackbarOpen, setSnackbarOpen] = useState(false);
   const [snackbarMessage, setSnackbarMessage] = useState("");
   const [tabValue, setTabValue] = useState(0);
@@ -951,66 +955,9 @@ function SettingsActionsDialog(props) {
         </TabPanel>
 
         <TabPanel value={tabValue} index={2}>
-          <Alert severity="warning" sx={{mb: '10px', mt: '10px'}}>It's easy to overflow your vial. Make sure you don't add too much media.</Alert>
-
-          <Typography  gutterBottom>
-            Add media
-          </Typography>
-          <Typography variant="body2" component="p" gutterBottom>
-            Run the media pump for a set duration (s), move a set volume (mL), or fill to the maximum safe volume.
-          </Typography>
-          <Typography variant="body2" component="p">
-            Specify how you’d like to add media:
-          </Typography>
-          <ActionDosingForm
-            action="add_media"
-            unit={props.unit}
-            experiment={props.experiment}
-            job={props.jobs.add_media}
-            currentVolumeMl={dosingLiquidVolume}
-            maxWorkingVolumeMl={dosingMaxVolume}
-            thresholdMl={props.modelDetails.reactor_max_fill_volume_ml}
-          />
-          <ControlDivider/>
-          <Typography  gutterBottom>
-            Remove waste
-          </Typography>
-          <Typography variant="body2" component="p" gutterBottom>
-            Run the waste pump for a set duration (s), moving a set volume (mL), or continuously remove until stopped.
-          </Typography>
-          <Typography variant="body2" component="p">
-            Specify how you’d like to remove waste:
-          </Typography>
-          <ActionDosingForm
-            action="remove_waste"
-            unit={props.unit}
-            experiment={props.experiment}
-            job={props.jobs.remove_waste}
-            currentVolumeMl={dosingLiquidVolume}
-            maxWorkingVolumeMl={dosingMaxVolume}
-            thresholdMl={props.modelDetails.reactor_max_fill_volume_ml}
-          />
-          <ControlDivider/>
-          <Typography gutterBottom>
-            Add alternative media
-          </Typography>
-          <Typography variant="body2" component="p" gutterBottom>
-            Run the alt-media pump for a set duration (s), move a set volume (mL), or fill to the maximum safe volume.
-          </Typography>
-          <Typography variant="body2" component="p">
-            Specify how you’d like to add alt-media:
-          </Typography>
-          <ActionDosingForm
-            action="add_alt_media"
-            unit={props.unit}
-            experiment={props.experiment}
-            job={props.jobs.add_alt_media}
-            currentVolumeMl={dosingLiquidVolume}
-            maxWorkingVolumeMl={dosingMaxVolume}
-            thresholdMl={props.modelDetails.reactor_max_fill_volume_ml}
-          />
-
-
+          <InstalledPumpControls label={props.label} refreshPumps={refreshPumps} onPumpsChanged={props.onPumpsChanged}
+            pumps={installedPumps} error={pumpError} unit={props.unit} jobs={props.jobs} experiment={props.experiment}
+            currentVolumeMl={dosingLiquidVolume} thresholdMl={props.modelDetails.reactor_max_fill_volume_ml} />
         </TabPanel>
 
         <TabPanel value={tabValue} index={3}>
@@ -1144,7 +1091,7 @@ function SettingsActionsDialog(props) {
 }
 
 
-function UnitCard({unit, experiment, config, isAssignedToExperiment, isActive, modelDetails, bioreactorValues, setBioreactorValues}){
+function UnitCard({unit, experiment, config, isAssignedToExperiment, isActive, modelDetails, bioreactorValues, setBioreactorValues, onPumpsChanged}){
   const [relabelMap, setRelabelMap] = useState({})
   useEffect(() => {
 
@@ -1157,6 +1104,7 @@ function UnitCard({unit, experiment, config, isAssignedToExperiment, isActive, m
     <React.Fragment>
       <div>
          <PioreactorCard
+           onPumpsChanged={onPumpsChanged}
            modelDetails={modelDetails}
            isUnitActive={isAssignedToExperiment && isActive}
            unit={unit}
@@ -1194,7 +1142,7 @@ function FlashLEDButton(props){
 )}
 
 
-function PioreactorCard({ unit, modelDetails, isUnitActive, experiment, config, initialLabel, bioreactorValues, setBioreactorValues }){
+function PioreactorCard({ unit, modelDetails, isUnitActive, experiment, config, initialLabel, bioreactorValues, setBioreactorValues, onPumpsChanged }){
   const [jobDescriptorsStatus, setJobDescriptorsStatus] = useState("loading")
   const [jobDescriptorsErrorText, setJobDescriptorsErrorText] = useState("Job controls unavailable.")
   const [label, setLabel] = useState(initialLabel || "")
@@ -1693,6 +1641,7 @@ function PioreactorCard({ unit, modelDetails, isUnitActive, experiment, config, 
               justifyContent: "flex-end",
               flexDirection: "row",
               flexWrap: "wrap",
+              "& .MuiButton-root": { px: { xs: 0.5, sm: 1 } },
             }}
             >
               <div>
@@ -1717,7 +1666,9 @@ function PioreactorCard({ unit, modelDetails, isUnitActive, experiment, config, 
                   disabled={!isUnitActive}
                 />
               </div>
+              <PumpHardwareDialog unit={unit} label={label} onPumpsChanged={onPumpsChanged} />
               <SettingsActionsDialog
+                onPumpsChanged={onPumpsChanged}
                 config={config}
                 client={client}
                 unit={unit}
@@ -2115,6 +2066,7 @@ function Pioreactor({title}) {
 
   const {pioreactorUnit} = useParams();
   const unit = pioreactorUnit
+  const {data: inventory, refresh: refreshPumps} = usePumps(unit);
   const [assignedExperiment, setAssignedExperiment] = useState(null)
   const [assignmentLoaded, setAssignmentLoaded] = useState(false)
   const [assignmentVersion, setAssignmentVersion] = useState(0)
@@ -2223,6 +2175,7 @@ function Pioreactor({title}) {
               xs: 12
             }}>
             <UnitCard
+              onPumpsChanged={refreshPumps}
               modelDetails={modelDetails}
               isActive={isActive}
               isAssignedToExperiment={experimentMetadata.experiment === assignedExperiment}
@@ -2243,6 +2196,7 @@ function Pioreactor({title}) {
             sx={{ "& svg[aria-label='Bioreactor diagram']": { maxHeight: { xs: 380, lg: "none" } } }}>
             <BioreactorDiagramPanel
               unit={unit}
+              pumps={inventory?.pumps}
               experiment={experimentMetadata.experiment}
               config={unitConfig}
               modelDetails={modelDetails}
