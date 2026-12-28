@@ -358,16 +358,17 @@ class Monitor(LongRunningBackgroundJob):
     def check_for_webserver(self) -> None:
         if whoami.is_testing_env():
             return
-        try:
-            r = get_from("localhost", "/unit_api/health")
-            r.raise_for_status()
-        except HTTPException:
+
+        def is_online() -> bool:
+            try:
+                return get_from("localhost", "/unit_api/health", timeout=3).ok
+            except HTTPException:
+                return False
+
+        # Release updates can restart the web server during the monitor's first check.
+        if not utils.boolean_retry(is_online, retries=6, sleep_for=2):
             self.set_state(self.LOST)
             self.logger.warning("Webserver isn't online.")
-            self.flicker_led_with_error_code(error_codes.WEBSERVER_OFFLINE)
-        except Exception as e:
-            self.set_state(self.LOST)
-            self.logger.warning(e)
             self.flicker_led_with_error_code(error_codes.WEBSERVER_OFFLINE)
 
     def check_for_required_jobs_running(self) -> None:

@@ -16,11 +16,36 @@ from pioreactor import bioreactor
 from pioreactor import structs
 from pioreactor.background_jobs.monitor import button_controls_enabled_from_config
 from pioreactor.background_jobs.monitor import Monitor
+from pioreactor.mureq import HTTPException
 from pioreactor.pubsub import collect_all_logs_of_level
 from pioreactor.types import MQTTMessage
 from pioreactor.utils.job_manager import JobManager
 from pioreactor.utils.timing import current_utc_datetime
 from pioreactor.whoami import get_unit_name
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+def test_webserver_check_during_restart(monkeypatch: pytest.MonkeyPatch, recovers: bool) -> None:
+    monitor = Mock(spec=Monitor)
+    monitor.LOST = Monitor.LOST
+    monitor.logger = Mock()
+    probe = Mock(
+        side_effect=[HTTPException(), Mock(ok=False), Mock(ok=True)] if recovers else HTTPException()
+    )
+    monkeypatch.setattr("pioreactor.background_jobs.monitor.whoami.is_testing_env", lambda: False)
+    monkeypatch.setattr("pioreactor.background_jobs.monitor.get_from", probe)
+    monkeypatch.setattr("pioreactor.utils.time.sleep", Mock())
+
+    Monitor.check_for_webserver(monitor)
+
+    if recovers:
+        assert probe.call_count == 3
+        monitor.set_state.assert_not_called()
+        monitor.flicker_led_with_error_code.assert_not_called()
+    else:
+        assert probe.call_count == 6
+        monitor.set_state.assert_called_once_with(Monitor.LOST)
+        monitor.flicker_led_with_error_code.assert_called_once()
 
 
 @pytest.mark.parametrize(("leader", "status"), [(True, False), (False, True), (False, None)])
