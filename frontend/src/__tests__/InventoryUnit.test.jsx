@@ -1,11 +1,10 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { TextDecoder, TextEncoder } from "util";
-import { EventEmitter } from "events";
 
 global.TextEncoder = TextEncoder;
 global.TextDecoder = TextDecoder;
 
-const mockMQTT = {client: new EventEmitter(), subscribeToTopic: jest.fn(), unsubscribeFromTopic: jest.fn()};
+const mockMQTT = {client: {}, subscribeToTopic: jest.fn(), unsubscribeFromTopic: jest.fn()};
 jest.mock("../providers/MQTTContext", () => ({
   useMQTT: () => mockMQTT,
 }));
@@ -97,13 +96,12 @@ const models = [
   {model_name: "custom", model_version: "2.0", display_name: "Custom reactor", reactor_capacity_ml: 25, is_contrib: true},
 ];
 
-function setupWorker(camera = response({detection_status: "detected"}), hat = "1.5", pumps = [], ports = ["2","3","4"]) {
+function setupWorker(hat = "1.5", pumps = [], ports = ["2","3","4"]) {
   global.fetch = jest.fn(async url => {
     if (url.endsWith("/pumps")) return response({pumps, ports, hat});
     if (url === "/api/workers") return response([{pioreactor_unit: "worker1", is_active: 1, ...models[0]}]);
     if (url === "/api/models") return response({models});
     if (url === "/api/jobs/descriptors") return response([]);
-    if (url === "/api/workers/worker1/camera/experiments/%24experiment/status") return camera;
     if (url === "/api/workers/worker1/is_active") return response({status: "success"});
     if (url === "/api/workers/worker1/model") return response({status: "success"});
     if (url === "/api/units/worker1/system/path/") return response({dirs: ["a #", "restricted"], files: []});
@@ -148,58 +146,6 @@ test("shows HAT details from the selected unit’s monitor and clears unavailabl
   expect(screen.queryByText(serial)).toBeNull();
 });
 
-test.each([
-  [response({detection_status: "detected"}), "Detected"],
-  [response({detection_status: "detected", mock: true}), "Simulated"],
-])("shows a camera when detected or simulated", async (camera, label) => {
-  setupWorker(camera);
-  expect(await screen.findByText(label)).toBeInTheDocument();
-  expect(screen.getByText("Camera")).toBeInTheDocument();
-  expect(screen.queryByText("View snapshots")).toBeNull();
-  expect(screen.queryByText("Precision temperature sensor")).toBeNull();
-  expect(screen.queryByText("OLED display")).toBeNull();
-});
-
-test.each([
-  response({detection_status: "configured_camera_not_detected"}),
-  response({detection_status: "unknown"}),
-  {...response({error: "Offline"}), ok: false},
-])("hides Accessories without a camera or self-test results", async camera => {
-  setupWorker(camera);
-  await screen.findByRole("button", {name: "Model"});
-  expect(screen.queryByText("Camera")).toBeNull();
-  expect(screen.queryByRole("heading", {name: "Accessories"})).toBeNull();
-});
-
-test("shows only retained accessory results for this worker and removes cleared results", async () => {
-  mockMQTT.subscribeToTopic.mockClear();
-  setupWorker(response({detection_status: "unknown"}));
-  await screen.findByRole("button", {name: "Model"});
-  const sensor = "pioreactor/worker1/$experiment/self_test/test_mlx90632_is_present";
-  const oled = "pioreactor/worker1/$experiment/self_test/test_oled_display_is_present";
-  const [topics, publish] = mockMQTT.subscribeToTopic.mock.calls.find(
-    ([topics]) => Array.isArray(topics) && topics.includes(sensor),
-  );
-  expect(topics).toContain(oled);
-  act(() => publish(sensor, "1"));
-  expect(screen.getByText("Precision temperature sensor")).toBeInTheDocument();
-  expect(screen.getByText("Passed")).toBeInTheDocument();
-  expect(screen.queryByText("OLED display")).toBeNull();
-  act(() => publish(oled, "0"));
-  expect(screen.getByText("OLED display")).toBeInTheDocument();
-  expect(screen.getByText("Failed")).toBeInTheDocument();
-  expect(screen.queryByText("Camera")).toBeNull();
-  act(() => publish(sensor, ""));
-  expect(screen.queryByText("Precision temperature sensor")).toBeNull();
-  expect(screen.getByText("Failed")).toBeInTheDocument();
-  act(() => mockMQTT.client.emit("connect"));
-  expect(screen.queryByText("Accessories")).toBeNull();
-  act(() => publish(oled, "1"));
-  expect(screen.getByText("Passed")).toBeInTheDocument();
-  act(() => publish(oled, ""));
-  expect(screen.queryByText("Accessories")).toBeNull();
-});
-
 test("shows one loading indicator per pending resource", async () => {
   global.fetch = jest.fn(url => url === "/api/workers"
     ? Promise.resolve(response([{pioreactor_unit: "worker1"}]))
@@ -222,10 +168,6 @@ test("identifies the selected worker and opens its self-test dialog", async () =
   expect(global.fetch).toHaveBeenCalledWith("/api/workers/worker1/blink", {method: "POST"});
   fireEvent.click(screen.getByRole("button", {name: "Self-test"}));
   expect(await screen.findByRole("dialog")).toHaveTextContent("worker1");
-  expect(global.fetch).toHaveBeenCalledWith(
-    "/api/workers/worker1/camera/experiments/%24experiment/status",
-    expect.objectContaining({signal: expect.any(AbortSignal)}),
-  );
 });
 
 test("changes worker status from Manage in either direction", async () => {
@@ -406,7 +348,7 @@ test.each([
 });
 
 test("restores manual choices after a reserved name and refuses occupied roles", async () => {
-  setupWorker(undefined, "1.5", [feed], ["2", "4"]);
+  setupWorker("1.5", [feed], ["2", "4"]);
   fireEvent.click(await screen.findByRole("button", {name: "Add pump"}));
   fireEvent.click(screen.getByRole("button", {name: "More", expanded: false}));
   fireEvent.click(screen.getByRole("button", {name: "Generic PWM pump"}));
@@ -442,7 +384,7 @@ test.each([
   {...feed, has_active_calibration: false},
   {id: "air", name: "Aeration", model: "aeration-pump-v1.0", port: "3"},
 ])("removes $name without confirmation when there is no active calibration", async (pump) => {
-  setupWorker(undefined, "1.2", [pump], ["2", "4"]);
+  setupWorker("1.2", [pump], ["2", "4"]);
   const remove = await screen.findByRole("button", {name: "Remove"});
   global.fetch.mockResolvedValueOnce(response({pumps: [], ports: ["2", "3", "4"], hat: "1.2"}));
   fireEvent.click(remove);
@@ -451,7 +393,7 @@ test.each([
 });
 
 test("cancelling removal keeps a pump with an active calibration", async () => {
-  setupWorker(undefined, "1.2", [{...feed, has_active_calibration: true}], ["2", "4"]);
+  setupWorker("1.2", [{...feed, has_active_calibration: true}], ["2", "4"]);
   mockConfirm.mockResolvedValueOnce({confirmed: false});
   const remove = await screen.findByRole("button", {name: "Remove"});
   await act(async () => { fireEvent.click(remove); });
@@ -460,7 +402,7 @@ test("cancelling removal keeps a pump with an active calibration", async () => {
 });
 
 test("refreshes the calibration action when a pump calibration finishes", async () => {
-  setupWorker(undefined, "1.2", [feed], ["2", "4"]);
+  setupWorker("1.2", [feed], ["2", "4"]);
   fireEvent.click(await screen.findByRole("button", {name: "Calibrate"}));
   global.fetch.mockResolvedValueOnce(response({
     pumps: [{...feed, has_active_calibration: true}], ports: ["2", "4"], hat: "1.2",
@@ -470,7 +412,7 @@ test("refreshes the calibration action when a pump calibration finishes", async 
 });
 
 test.each(["1.0", "1.1", "1.2"])("picks a PWM port from the HAT v%s drawing or its list", async (hat) => {
-  setupWorker(undefined, hat, [feed], ["2"]);
+  setupWorker(hat, [feed], ["2"]);
   fireEvent.click(await screen.findByRole("button", {name: "Add pump"}));
   fireEvent.click(screen.getByRole("button", {name: "Peristaltic"}));
   expect(screen.queryByRole("combobox", {name: "PWM port"})).toBeNull();
@@ -484,7 +426,7 @@ test.each(["1.0", "1.1", "1.2"])("picks a PWM port from the HAT v%s drawing or i
 });
 
 test("saves the port clicked on the HAT drawing", async () => {
-  setupWorker(undefined, "1.2", [feed], ["1", "2", "4"]);
+  setupWorker("1.2", [feed], ["1", "2", "4"]);
   fireEvent.click(await screen.findByRole("button", {name: "Edit"}));
   expect(document.querySelector('img[src$="/hat-pwm-ports-open.svg"]')).toBeInTheDocument();
   expect(screen.getByRole("radio", {name: "Port 3 Available"})).toBeChecked();
@@ -501,7 +443,7 @@ test("saves the port clicked on the HAT drawing", async () => {
 
 
 test("adds and edits an aeration pump with only its PWM port", async () => {
-  setupWorker(undefined, "1.2");
+  setupWorker("1.2");
   fireEvent.click(await screen.findByRole("button", {name: "Add pump"}));
   fireEvent.click(screen.getByRole("button", {name: "Aeration"}));
   expect(screen.queryByLabelText(/Pump name/)).toBeNull();
@@ -526,7 +468,7 @@ test("adds and edits an aeration pump with only its PWM port", async () => {
 
 test.each(["1.2", "1.5"])("swaps ports with another pump on HAT v%s when every port is used", async (hat) => {
   const pumps = [feed, {id: "pump_waste", name: "drain", port: "2", tracking: "outflow", role: "waste"}];
-  setupWorker(undefined, hat, pumps, []);
+  setupWorker(hat, pumps, []);
   fireEvent.click((await screen.findAllByRole("button", {name: "Edit"}))[0]);
   if (hat === "1.2") {
     fireEvent.click(screen.getByRole("radio", {name: "Port 2 Swap with drain"}));

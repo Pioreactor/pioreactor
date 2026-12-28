@@ -43,7 +43,6 @@ import ArrowBackIcon from '@mui/icons-material/ArrowBack';
 import DownloadIcon from '@mui/icons-material/Download';
 import UploadIcon from '@mui/icons-material/Upload';
 import { styled } from '@mui/material/styles';
-import useCameraResource from "./hooks/useCameraResource";
 import useAvailableModels from "./hooks/useAvailableModels";
 import WorkerModelSelect from "./components/WorkerModelSelect";
 import PioreactorIconWithModel, { modelBadgeContent } from "./components/PioreactorIconWithModel";
@@ -772,64 +771,6 @@ function UnitJobs({unit, isLeader}) {
   );
 }
 
-const accessoryTests = {
-  test_mlx90632_is_present: "Precision temperature sensor",
-  test_oled_display_is_present: "OLED display",
-};
-
-function Accessories({unit}) {
-  const {client, subscribeToTopic, unsubscribeFromTopic} = useMQTT();
-  const [results, setResults] = React.useState({});
-  const {data: camera, error} = useCameraResource({
-    url: `/api/workers/${encodeURIComponent(unit)}/camera/experiments/${experimentPathSegment("$experiment")}/status`,
-  });
-
-  React.useEffect(() => {
-    if (!client) return;
-    // Plugin tests can be present on a worker without appearing in the leader's job descriptor.
-    const topics = Object.keys(accessoryTests).map(test => `pioreactor/${unit}/$experiment/self_test/${test}`);
-    const onResult = (topic, message) => {
-      const test = topic.split("/").pop();
-      const value = message.toString();
-      const result = value === "1" ? "Passed" : value === "0" ? "Failed" : null;
-      setResults(previous => ({...previous, [test]: result}));
-    };
-
-    // A result cleared while disconnected won't be replayed by the broker.
-    const resetResults = () => setResults({});
-    client.on("connect", resetResults);
-    subscribeToTopic(topics, onResult, "InventoryAccessories");
-    return () => {
-      client.off("connect", resetResults);
-      unsubscribeFromTopic(topics, "InventoryAccessories");
-    };
-  }, [client, subscribeToTopic, unsubscribeFromTopic, unit]);
-
-  const showCamera = !error && (camera?.mock || camera?.detection_status === "detected");
-  const tested = Object.entries(accessoryTests).filter(([test]) => results[test]);
-  if (!showCamera && !tested.length) return null;
-
-  return (
-    <>
-      <Divider sx={{mt: 1}} />
-      <Typography variant="subtitle1" component="h3" sx={{fontWeight: 500, mt: 1}}>Accessories</Typography>
-      <DetailsTable>
-        {showCamera && (
-          <DetailRow label="Camera"><code>{camera.mock ? "Simulated" : "Detected"}</code></DetailRow>
-        )}
-        {tested.map(([test, name]) => (
-          <DetailRow key={test} label={name}>
-            <code>{results[test]}</code>
-            <Typography component="span" variant="body2" color="text.secondary" sx={{ml: 1}}>
-              Last self-test
-            </Typography>
-          </DetailRow>
-        ))}
-      </DetailsTable>
-    </>
-  );
-}
-
 function ModelAndHardwareCard({worker, versions, models, onChange}) {
   const {hash} = useLocation();
   const card = React.useRef(null);
@@ -864,7 +805,6 @@ function ModelAndHardwareCard({worker, versions, models, onChange}) {
             <DetailRow key={label} label={label}><code>{value || "-"}</code></DetailRow>
           ))}
         </DetailsTable>
-        <Accessories unit={worker.pioreactor_unit} />
         <Divider sx={{mt: 1}} />
         <PumpInventory key={worker.pioreactor_unit} unit={worker.pioreactor_unit}/>
       </CardContent>

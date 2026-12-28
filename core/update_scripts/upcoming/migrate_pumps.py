@@ -67,12 +67,18 @@ def migrate() -> None:
         logger.warning(f"Unable to check PWM ports ({error}). Leaving legacy pump assignments intact.")
         return
 
+    # Legacy PWM defaults alone don't establish that a liquid pump is installed.
+    eligible = [
+        pump
+        for pump in candidates
+        if pump.port in ports and (isinstance(pump, AerationPump) or has_usable_calibration(pump))
+    ]
     with local_persistent_storage("pumps") as storage, storage.transaction():
         # Once imported, even an empty registry is authoritative.
         if "installed" in storage:
             candidates = []
         else:
-            storage["installed"] = encode([pump for pump in candidates if pump.port in ports])
+            storage["installed"] = encode(eligible)
 
     # Each unit updates only its own copies. A retry can finish either file
     # after an interruption without replacing the committed registry.
@@ -85,16 +91,17 @@ def migrate() -> None:
                 f"Skipped pump `{pump.name}` on unavailable PWM port {pump.port}. Check Inventory."
             )
             continue
+        if pump not in eligible:
+            logger.warning(
+                f"Skipped pump `{pump.name}` on PWM port {pump.port} without a usable active calibration. "
+                "Add the pump in Inventory if you use it."
+            )
+            continue
         unused_ports = [port for port, load in pwm.items() if load == pump.assignment and port != pump.port]
         if unused_ports:
             logger.warning(
                 f"`{pump.name}` was assigned to several PWM ports. Imported it on port {pump.port}, the one in use, "
                 f"and ignored port {', '.join(unused_ports)}. Check the connection in Inventory."
-            )
-        if isinstance(pump, Pump) and not has_usable_calibration(pump):
-            logger.warning(
-                f"Imported pump `{pump.name}` on PWM port {pump.port} without a usable active calibration. "
-                "Check the connection and calibrate the pump in Inventory, or remove it if unused."
             )
 
 

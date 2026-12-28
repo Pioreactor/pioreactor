@@ -116,6 +116,13 @@ def test_registration_and_calibration_identity(client: FlaskClient, model: str) 
     assert pump.add_alt_media(ml=1, experiment="test_registry") == 0
 
 
+def activate_legacy_pumps(*roles: str) -> None:
+    for role in roles:
+        cal = pump.get_default_calibration()
+        cal.calibration_name = "legacy"
+        cal.set_as_active_calibration_for_device(f"{role}_pump")
+
+
 def test_upgrade(tmp_path: Path) -> None:
     (tmp_path / "config.ini").write_text(
         "[PWM]\n1=stirring\n2=media\n3=alt_media\n4=waste\n5=heating\n[cluster.topology]\nleader_hostname=leader\nleader_address=localhost\n"
@@ -130,9 +137,9 @@ def test_upgrade(tmp_path: Path) -> None:
         run_update_migration()
         logger.return_value.warning.assert_called_once()
         assert "pump `waste` on PWM port 4" in logger.return_value.warning.call_args.args[0]
-    assert [p.role for p in registry.installed()] == ["media", "waste"]
+    assert [p.role for p in registry.installed()] == ["media"]
     assert registry.read_pwm() == {"1": "stirring", "2": "", "3": "", "4": "", "5": "heating"}
-    assert len(registry.installed()) == 2
+    assert cal.exists_on_disk_for_device("waste_pump")
     assert "key=value" in (tmp_path / "unit_config.ini").read_text()
     assert calibrations.load_active_calibration(registry.installed()[0].id) == cal
 
@@ -143,6 +150,7 @@ def test_cleanup_retries_after_commit_without_reimporting(tmp_path: Path) -> Non
     topology = "[cluster.topology]\nleader_hostname=leader\nleader_address=localhost\n"
     shared.write_text(topology + "[PWM]\n# keep this\n1=stirring\n2=media\n3=fan\n4=waste\n5=heating\n")
     local.write_text("[PWM]\n3=alt_media\n4=\n[other]\n2=media\n")
+    activate_legacy_pumps("media", "alt_media")
     write = registry.cfg.write_config_text
 
     def interrupt(path: Path, text: str) -> None:
@@ -168,6 +176,7 @@ def test_cleanup_retries_after_commit_without_reimporting(tmp_path: Path) -> Non
 
 def test_missing_hardware_leaves_legacy_config_for_retry(tmp_path: Path) -> None:
     local = tmp_path / "unit_config.ini"
+    activate_legacy_pumps("media")
     local.write_text("[PWM]\n3=media\n")
     with patch.object(
         registry.hardware, "get_heater_pwm_channel", side_effect=KeyError("heater_pwm_channel")
@@ -188,6 +197,7 @@ def test_heater_is_reserved_even_when_unassigned_or_misconfigured(
     assert registry.inventory()["ports"] == ["2", "4", "5"]
     with pytest.raises(ValueError, match="unavailable"):
         registry.update_registry("add", values=dict(name="feed", port="3", tracking="inflow"))
+    activate_legacy_pumps("media", "waste")
     local.write_text("[PWM]\n3=media\n4=waste\n")
     with patch("pioreactor.logging.create_logger") as logger:
         run_update_migration()
@@ -206,6 +216,7 @@ def test_upgrade_keeps_the_port_in_use_when_a_role_is_assigned_twice(tmp_path: P
     (tmp_path / "config.ini").write_text(
         "[PWM]\n1=stirring\n2=media\n3=alt_media\n4=waste\n5=heating\n[cluster.topology]\nleader_hostname=leader\nleader_address=localhost\n"
     )
+    activate_legacy_pumps("alt_media", "waste")
     (tmp_path / "unit_config.ini").write_text("[PWM]\n2=waste\n")
     with patch("pioreactor.logging.create_logger") as logger:
         run_update_migration()
@@ -223,7 +234,7 @@ def test_upgrade_warns_about_an_unreadable_calibration(tmp_path: Path, contents:
     (calibrations.CALIBRATION_PATH / "media_pump" / "broken.yaml").write_bytes(contents)
     with patch("pioreactor.logging.create_logger") as logger:
         run_update_migration()
-    assert [p.id for p in registry.installed()] == ["media_pump"]
+    assert registry.installed() == []
     assert "without a usable active calibration" in logger.return_value.warning.call_args.args[0]
 
 
@@ -337,6 +348,7 @@ def test_missing_pump_skips_the_whole_manual_sequence(monkeypatch: pytest.Monkey
 def test_empty_registry_supersedes_old_defaults_after_cleanup(tmp_path: Path) -> None:
     local = tmp_path / "unit_config.ini"
     original = "[PWM]\n3=waste\n4=fan\n"
+    activate_legacy_pumps("waste")
     local.write_text(original)
     assert registry.installed() == []
     run_update_migration()
@@ -422,6 +434,7 @@ def test_runtime_and_merged_pwm_follow_registry(
     client: FlaskClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("DOT_PIOREACTOR", str(tmp_path))
+    activate_legacy_pumps("media")
     (tmp_path / "unit_config.ini").write_text("[PWM]\n2=media\n4=fan\n")
     run_update_migration()
     registry.update_registry("edit", "media_pump", {"name": "feed", "port": "3", "role": "alt_media"})
@@ -472,12 +485,12 @@ def test_cli_resolves_current_name_after_renaming_a_migrated_pump(tmp_path: Path
     from pioreactor.cli.calibrations import calibration
 
     (tmp_path / "unit_config.ini").write_text("[PWM]\n2=media\n")
-    run_update_migration()
-    registry.update_registry("edit", "media_pump", {"name": "feed", "role": None})
-    registry.update_registry("add", values=dict(name="media", port="3", tracking="inflow", role="media"))
     cal = pump.get_default_calibration()
     cal.calibration_name = "original"
     cal.set_as_active_calibration_for_device("media_pump")
+    run_update_migration()
+    registry.update_registry("edit", "media_pump", {"name": "feed", "role": None})
+    registry.update_registry("add", values=dict(name="media", port="3", tracking="inflow", role="media"))
     runner = CliRunner()
     with patch("pioreactor.cli.calibrations.CALIBRATION_PATH", calibrations.CALIBRATION_PATH):
         feed = runner.invoke(calibration, ["list", "--device", "pump:feed"])
@@ -537,7 +550,23 @@ def test_aeration_pump_is_port_only(client: FlaskClient) -> None:
     assert "air_bubbler" not in registry.cfg.get_config.__wrapped__()["PWM_reverse"]
 
 
+def test_upgrade_skips_uncalibrated_defaults_and_keeps_empty_registry(tmp_path: Path) -> None:
+    local = tmp_path / "unit_config.ini"
+    defaults = "[PWM]\n2=media\n3=alt_media\n4=waste\n"
+    local.write_text(defaults)
+    run_update_migration()
+    assert registry.installed() == []
+    assert registry.inventory()["ports"] == ["2", "3", "4"]
+
+    activate_legacy_pumps("media")
+    local.write_text(defaults)
+    run_update_migration()
+    assert registry.installed() == []
+    assert local.read_text() == "[PWM]\n2=\n3=\n4=\n"
+
+
 def test_migrate_air_bubbler(tmp_path: Path) -> None:
+    activate_legacy_pumps("media")
     shared = tmp_path / "config.ini"
     shared.write_text(shared.read_text().replace("2=\n3=", "2=media\n3=air_bubbler"))
     local = tmp_path / "unit_config.ini"

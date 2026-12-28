@@ -17,7 +17,7 @@
  - Extended experiment deletion on the leader to **local copies on connected workers** that participated in the experiment. Workers check the experiment name and creation time before deleting their copy. Offline workers keep their data.
    - If you left the cluster while the leader was unreachable, export any readings you want to keep before rejoining the same cluster. The leader may still consider the worker part of the original experiment.
  - Moved pump setup out of `[PWM]`. In **Inventory**, select a Pioreactor and choose **Add pump** under **Model and hardware**. New units start with no pumps installed.
-   - The update imports each unit’s `media`, `alt_media`, `waste` and `air_bubbler` assignments, then clears those entries from the shared and unit config files. Existing liquid pumps keep their calibrations. Check **Inventory** for unused assignments and the logs for skipped ports or missing calibrations.
+   - The update imports `media`, `alt_media` and `waste` only if the pump has a usable active calibration. It imports `air_bubbler` without calibration. The update clears legacy pump assignments from both config files and preserves saved calibrations. If you run an uncalibrated pump by duration, add it in **Inventory** before using it again.
  - Replaced custom `add_<name>_to_bioreactor` hooks in `execute_io_action` with lookup by pump name. For example, `glucose_ml` runs the calibrated inflow pump named `glucose`. Overrides for the three built-in roles still work.
 
 #### Enhancements
