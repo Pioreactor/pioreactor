@@ -1,0 +1,1 @@
+import{n as e,t}from"./ExperimentProfileEditor-BI98p6iN.js";import{c as n}from"./ExperimentContext-C6KKvTe0.js";var r=n();function i({initialCode:e,profileFilename:n}){return(0,r.jsx)(t,{initialCode:e,initialFilename:n,filenameEditable:!1,onSave:async()=>{}})}function a({title:t}){return(0,r.jsx)(e,{mode:`edit`,title:t})}export{i as EditExperimentProfilesContent,a as default};

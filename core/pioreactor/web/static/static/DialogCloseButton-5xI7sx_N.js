@@ -1,0 +1,1 @@
+import{Tn as e,X as t}from"./mui-B6BVUs1N.js";import{c as n}from"./ExperimentContext-C6KKvTe0.js";var r=n();function i({onClick:n,disabled:i}){return(0,r.jsx)(e,{"aria-label":`Close`,onClick:n,disabled:i,sx:{position:`absolute`,right:8,top:8,color:`text.secondary`},children:(0,r.jsx)(t,{})})}export{i as t};

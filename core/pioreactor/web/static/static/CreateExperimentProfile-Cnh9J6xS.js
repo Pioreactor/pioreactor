@@ -1,0 +1,1 @@
+import{n as e}from"./ExperimentProfileEditor-BI98p6iN.js";import{c as t}from"./ExperimentContext-C6KKvTe0.js";var n=t();function r({title:t}){return(0,n.jsx)(e,{mode:`create`,title:t})}export{r as default};
