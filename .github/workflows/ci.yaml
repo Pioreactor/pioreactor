@@ -266,13 +266,8 @@ jobs:
             exit 1
           }
 
-      - name: Run fast tests
-        run: |
-          make fast-test
-
-      - name: Run slow tests
-        run: |
-          make slow-test
+      - name: Run required tests
+        run: make ci-test
 
       - name: Run flakey tests
         run: |

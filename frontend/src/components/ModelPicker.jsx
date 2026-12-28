@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Box, Button, ButtonBase, Dialog, DialogContent, DialogTitle, Divider, Typography } from "@mui/material";
-import ArrowDropDown from "@mui/icons-material/ArrowDropDown";
+import EditOutlined from "@mui/icons-material/EditOutlined";
 import CheckCircle from "@mui/icons-material/CheckCircle";
 import ExpandMore from "@mui/icons-material/ExpandMore";
 import PioreactorIcon from "./PioreactorIcon";
@@ -85,7 +85,7 @@ export default function ModelPicker({models, value, onChange, disabled, inline, 
           fontWeight: 400, fontSize: "1rem", ...(inline ? {p: 0, minWidth: 0} : {minHeight: 40, borderColor: "divider"})}}
       >
         {disabled && inline ? "Saving..." : selected?.display_name || (inline ? "No model selected" : "Choose model")}
-        <ArrowDropDown color="action" />
+        <EditOutlined color="action" sx={{fontSize: 16, ml: 1}} />
       </Button>
       <Dialog open={open} onClose={() => setOpen(false)} fullWidth maxWidth="sm" sx={{"& .MuiDialog-paper": {m: 2, width: "calc(100% - 32px)", maxHeight: "calc(100% - 32px)"}}}>
         <DialogTitle sx={{pr: 6}}>

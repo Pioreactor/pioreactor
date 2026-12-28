@@ -93,7 +93,6 @@ def measure_intervals(interval: float, samples: int) -> list[float]:
     return [end - start for start, end in pairwise(timestamps)]
 
 
-@pytest.mark.slow
 def test_repeated_timer_has_low_variance() -> None:
     for interval in (0.01, 0.04):
         deltas = measure_intervals(interval, 100)
@@ -125,7 +124,6 @@ def test_repeated_timer_has_low_variance_even_for_noisy_process(monkeypatch: pyt
     assert ticks == pytest.approx([0.2 * i for i in range(1, 26)], abs=1e-6)
 
 
-@pytest.mark.slow
 def test_repeated_timer_run_immediately_works_as_intended() -> None:
     for immediate in (True, False):
         ticks: Queue[float] = Queue()

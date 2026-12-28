@@ -21,6 +21,8 @@ jest.mock("react-simple-code-editor", () => ({
   ),
 }));
 
+jest.mock("../components/CalibrationChart", () => () => null);
+
 const { MemoryRouter, Route, Routes } = require("react-router");
 const { fetchTaskResult, getSuccessfulUnitTaskResults } = require("../utils/tasks");
 const {
@@ -271,7 +273,7 @@ describe("calibration upload helpers", () => {
   });
 });
 
-describe("calibration downloads", () => {
+describe("calibration browsing and downloads", () => {
   beforeEach(() => {
     getSuccessfulUnitTaskResults.mockReturnValue({ xr1: {} });
   });
@@ -279,6 +281,34 @@ describe("calibration downloads", () => {
   afterEach(() => {
     jest.restoreAllMocks();
     jest.resetAllMocks();
+  });
+
+  test("hides removed pumps while keeping a shared legacy device available on another unit", async () => {
+    const user = userEvent.setup();
+    const removed = {pioreactor_unit: "xr1", device_removed: true, device_label: "feed (removed pump)", calibration_name: "old"};
+    getSuccessfulUnitTaskResults.mockReturnValue({
+      xr1: {media_pump: [removed], pump_123: [{...removed, device_label: "water (removed pump)"}]},
+      xr2: {media_pump: [{pioreactor_unit: "xr2", device_label: "media (pump)", calibration_name: "current"}]},
+    });
+    fetchTaskResult.mockResolvedValue({status: "succeeded"});
+    global.fetch = jest.fn(async () => ({ok: true, json: async () => []}));
+    render(
+      <MemoryRouter initialEntries={["/calibrations"]}>
+        <Routes>
+          <Route path="/calibrations/:pioreactorUnit?/:device?" element={<Calibrations />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText("current")).toBeInTheDocument();
+    await user.click(screen.getByRole("combobox", {name: /Device/}));
+    expect(screen.getByRole("option", {name: "media (pump)"})).toBeInTheDocument();
+    expect(screen.queryByRole("option", {name: /removed pump/})).toBeNull();
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("combobox", {name: /Pioreactor/}));
+    await user.click(screen.getByRole("option", {name: "xr1"}));
+    expect(screen.queryByText("current")).toBeNull();
+    expect(screen.queryByText("old")).toBeNull();
+    expect(screen.getByRole("combobox", {name: /Device/})).not.toHaveTextContent(/pump/);
   });
 
   test("shows pending and failure feedback while downloading all calibrations", async () => {

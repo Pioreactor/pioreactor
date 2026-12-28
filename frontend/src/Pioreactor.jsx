@@ -1,3 +1,4 @@
+import PumpHardwareDialog from "./components/PumpHardwareDialog";
 import InstalledPumpControls from "./components/InstalledPumpControls";
 import usePumps from "./hooks/usePumps";
 import { isSelfTestRunningState, SelfTestResultIcon, selfTestSecondary } from "./components/SelfTestResult";
@@ -264,7 +265,7 @@ function PioreactorHeader({unit, assignedExperiment, isActive, selectExperiment,
 
 function SettingsActionsDialog(props) {
   const [open, setOpen] = useState(false);
-  const {dosingPumps: installedPumps, error: pumpError} = usePumps(open ? props.unit : null);
+  const {dosingPumps: installedPumps, error: pumpError, refresh: refreshPumps} = usePumps(open ? props.unit : null);
   const [snackbarOpen, setSnackbarOpen] = useState(false);
   const [snackbarMessage, setSnackbarMessage] = useState("");
   const [tabValue, setTabValue] = useState(0);
@@ -954,7 +955,8 @@ function SettingsActionsDialog(props) {
         </TabPanel>
 
         <TabPanel value={tabValue} index={2}>
-          <InstalledPumpControls pumps={installedPumps} error={pumpError} unit={props.unit} jobs={props.jobs} experiment={props.experiment}
+          <InstalledPumpControls label={props.label} refreshPumps={refreshPumps} onPumpsChanged={props.onPumpsChanged}
+            pumps={installedPumps} error={pumpError} unit={props.unit} jobs={props.jobs} experiment={props.experiment}
             currentVolumeMl={dosingLiquidVolume} thresholdMl={props.modelDetails.reactor_max_fill_volume_ml} />
         </TabPanel>
 
@@ -1089,7 +1091,7 @@ function SettingsActionsDialog(props) {
 }
 
 
-function UnitCard({unit, experiment, config, isAssignedToExperiment, isActive, modelDetails, bioreactorValues, setBioreactorValues}){
+function UnitCard({unit, experiment, config, isAssignedToExperiment, isActive, modelDetails, bioreactorValues, setBioreactorValues, onPumpsChanged}){
   const [relabelMap, setRelabelMap] = useState({})
   useEffect(() => {
 
@@ -1102,6 +1104,7 @@ function UnitCard({unit, experiment, config, isAssignedToExperiment, isActive, m
     <React.Fragment>
       <div>
          <PioreactorCard
+           onPumpsChanged={onPumpsChanged}
            modelDetails={modelDetails}
            isUnitActive={isAssignedToExperiment && isActive}
            unit={unit}
@@ -1139,7 +1142,7 @@ function FlashLEDButton(props){
 )}
 
 
-function PioreactorCard({ unit, modelDetails, isUnitActive, experiment, config, initialLabel, bioreactorValues, setBioreactorValues }){
+function PioreactorCard({ unit, modelDetails, isUnitActive, experiment, config, initialLabel, bioreactorValues, setBioreactorValues, onPumpsChanged }){
   const [jobDescriptorsStatus, setJobDescriptorsStatus] = useState("loading")
   const [jobDescriptorsErrorText, setJobDescriptorsErrorText] = useState("Job controls unavailable.")
   const [label, setLabel] = useState(initialLabel || "")
@@ -1638,6 +1641,7 @@ function PioreactorCard({ unit, modelDetails, isUnitActive, experiment, config, 
               justifyContent: "flex-end",
               flexDirection: "row",
               flexWrap: "wrap",
+              "& .MuiButton-root": { px: { xs: 0.5, sm: 1 } },
             }}
             >
               <div>
@@ -1662,7 +1666,9 @@ function PioreactorCard({ unit, modelDetails, isUnitActive, experiment, config, 
                   disabled={!isUnitActive}
                 />
               </div>
+              <PumpHardwareDialog unit={unit} label={label} onPumpsChanged={onPumpsChanged} />
               <SettingsActionsDialog
+                onPumpsChanged={onPumpsChanged}
                 config={config}
                 client={client}
                 unit={unit}
@@ -2060,6 +2066,7 @@ function Pioreactor({title}) {
 
   const {pioreactorUnit} = useParams();
   const unit = pioreactorUnit
+  const {data: inventory, refresh: refreshPumps} = usePumps(unit);
   const [assignedExperiment, setAssignedExperiment] = useState(null)
   const [assignmentLoaded, setAssignmentLoaded] = useState(false)
   const [assignmentVersion, setAssignmentVersion] = useState(0)
@@ -2168,6 +2175,7 @@ function Pioreactor({title}) {
               xs: 12
             }}>
             <UnitCard
+              onPumpsChanged={refreshPumps}
               modelDetails={modelDetails}
               isActive={isActive}
               isAssignedToExperiment={experimentMetadata.experiment === assignedExperiment}
@@ -2188,6 +2196,7 @@ function Pioreactor({title}) {
             sx={{ "& svg[aria-label='Bioreactor diagram']": { maxHeight: { xs: 380, lg: "none" } } }}>
             <BioreactorDiagramPanel
               unit={unit}
+              pumps={inventory?.pumps}
               experiment={experimentMetadata.experiment}
               config={unitConfig}
               modelDetails={modelDetails}

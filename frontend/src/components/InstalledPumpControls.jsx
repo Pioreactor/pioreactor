@@ -1,13 +1,15 @@
 import { Alert, Box, Divider, Typography } from "@mui/material";
-import { Link } from "react-router";
-import { inventoryPath } from "../utils/url";
+import PumpHardwareDialog from "./PumpHardwareDialog";
 import LoadingState from "./LoadingState";
 import ActionDosingForm from "./ActionDosingForm";
 
 export default function InstalledPumpControls({
   pumps,
+  refreshPumps,
+  onPumpsChanged,
   error,
   unit,
+  label,
   experiment,
   jobs,
   currentVolumeMl,
@@ -19,7 +21,7 @@ export default function InstalledPumpControls({
     return (
       <Alert severity="info">
         No dosing pumps installed.{" "}
-        <Link to={inventoryPath(unit) + "#hardware-card"}>Add a pump in Inventory</Link>
+        <PumpHardwareDialog inline unit={unit} label={label} onPumpsChanged={onPumpsChanged} onClose={refreshPumps} />
       </Alert>
     );
   }
@@ -33,7 +35,7 @@ export default function InstalledPumpControls({
       )}
       {pumps.map((p) => {
         const action =
-          { media: "add_media", alt_media: "add_alt_media", waste: "remove_waste" }[p.role] ?? "pump";
+          { media: "add_media", alt_media: "add_alt_media", waste: "remove_waste" }[p.role] ?? `pump:${p.name}`;
         return (
           <Box key={p.id} sx={{ my: 2 }}>
             <Typography>{p.name}</Typography>

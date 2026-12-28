@@ -83,12 +83,23 @@ def dosing_pumps() -> list[Pump]:
 
 def device_label(device: str, *, cli: bool = False) -> str:
     """Return a unit-local display label without exposing a pump storage key."""
+    return calibration_device_info(device, cli=cli)[0]
+
+
+def calibration_device_info(device: str, *, cli: bool = False) -> tuple[str, bool]:
+    """Return the calibration label and whether its pump has been removed."""
     if device not in ("media_pump", "alt_media_pump", "waste_pump") and not device.startswith("pump_"):
-        return device
-    for pump in dosing_pumps():
-        if pump.id == device:
-            return pump.selector if cli else pump.device_label
-    return "Removed pump" if re.fullmatch(r"pump_[0-9a-f]{32}", device) else device
+        return device, False
+    with local_persistent_storage("pumps") as storage:
+        for pump in _read(storage):
+            if isinstance(pump, Pump) and pump.id == device:
+                return (pump.selector if cli else pump.device_label), False
+        name = storage.get(f"removed:{device}")
+    if name:
+        return f"{name} (removed pump)", True
+    if re.fullmatch(r"pump_[0-9a-f]{32}", device):
+        return "Removed pump", True
+    return device, False
 
 
 def for_device(pumps: list[Pump], device: str) -> Pump | None:
@@ -130,6 +141,21 @@ def available_ports(pwm: dict[str, str]) -> list[str]:
     )
 
 
+def has_usable_calibration(pump: Pump) -> bool:
+    from pioreactor.calibrations import load_active_calibration
+    from pioreactor.structs import SimplePeristalticPumpCalibration
+
+    try:
+        active = load_active_calibration(pump.id)
+    except (OSError, ValueError):
+        # An unreadable calibration must not block inventory or migration.
+        return False
+    return (
+        isinstance(active, SimplePeristalticPumpCalibration)
+        and active.calibration_name != "__default_pump_calibration"
+    )
+
+
 def inventory() -> dict:
     from pioreactor.version import get_hardware_version
 
@@ -137,8 +163,14 @@ def inventory() -> dict:
     pwm = read_pwm()
     hat = get_hardware_version()
     ports = [port for port in available_ports(pwm) if all(p.port != port for p in pumps)]
+    entries = []
+    for pump in pumps:
+        entry = msgspec.to_builtins(pump) | {"name": pump.name}
+        if isinstance(pump, Pump):
+            entry["has_active_calibration"] = has_usable_calibration(pump)
+        entries.append(entry)
     return dict(
-        pumps=[msgspec.to_builtins(p) | {"name": p.name} for p in pumps],
+        pumps=entries,
         ports=ports,
         hat=".".join(map(str, hat[:2])) if hat else None,
     )
@@ -164,11 +196,20 @@ def change_installation(
     if action not in ("add", "edit", "remove"):
         raise ValueError("Unknown pump operation.")
     current = next((p for p in pumps if p.id == pump_id), None)
+    # Editing a pump onto another pump's port swaps the two, so each keeps its identity and calibration.
+    displaced = next(
+        (p for p in pumps if action == "edit" and p is not current and p.port == values.get("port")), None
+    )
     aeration = isinstance(current, AerationPump) if current else values.get("model") == AERATION_MODEL
-    if aeration and any(is_pio_job_running(["air_bubbler", "air_bubbler_continuous"])):
+    if (aeration or isinstance(displaced, AerationPump)) and any(
+        is_pio_job_running(["air_bubbler", "air_bubbler_continuous"])
+    ):
         raise ValueError("Stop aeration before changing the aeration pump.")
-    if not aeration and any(
-        is_pio_job_running(["dosing_automation", "add_media", "add_alt_media", "remove_waste", "pump"])
+    independent_jobs = [p.selector for p in pumps if isinstance(p, Pump) and p.role is None]
+    if (not aeration or isinstance(displaced, Pump)) and any(
+        is_pio_job_running(
+            ["dosing_automation", "add_media", "add_alt_media", "remove_waste", "pump", *independent_jobs]
+        )
     ):
         raise ValueError("Stop dosing and pump jobs before changing pumps.")
     if action == "add":
@@ -197,7 +238,13 @@ def change_installation(
         and any(isinstance(p, Pump) and p.role == candidate.role for p in others)
     ):
         raise ValueError("This role is already in use.")
-    if candidate.port not in ports or any(p.port == candidate.port for p in others):
+    if current and displaced:
+        others = [msgspec.structs.replace(p, port=current.port) if p is displaced else p for p in others]
+    if (
+        candidate.port not in ports
+        or (current and displaced and current.port not in ports)
+        or any(p.port == candidate.port for p in others)
+    ):
         raise ValueError("This PWM port is unavailable.")
     return sorted([*others, candidate], key=lambda p: p.port)
 
@@ -206,8 +253,13 @@ def update_registry(action: str, pump_id: str = "", values: dict | None = None) 
     pwm = read_pwm()
     ports = available_ports(pwm) if action in ("add", "edit") else []
     with local_persistent_storage("pumps") as storage, storage.transaction():
-        pumps = change_installation(_read(storage), ports, action, pump_id, values or {})
-        if action != "remove":
+        previous = _read(storage)
+        pumps = change_installation(previous, ports, action, pump_id, values or {})
+        if action == "remove":
+            removed = next(p for p in previous if p.id == pump_id)
+            if isinstance(removed, Pump):
+                storage[f"removed:{pump_id}"] = removed.name
+        else:
             validate_ports(pwm, pumps)
         storage["installed"] = msgspec.json.encode(pumps)
 

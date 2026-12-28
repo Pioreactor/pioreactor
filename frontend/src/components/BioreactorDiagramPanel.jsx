@@ -2,7 +2,6 @@ import { useCallback, useEffect } from "react";
 import Box from "@mui/material/Box";
 import Typography from "@mui/material/Typography";
 
-import usePumps from "../hooks/usePumps";
 import { useMQTT } from "../providers/MQTTContext";
 import {
   getBioreactorConfirmedValue,
@@ -15,6 +14,7 @@ const DIAGRAM_BIOREACTOR_KEYS = ["current_volume_ml", "efflux_tube_volume_ml"];
 
 export default function BioreactorDiagramPanel({
   unit,
+  pumps,
   experiment,
   config,
   modelDetails,
@@ -28,8 +28,6 @@ export default function BioreactorDiagramPanel({
     modelDetails.model_name?.startsWith("pioreactor_20ml")
       || modelDetails.model_name?.startsWith("pioreactor_40ml")
   );
-
-  const { data: inventory } = usePumps(hasDiagram ? unit : null);
 
   const onBioreactorMessage = useCallback((topic, message) => {
     if (!topic || !message) {
@@ -78,7 +76,7 @@ export default function BioreactorDiagramPanel({
       experiment={experiment}
       unit={unit}
       config={config}
-      pumps={inventory?.pumps}
+      pumps={pumps}
       size={modelDetails.reactor_capacity_ml}
       liquidVolume={getBioreactorConfirmedValue(bioreactorValues, config, "current_volume_ml")}
       maxVolume={getBioreactorConfirmedValue(bioreactorValues, config, "efflux_tube_volume_ml")}

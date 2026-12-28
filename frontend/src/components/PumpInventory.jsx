@@ -16,7 +16,7 @@ import {
 } from "@mui/material";
 import ExpandMore from "@mui/icons-material/ExpandMore";
 import Add from "@mui/icons-material/Add";
-import WaterDropOutlined from "@mui/icons-material/WaterDropOutlined";
+import { aerationPump, generic, modelFor, peristaltic, pumpImage } from "./pumpModels";
 import CheckCircle from "@mui/icons-material/CheckCircle";
 import { useConfirm } from "material-ui-confirm";
 import { textIcon } from "../theme";
@@ -36,13 +36,6 @@ const labels = {
   outflow: "Outflow",
   untracked: "Untracked",
 };
-const peristaltic = { name: "Peristaltic", src: "/static/svgs/peristaltic-v1.0.svg" };
-const aerationPump = { name: "Aeration", src: "/static/svgs/aeration-kit.svg" };
-const generic = { name: "Generic PWM pump", id: "generic-pwm" };
-function modelFor(pump) {
-  if (isAerationPump(pump)) return aerationPump;
-  return pump.model === generic.id ? generic : peristaltic;
-}
 const toPumpName = (text) => text.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_/, "");
 const noRole = "Not assigned";
 const roles = { Inflow: ["Media", "Alternate media"], Outflow: ["Waste"], Untracked: [] };
@@ -55,24 +48,7 @@ function pumpNameError(name, others) {
   }
   return "";
 }
-function image(model, width, height) {
-  if (model === generic) {
-    return (
-      <Box sx={{ width, height, display: "grid", placeItems: "center" }}>
-        <WaterDropOutlined color="action" fontSize="large" />
-      </Box>
-    );
-  }
-  return (
-    <Box
-      component="img"
-      src={model.src}
-      alt=""
-      sx={{ width, height, objectFit: "contain", maxWidth: "100%", flexShrink: 0 }}
-    />
-  );
-}
-function Choice({ label, value, options, onChange, helperText, disabled }) {
+function Choice({ label, value, options, optionLabel = (x) => x, onChange, helperText, disabled }) {
   return (
     <TextField
       select
@@ -85,7 +61,7 @@ function Choice({ label, value, options, onChange, helperText, disabled }) {
     >
       {options.map((x) => (
         <MenuItem key={x} value={x}>
-          {x}
+          {optionLabel(x)}
         </MenuItem>
       ))}
     </TextField>
@@ -153,7 +129,7 @@ function Editor({ unit, pumps, current, close, save, saving, error }) {
               {selected && !compact && (
                 <CheckCircle fontSize="small" color="primary" sx={{ position: "absolute", top: 8, right: 8 }} />
               )}
-              {!compact && image(m, { xs: "90%", sm: 130 }, { xs: 86, sm: 130 })}
+              {!compact && pumpImage(m, { xs: "90%", sm: 130 }, { xs: 86, sm: 130 })}
               <Box component="span" sx={{ minWidth: 0 }}>
                 <Typography component="span" variant={compact ? "body2" : "body1"} sx={{ display: "block", fontWeight: 500 }}>
                   {m.name}
@@ -170,11 +146,26 @@ function Editor({ unit, pumps, current, close, save, saving, error }) {
       </Box>
     );
   }
+  const pumpOnPort = (x) => others.find((p) => p.port === x);
+  const swapped = pumpOnPort(port);
+  const swapNote = swapped && `${swapped.name} will move to port ${current.port}. Check that the wiring matches.`;
   const portPicker = illustrated ? (
-    <PwmPortPicker value={port} freePorts={ports} otherPumps={others} onChange={setPort} />
+    <Box>
+      <PwmPortPicker value={port} currentPort={current?.port} freePorts={ports} otherPumps={others} onChange={setPort} />
+      <Typography role="status" variant="body2" sx={{ mt: swapNote ? 1 : 0 }}>
+        {swapNote}
+      </Typography>
+    </Box>
   ) : (
     <Box sx={{ minWidth: 140 }}>
-      <Choice label="PWM port" value={port} options={ports} onChange={setPort} />
+      <Choice
+        label="PWM port"
+        value={port}
+        options={current ? [...ports, ...others.map((p) => p.port)].sort() : ports}
+        optionLabel={(x) => (pumpOnPort(x) ? `${x} (swap with ${pumpOnPort(x).name})` : x)}
+        onChange={setPort}
+        helperText={swapNote}
+      />
     </Box>
   );
   return (
@@ -248,7 +239,7 @@ function Editor({ unit, pumps, current, close, save, saving, error }) {
               }}
             >
               <Stack direction="row" sx={{ alignItems: "center" }} spacing={1.5}>
-                {image(model, 84, 62)}
+                {pumpImage(model, 84, 62)}
                 <Typography sx={{ flex: 1, fontWeight: 500 }}>
                   {model.name}
                 </Typography>
@@ -346,8 +337,8 @@ function Editor({ unit, pumps, current, close, save, saving, error }) {
     </Dialog>
   );
 }
-export default function PumpInventory({ unit }) {
-  const { data, error, changePump } = usePumps(unit);
+export default function PumpInventory({ unit, inDialog = false, onPumpsChanged }) {
+  const { data, error, changePump, refresh } = usePumps(unit);
   const [editing, setEditing] = useState(null);
   const [protocol, setProtocol] = useState(null);
   const [saving, setSaving] = useState(false);
@@ -361,10 +352,10 @@ export default function PumpInventory({ unit }) {
     setEditing(pump);
   }
   async function save(action, pump, values) {
-    if (action === "remove") {
+    if (action === "remove" && pump.has_active_calibration) {
       const { confirmed } = await confirm({
         title: `Remove ${pump.name}?`,
-        description: isAerationPump(pump) ? "The PWM port will be freed." : "The PWM port will be freed. Calibration history will remain available.",
+        description: `This will free PWM port ${pump.port} and deactivate the pump's calibration. Reinstalling the pump will require recalibration.`,
         confirmationText: "Remove pump",
         confirmationButtonProps: { color: "primary", variant: "contained" },
         cancellationButtonProps: { color: "secondary" },
@@ -375,6 +366,7 @@ export default function PumpInventory({ unit }) {
     setSaving(true);
     try {
       await changePump({ action, pump_id: pump?.id ?? "", values: values ?? {} });
+      onPumpsChanged?.(action);
       setEditing(null);
     } catch (e) {
       setMessage(e.message);
@@ -382,17 +374,22 @@ export default function PumpInventory({ unit }) {
       setSaving(false);
     }
   }
+  const addPump = (
+    <Button disabled={saving || !ports.length} onClick={() => edit({})}>
+      <Add fontSize="small" sx={textIcon} />
+      Add pump
+    </Button>
+  );
   return (
     <>
-      <Stack direction="row" sx={{ alignItems: "center", justifyContent: "space-between", py: 1 }}>
-        <Typography component="h3" variant="subtitle1" sx={{ fontWeight: 500 }}>
-          Pumps
-        </Typography>
-        <Button disabled={saving || !ports.length} onClick={() => edit({})}>
-          <Add fontSize="small" sx={textIcon} />
-          Add pump
-        </Button>
-      </Stack>
+      {!inDialog && (
+        <Stack direction="row" sx={{ alignItems: "center", justifyContent: "space-between", py: 1 }}>
+          <Typography component="h3" variant="subtitle1" sx={{ fontWeight: 500 }}>
+            Pumps
+          </Typography>
+          {addPump}
+        </Stack>
+      )}
       {message && !editing && <Alert severity="error">{message}</Alert>}
       {!pumps.length && <EmptyState>No pumps installed.</EmptyState>}
       {pumps.map((p, index) => (
@@ -408,7 +405,7 @@ export default function PumpInventory({ unit }) {
               },
             }}
           >
-            {image(modelFor(p), 64, 54)}
+            {pumpImage(modelFor(p), 64, 54)}
             <Box sx={{ minWidth: 0, overflowWrap: "anywhere" }}>
               <Typography sx={{ fontWeight: 500 }}>{p.name}</Typography>
               <Typography variant="body2" color="text.secondary">
@@ -427,7 +424,7 @@ export default function PumpInventory({ unit }) {
                     })
                   }
                 >
-                  Calibrate
+                  {p.has_active_calibration ? "Recalibrate" : "Calibrate"}
                 </Button>
               )}
               <Button disabled={saving} onClick={() => edit(p)}>
@@ -441,6 +438,7 @@ export default function PumpInventory({ unit }) {
         </Box>
       ))}
       <Divider />
+      {inDialog && <Box sx={{ textAlign: "right", pt: 1 }}>{addPump}</Box>}
       {editing && (
         <Editor
           unit={{ id: unit, ...data }}
@@ -453,7 +451,7 @@ export default function PumpInventory({ unit }) {
         />
       )}
       {protocol && (
-        <CalibrationSessionDialog open unit={unit} protocol={protocol} onClose={() => setProtocol(null)} />
+        <CalibrationSessionDialog open unit={unit} protocol={protocol} onComplete={refresh} onClose={() => setProtocol(null)} />
       )}
     </>
   );

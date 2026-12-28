@@ -403,11 +403,11 @@ function CalibrationCard(){
 function CalibrationData({ loading, rawData }) {
   const { pioreactorUnit, device } = useParams();
 
-  const [devices, setDevices] = useState([]);
-  const [workers, setWorkers] = useState([]);
-  const [calibrationDataByDevice, setCalibrationDataByDevice] = useState({});
-  const [selectedDevice, setSelectedDevice] = useState(device || '');
-  const [selectedUnit, setSelectedUnit] = useState(pioreactorUnit || '$broadcast');
+  const isDataComplete = rawData?.status === 'succeeded';
+  const allMachines = React.useMemo(() => isDataComplete ? getSuccessfulUnitTaskResults(rawData) : {}, [isDataComplete, rawData]);
+  const workers = sortNatural(Object.keys(allMachines));
+  const selectedUnit = workers.length === 1 && (!pioreactorUnit || pioreactorUnit === '$broadcast')
+    ? workers[0] : pioreactorUnit || '$broadcast';
   const [onlyActive, setOnlyActive] = useState(false);
   const [highlightedModel, setHighlightedModel] = useState({pioreactorUnit: null, calibrationName: null});
   const [hiddenCalibrationKeys, setHiddenCalibrationKeys] = useState({});
@@ -415,63 +415,34 @@ function CalibrationData({ loading, rawData }) {
     () => new ColorCycler(colors),
     []
   );
-  const hasMultipleWorkers = workers.length > 1;
+
   const getCalibrationKey = React.useCallback((unit, calibrationName) => `${unit}::${calibrationName}`, []);
   const navigate = useNavigate()
 
-  useEffect(() => {
-    if (!rawData || rawData.status !== 'succeeded') {
-      return;
+  const calibrationDataByDevice = React.useMemo(() => {
+    const byDevice = {};
+    for (const [unit, machine] of Object.entries(allMachines)) {
+      if (selectedUnit !== '$broadcast' && selectedUnit !== unit) continue;
+      for (const [key, rows] of Object.entries(machine ?? {})) {
+        if (!Array.isArray(rows)) continue;
+        // Historical device links still work, but removed pumps are never picker options.
+        if (rows[0]?.device_removed && !(unit === pioreactorUnit && key === device)) continue;
+        (byDevice[key] ??= []).push(...rows);
+      }
     }
-
-    const allMachines = getSuccessfulUnitTaskResults(rawData); // e.g. { worker: {...}, leader: {...}, ... }
-
-    // temporary structures
-    const deviceSet = new Set();
-    const deviceMap = {}; // deviceName -> array of calibrations
-
-    setWorkers(sortNatural(Object.keys(allMachines)))
-    //    Keys like media_pump, waste_pump, od, stirring, alt_media_pump, etc.
-    Object.values(allMachines).forEach((machine) => {
-      // machine is an object like:
-      // { media_pump: [ ... ], od: [ ... ], stirring: [ ... ] }
-
-      Object.entries(machine ?? {}).forEach(([deviceName, calibrations]) => {
-        // If calibrations is not an array, skip
-        if (!Array.isArray(calibrations)) return;
-
-        deviceSet.add(deviceName);
-
-        // Keep building up the calibration data in deviceMap
-        if (!deviceMap[deviceName]) {
-          deviceMap[deviceName] = [];
-        }
-        deviceMap[deviceName].push(...calibrations);
-      });
-    });
-
-    const deviceArray = Array.from(deviceSet).sort(); // sort for consistent dropdown order
-
-    setDevices(deviceArray);
-    setCalibrationDataByDevice(deviceMap);
-
-    setSelectedDevice((currentSelectedDevice) => currentSelectedDevice || deviceArray[0] || '');
-  }, [rawData]);
-
-  useEffect(() => {
-    if (!hasMultipleWorkers && selectedUnit === '$broadcast' && workers.length === 1) {
-      setSelectedUnit(workers[0]);
-    }
-  }, [hasMultipleWorkers, selectedUnit, workers]);
+    return byDevice;
+  }, [allMachines, selectedUnit, pioreactorUnit, device]);
+  const devices = Object.keys(calibrationDataByDevice).filter(key => !calibrationDataByDevice[key][0]?.device_removed).sort();
+  const selectedDevice = device && Object.hasOwn(calibrationDataByDevice, device) ? device : devices[0] || '';
 
   const handleSelectDeviceChange = (event) => {
-    setSelectedDevice(event.target.value);
     navigate(`/calibrations/${selectedUnit}/${event.target.value}`);
   };
 
   const handleSelectUnitChange = (event) => {
-    setSelectedUnit(event.target.value);
-    navigate(`/calibrations/${event.target.value}/${selectedDevice}`);
+    const unit = event.target.value;
+    const removed = allMachines[unit]?.[selectedDevice]?.[0]?.device_removed;
+    navigate(`/calibrations/${unit}/${removed ? '' : selectedDevice}`);
   };
 
   const handleOnlyActiveChange = (event) => {
@@ -492,37 +463,14 @@ function CalibrationData({ loading, rawData }) {
   }, [getCalibrationKey]);
 
 
-  const deviceLabels = Object.fromEntries(devices.map((key) => {
-    const rows = calibrationDataByDevice[key] ?? [];
-    const row = rows.find((cal) => cal.pioreactor_unit === selectedUnit) ?? rows[0];
-    return [key, row?.device_label ?? key];
-  }));
+  const deviceLabels = Object.fromEntries(Object.entries(calibrationDataByDevice).map(
+    ([key, rows]) => [key, rows[0]?.device_label ?? key]
+  ));
   const selectedLabel = deviceLabels[selectedDevice] ?? "";
-  const isDataComplete = rawData && rawData.status === 'succeeded';
 
   const filteredCalibrations = React.useMemo(() => {
-    if (!isDataComplete) {
-      return [];
-    }
-
-    const calibrationsForDevice = calibrationDataByDevice[selectedDevice] || [];
-    const allUnitsSelected = selectedUnit === '$broadcast';
-
-    return calibrationsForDevice.filter((cal) => {
-      if (allUnitsSelected && onlyActive) {
-        return cal.is_active;
-      }
-      if (allUnitsSelected && !onlyActive) {
-        return true;
-      }
-      if (!allUnitsSelected && onlyActive) {
-        return cal.pioreactor_unit === selectedUnit && cal.is_active;
-      }
-      if (!allUnitsSelected && !onlyActive) {
-        return cal.pioreactor_unit === selectedUnit;
-      }
-      return false;
-    }).sort((a, b) => {
+    const rows = calibrationDataByDevice[selectedDevice] ?? [];
+    return rows.filter(cal => !onlyActive || cal.is_active).sort((a, b) => {
       const aDate = dayjs(a.created_at);
       const bDate = dayjs(b.created_at);
 
@@ -538,7 +486,7 @@ function CalibrationData({ loading, rawData }) {
 
       return a.calibration_name.localeCompare(b.calibration_name);
     });
-  }, [isDataComplete, calibrationDataByDevice, selectedDevice, selectedUnit, onlyActive]);
+  }, [calibrationDataByDevice, selectedDevice, onlyActive]);
 
   const visibleCalibrations = React.useMemo(() => (
     filteredCalibrations.filter((cal) => {
@@ -574,7 +522,7 @@ function CalibrationData({ loading, rawData }) {
         onUnitChange={handleSelectUnitChange}
         devices={devices}
         deviceLabels={deviceLabels}
-        selectedDevice={selectedDevice}
+        selectedDevice={devices.includes(selectedDevice) ? selectedDevice : ''}
         onDeviceChange={handleSelectDeviceChange}
         onlyActive={onlyActive}
         onActiveChange={handleOnlyActiveChange}

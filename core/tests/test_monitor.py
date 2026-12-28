@@ -128,7 +128,6 @@ def test_monitor_set_versions_ignores_unknown_keys_without_mutating_input(monkey
     assert update == {"app": "1.0.1", "timestamp": "2026-01-02T00:00:00Z", "extra": "ignored"}
 
 
-@pytest.mark.slow
 @pytest.mark.skip(
     reason="pio-e3fo: Monitor no longer runs a Zeroconf ServiceBrowser; migrate discovery notification coverage to the current discovery owner."
 )
@@ -155,7 +154,6 @@ def test_monitor_alerts_on_found_worker() -> None:
     r.unregister_service(info)
 
 
-@pytest.mark.slow
 @pytest.mark.skip(
     reason="pio-e3fo: Monitor no longer runs a Zeroconf ServiceBrowser; migrate known-worker filtering coverage to the current discovery owner."
 )

@@ -10,11 +10,16 @@ jest.mock("../providers/MQTTContext", () => ({
   useMQTT: () => mockMQTT,
 }));
 
-jest.mock("material-ui-confirm", () => ({
-  useConfirm: () => jest.fn(() => Promise.resolve({ confirmed: true, reason: "confirm" })),
-}));
+const mockConfirm = jest.fn();
+jest.mock("material-ui-confirm", () => ({useConfirm: () => mockConfirm}));
+beforeEach(() => {
+  mockConfirm.mockReset().mockResolvedValue({confirmed: true, reason: "confirm"});
+});
 
 jest.mock("../components/LogTableByUnit", () => ({unit}) => <div>Logs for {unit}</div>);
+jest.mock("../components/CalibrationSessionDialog", () => ({onComplete, onClose}) => (
+  <button onClick={() => { onComplete(); onClose(); }}>Finish calibration</button>
+));
 
 jest.mock("../utils/download", () => ({downloadBlob: jest.fn()}));
 const {downloadBlob} = require("../utils/download");
@@ -433,6 +438,37 @@ test("limits pump names to 64 characters and allows the _pump suffix", async () 
 
 const feed = {id: "pump_feed", name: "Feed", port: "3", tracking: "inflow", role: "media"};
 
+test.each([
+  {...feed, has_active_calibration: false},
+  {id: "air", name: "Aeration", model: "aeration-pump-v1.0", port: "3"},
+])("removes $name without confirmation when there is no active calibration", async (pump) => {
+  setupWorker(undefined, "1.2", [pump], ["2", "4"]);
+  const remove = await screen.findByRole("button", {name: "Remove"});
+  global.fetch.mockResolvedValueOnce(response({pumps: [], ports: ["2", "3", "4"], hat: "1.2"}));
+  fireEvent.click(remove);
+  await waitFor(() => expect(remove).not.toBeInTheDocument());
+  expect(mockConfirm).not.toHaveBeenCalled();
+});
+
+test("cancelling removal keeps a pump with an active calibration", async () => {
+  setupWorker(undefined, "1.2", [{...feed, has_active_calibration: true}], ["2", "4"]);
+  mockConfirm.mockResolvedValueOnce({confirmed: false});
+  const remove = await screen.findByRole("button", {name: "Remove"});
+  await act(async () => { fireEvent.click(remove); });
+  expect(mockConfirm).toHaveBeenCalledWith(expect.objectContaining({title: "Remove Feed?"}));
+  expect(global.fetch).not.toHaveBeenCalledWith("/api/workers/worker1/pumps", expect.objectContaining({method: "POST"}));
+});
+
+test("refreshes the calibration action when a pump calibration finishes", async () => {
+  setupWorker(undefined, "1.2", [feed], ["2", "4"]);
+  fireEvent.click(await screen.findByRole("button", {name: "Calibrate"}));
+  global.fetch.mockResolvedValueOnce(response({
+    pumps: [{...feed, has_active_calibration: true}], ports: ["2", "4"], hat: "1.2",
+  }));
+  fireEvent.click(screen.getByRole("button", {name: "Finish calibration"}));
+  expect(await screen.findByRole("button", {name: "Recalibrate"})).toBeEnabled();
+});
+
 test.each(["1.0", "1.1", "1.2"])("picks a PWM port from the HAT v%s drawing or its list", async (hat) => {
   setupWorker(undefined, hat, [feed], ["2"]);
   fireEvent.click(await screen.findByRole("button", {name: "Add pump"}));
@@ -486,4 +522,23 @@ test("adds and edits an aeration pump with only its PWM port", async () => {
   fireEvent.click(screen.getByRole("button", {name: "Cancel"}));
   fireEvent.click(screen.getByRole("button", {name: "Add pump"}));
   expect(screen.getByRole("button", {name: /Aeration Already installed/})).toBeDisabled();
+});
+
+test.each(["1.2", "1.5"])("swaps ports with another pump on HAT v%s when every port is used", async (hat) => {
+  const pumps = [feed, {id: "pump_waste", name: "drain", port: "2", tracking: "outflow", role: "waste"}];
+  setupWorker(undefined, hat, pumps, []);
+  fireEvent.click((await screen.findAllByRole("button", {name: "Edit"}))[0]);
+  if (hat === "1.2") {
+    fireEvent.click(screen.getByRole("radio", {name: "Port 2 Swap with drain"}));
+  } else {
+    fireEvent.mouseDown(screen.getByRole("combobox", {name: "PWM port"}));
+    fireEvent.click(screen.getByRole("option", {name: "2 (swap with drain)"}));
+  }
+  expect(screen.getByText("drain will move to port 3. Check that the wiring matches.")).toBeInTheDocument();
+  global.fetch.mockResolvedValueOnce(response({pumps: [{...feed, port: "2"}, {...pumps[1], port: "3"}], ports: [], hat}));
+  fireEvent.click(screen.getByRole("button", {name: "Save changes"}));
+  expect(await screen.findByText("Peristaltic · PWM port 2")).toBeInTheDocument();
+  expect(global.fetch).toHaveBeenCalledWith("/api/workers/worker1/pumps", expect.objectContaining({
+    body: JSON.stringify({action: "edit", pump_id: "pump_feed", values: {port: "2", name: "Feed", tracking: "inflow", role: "media"}}),
+  }));
 });

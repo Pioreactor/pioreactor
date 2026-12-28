@@ -941,7 +941,6 @@ def test_sin_regression_all_negative() -> None:
     assert AIC == -float("inf")
 
 
-@pytest.mark.slow
 def test_simple_API() -> None:
     with start_od_reading(
         make_channels("90", "REF"), interval=None, fake_data=True, calibration=False
@@ -992,7 +991,6 @@ def test_add_pre_read_callback() -> None:
     ODReader._pre_read.clear()
 
 
-@pytest.mark.slow
 def test_add_post_read_callback(monkeypatch: pytest.MonkeyPatch) -> None:
     def cb(self: ODReader, batched_readings: structs.ODReadings, *args: object) -> None:
         self.logger.critical(f"{batched_readings=}")
@@ -1964,7 +1962,6 @@ def test_dark_offset_turns_off_all_leds(mocker) -> None:
     assert led_states_seen[0] == {channel: pytest.approx(0.0) for channel in ALL_LED_CHANNELS}
 
 
-@pytest.mark.slow
 @pytest.mark.timeout(10)
 def test_ODReader_with_multiple_angles_and_a_ref() -> None:
     """
@@ -2455,7 +2452,6 @@ def test_invalid_interval_preserves_running_reader(monkeypatch: pytest.MonkeyPat
         assert sampled.wait(1.0)
 
 
-@pytest.mark.slow
 def test_setting_interval_while_sleeping_preserves_pause(monkeypatch: pytest.MonkeyPatch) -> None:
     with start_od_reading(
         make_channels("90", "REF"), interval=None, fake_data=True, calibration=False, estimator=False
@@ -2474,7 +2470,6 @@ def test_setting_interval_while_sleeping_preserves_pause(monkeypatch: pytest.Mon
         assert sampled.wait(1.0)
 
 
-@pytest.mark.slow
 @pytest.mark.timeout(10)
 def test_setting_interval_after_starting() -> None:
     initial_interval = 0.2

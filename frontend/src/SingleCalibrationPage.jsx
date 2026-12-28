@@ -146,6 +146,7 @@ function calibrationToYaml(calibration, pioreactorUnit, calibrationName) {
   };
   delete yamlObj["is_active"];
   delete yamlObj["device_label"];
+  delete yamlObj["device_removed"];
 
   return yaml.dump(yamlObj, { schema: yaml.JSON_SCHEMA }).replace(/^(\s*)'y':/gm, '$1y:');
 }

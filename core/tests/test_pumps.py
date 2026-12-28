@@ -2,6 +2,7 @@
 import json
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from datetime import timezone
 from typing import Any
@@ -10,11 +11,13 @@ from typing import cast
 
 import pytest
 from pioreactor import bioreactor
+from pioreactor import pump_registry
 from pioreactor import structs
 from pioreactor.actions.pump import add_alt_media
 from pioreactor.actions.pump import add_media
 from pioreactor.actions.pump import PWMPump
 from pioreactor.actions.pump import remove_waste
+from pioreactor.actions.pump import run_pump
 from pioreactor.exc import CalibrationError
 from pioreactor.pubsub import create_client
 from pioreactor.pubsub import publish
@@ -32,6 +35,7 @@ from tests.utils import dosing_events_to_bioreactor_projector
 from tests.utils import FakeMQTTClient
 from tests.utils import installed_pump_pin
 from tests.utils import wait_for
+from tests.utils import wait_for_broker
 
 pytestmark = pytest.mark.usefixtures("installed_pumps")
 
@@ -243,6 +247,34 @@ def test_pump_io_cant_combine_continuous_mode_with_duration_or_ml() -> None:
         add_media(ml=1, continuously=True, unit=unit, experiment=exp)
     with pytest.raises(ValueError):
         remove_waste(duration=1, continuously=True, unit=unit, experiment=exp)
+
+
+def test_stopping_one_independent_pump_leaves_the_other_running() -> None:
+    experiment = "test_independent_pump_stop"
+    feed_pin = installed_pump_pin("media_pump")
+    harvest_pin = installed_pump_pin("waste_pump")
+    for role, name in (("media", "feed"), ("waste", "harvest")):
+        pump_registry.update_registry("edit", f"{role}_pump", {"name": name, "role": None})
+
+    with ThreadPoolExecutor(max_workers=2) as pool, create_client() as feed, create_client() as harvest:
+        first = pool.submit(run_pump, "feed", duration=5, experiment=experiment, mqtt_client=feed)
+        second = pool.submit(run_pump, "harvest", duration=5, experiment=experiment, mqtt_client=harvest)
+        with local_intermittent_storage("pwm_dc") as cache:
+            assert wait_for(lambda: cache.get(feed_pin, 0) > 0 and cache.get(harvest_pin, 0) > 0, timeout=2.0)
+        assert all(is_pio_job_running(["pump:feed", "pump:harvest"]))
+        wait_for_broker(feed)
+        wait_for_broker(harvest)
+        publish(f"pioreactor/{unit}/{experiment}/pump:feed/$state/set", b"disconnected")
+        first.result(timeout=2)
+        assert not is_pio_job_running("pump:feed")
+        assert is_pio_job_running("pump:harvest")
+        with local_intermittent_storage("pwm_dc") as cache:
+            assert cache.get(feed_pin, 0) == 0
+            assert cache[harvest_pin] > 0
+        with pytest.raises(ValueError, match="Stop dosing"):
+            pump_registry.update_registry("remove", "waste_pump")
+        publish(f"pioreactor/{unit}/{experiment}/pump:harvest/$state/set", b"disconnected")
+        second.result(timeout=2)
 
 
 def test_pump_will_disconnect_via_mqtt() -> None:
@@ -753,7 +785,6 @@ def test_pumps_can_run_in_background() -> None:
             assert cache.get(13, 0) == 0
 
 
-@pytest.mark.slow
 def test_published_mqtt_data_is_the_same_as_requested() -> None:
     exp = "test_published_mqtt_data_is_the_same_as_requested"
 

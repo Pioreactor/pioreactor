@@ -831,6 +831,12 @@ function Accessories({unit}) {
 }
 
 function ModelAndHardwareCard({worker, versions, models, onChange}) {
+  const {hash} = useLocation();
+  const card = React.useRef(null);
+  React.useEffect(() => {
+    if (hash === "#hardware-card") card.current.scrollIntoView();
+  }, [hash]);
+
   const serial = versions.hat_serial === "00000000-0000-0000-0000-000000000000" ? null : versions.hat_serial;
   const hardware = [
     ["HAT version", versions.hat],
@@ -839,7 +845,7 @@ function ModelAndHardwareCard({worker, versions, models, onChange}) {
   ];
 
   return (
-    <Card>
+    <Card id="hardware-card" ref={card} sx={{scrollMarginTop: "112px"}}>
       <CardContent sx={{pb: 0}}>
         <Typography variant="h6" component="h2">Model and hardware</Typography>
         <Divider sx={{my: "5px"}} />

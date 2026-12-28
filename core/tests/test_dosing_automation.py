@@ -266,7 +266,6 @@ def test_silent_automation_updates_cached_readings_without_dosing() -> None:
         assert algo.previous_od == {"2": 0.05}
 
 
-@pytest.mark.slow
 @pytest.mark.usefixtures("fast_dosing_timers")
 def test_turbidostat_doses_when_normalized_od_reaches_or_exceeds_target(
     monkeypatch: pytest.MonkeyPatch,
@@ -994,7 +993,6 @@ def test_turbidostat_allows_target_biomass_changes() -> None:
         assert algo.target_biomass == 2.0
 
 
-@pytest.mark.slow
 @pytest.mark.usefixtures("fast_dosing_timers")
 def test_turbidostat_doses_when_raw_od_reaches_or_exceeds_target(monkeypatch: pytest.MonkeyPatch) -> None:
     experiment = "test_turbidostat_targeting_od"
@@ -1099,7 +1097,6 @@ def test_turbidostat_doses_when_raw_od_reaches_or_exceeds_target(monkeypatch: py
         assert wait_for(lambda: algo.latest_od == {"2": 0.1} and algo.latest_event is None)
 
 
-@pytest.mark.slow
 @pytest.mark.usefixtures("fast_dosing_timers", "fastest_pumps")
 def test_pid_morbidostat_adds_alt_media_when_od_is_near_target_and_growth_rate_is_low() -> None:
     experiment = "test_pid_morbidostat_automation"
@@ -1345,7 +1342,6 @@ def test_missing_first_reading_becomes_error_event(monkeypatch) -> None:
     assert "od_filtered" in result.message
 
 
-@pytest.mark.slow
 @pytest.mark.usefixtures("fast_dosing_timers", "fastest_pumps")
 def test_execute_io_action_preserves_current_volume_for_balanced_transfers() -> None:
     experiment = "test_execute_io_action"
@@ -1367,7 +1363,6 @@ def test_execute_io_action_preserves_current_volume_for_balanced_transfers() -> 
         assert ca.current_volume_ml == 15.0
 
 
-@pytest.mark.slow
 @pytest.mark.usefixtures("fast_dosing_timers")
 def test_execute_io_action_updates_alt_media_fraction_from_dosing_results() -> None:
     experiment = "test_execute_io_action2"
@@ -2285,7 +2280,6 @@ def test_chemostat_duration_change_before_first_run_reschedules_from_now(
         assert len(run_once_calls) == 1
 
 
-@pytest.mark.slow
 @pytest.mark.timeout(15)
 @pytest.mark.usefixtures("fast_dosing_timers")
 def test_chemostat_from_cli() -> None:
@@ -2318,7 +2312,6 @@ def test_chemostat_from_cli() -> None:
     assert run["data"]["exchange_volume_ml"] == 1.5
 
 
-@pytest.mark.slow
 @pytest.mark.usefixtures("fast_dosing_timers")
 def test_chemostat_reuses_persisted_alt_media_fraction_between_runs() -> None:
     experiment = "test_pass_in_alt_media_fraction"
@@ -2398,7 +2391,6 @@ def test_chemostat_from_zero_volume_accumulates_current_volume_from_doses() -> N
             assert wait_for(lambda: close(chemostat.current_volume_ml, 1.0), timeout=5.0)
 
 
-@pytest.mark.slow
 @pytest.mark.usefixtures("fast_dosing_timers")
 def test_execute_io_preserves_alt_media_fraction_across_mixed_media_dilutions() -> None:
     # https://forum.pioreactor.com/t/inconsistent-dosing-behavior-with-multiple-media/37/3
@@ -2462,7 +2454,6 @@ def test_execute_io_preserves_alt_media_fraction_across_mixed_media_dilutions() 
             assert wait_for(lambda: automation_job.alt_media_fraction > 0.5, timeout=5.0)
 
 
-@pytest.mark.slow
 @pytest.mark.usefixtures("fast_dosing_timers")
 def test_public_add_media_does_not_double_count_with_running_dosing_automation() -> None:
     experiment = "test_public_add_media_does_not_double_count_with_running_dosing_automation"
@@ -2587,7 +2578,6 @@ def test_run_logs_timeout_when_called_while_sleeping() -> None:
             assert wait_for(lambda: any("Timed out" in item["message"] for item in bucket), timeout=3.0)
 
 
-@pytest.mark.slow
 def test_chemostat_pauses_when_current_volume_crosses_safety_threshold() -> None:
     experiment = "test_automation_will_pause_itself_if_pumping_goes_above_safety_threshold"
 

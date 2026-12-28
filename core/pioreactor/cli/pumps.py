@@ -22,6 +22,7 @@ def pumps(action: str, pump_name: str | None, **options: str | None) -> None:
     \b
     pio pumps add water --port 2 --tracking inflow
     pio pumps edit water --name feed
+    pio pumps edit feed --port 3  (swaps ports if another pump uses port 3)
     pio pumps remove feed
     pio pumps add --model aeration-pump-v1.0 --port 3
     """

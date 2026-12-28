@@ -16,7 +16,6 @@ import {
 } from "@mui/material";
 import PioreactorIcon from "./PioreactorIcon";
 import { runPioreactorJob } from "../utils/jobs";
-import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 import ReplayIcon from '@mui/icons-material/Replay';
 import Snackbar from './Snackbar';
 import DialogCloseButton from "./DialogCloseButton";
@@ -181,8 +180,8 @@ export default function AdvancedConfigButton({ jobName, displayName, unit, exper
 
   return (
     <>
-      <Button  size="small" variant="text" disabled={disabled} onClick={handleOpen} sx={{  mr: "0px"}}>
-       <ExpandMoreIcon sx={{width: "21px", mb: 0.25, mr: .25}} /> Advanced
+      <Button size="small" variant="text" disabled={disabled} onClick={handleOpen} aria-haspopup="dialog">
+        Advanced
       </Button>
       <AdvancedConfigDialog
         open={open}

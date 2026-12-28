@@ -96,6 +96,19 @@ describe("SingleCalibrationPage task-backed mutations", () => {
     jest.resetAllMocks();
   });
 
+  test("a saved calibration link shows the removed pump's last name", async () => {
+    const payload = calibrationPayload();
+    Object.assign(payload.result["unit-1"].value, {
+      device_label: "wash_water (removed pump)",
+      device_removed: true,
+    });
+    fetchTaskResult.mockResolvedValue(payload);
+    renderSingleCalibrationPage("/calibrations/unit-1/pump_123/water-test");
+    expect(await screen.findByRole("link", {name: "wash_water (removed pump)"})).toHaveAttribute(
+      "href", "/calibrations/unit-1/pump_123",
+    );
+  });
+
   test("waits for the active-calibration task before reporting success", async () => {
     const user = userEvent.setup();
     renderSingleCalibrationPage();

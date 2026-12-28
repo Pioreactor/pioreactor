@@ -56,6 +56,7 @@ def test_registration_and_calibration_identity(client: FlaskClient, model: str) 
     device = registry.installed()[0].id
     assert device not in result.output
     assert decode(result.output)["pumps"][0]["name"] == "feed"
+    assert client.get("/unit_api/pumps").get_json()["pumps"][0]["has_active_calibration"] is False
     assert registry.read_pwm()["2"] == ""
     assert device in get_calibration_protocols()
     if model == "generic-pwm":
@@ -89,6 +90,7 @@ def test_registration_and_calibration_identity(client: FlaskClient, model: str) 
     assert registry.read_pwm()["2"] == ""
     assert registry.read_pwm()["3"] == ""
     assert registry.installed()[0].name == "renamed"
+    assert response.get_json()["pumps"][0]["has_active_calibration"] is True
     check_pump_calibrations_and_pwm_channels_are_configured(("alt_media_pump",))
     assert calibrations.load_active_calibration(device) == calibration
     assert registry.missing_roles(("media", "alt_media")) == ["media"]
@@ -104,6 +106,9 @@ def test_registration_and_calibration_identity(client: FlaskClient, model: str) 
     assert events[-1]["event"] == "add_alt_media"
     assert events[-1]["pump_name"] == "renamed"
     assert events[-1]["pump_model"] == model
+    calibration.remove_as_active_calibration_for_device(device)
+    assert client.get("/unit_api/pumps").get_json()["pumps"][0]["has_active_calibration"] is False
+    calibration.set_as_active_calibration_for_device(device)
     registry.update_registry("remove", device)
     assert calibrations.load_active_calibration(device) is None
     assert calibration.exists_on_disk_for_device(device)
@@ -405,7 +410,12 @@ def test_pump_labels_follow_renames_without_rekeying_calibrations(client: FlaskC
         assert details["device_label"] == "wash_water (pump)"
         assert details["is_active"]
     assert runner.invoke(pumps, ["remove", "wash_water"]).exit_code == 0
-    assert registry.device_label(device) == "Removed pump"
+    assert registry.device_label(device) == "wash_water (removed pump)"
+    with patch.object(unit_api, "CALIBRATION_PATH", calibrations.CALIBRATION_PATH):
+        details = client.get(f"/unit_api/calibrations/{device}/water-test").get_json()
+        assert details["device_label"] == "wash_water (removed pump)"
+        assert details["device_removed"] and not details["is_active"]
+        assert client.get("/unit_api/calibrations").get_json()[device][0]["device_removed"]
 
 
 def test_runtime_and_merged_pwm_follow_registry(
@@ -474,6 +484,8 @@ def test_cli_resolves_current_name_after_renaming_a_migrated_pump(tmp_path: Path
         media = runner.invoke(calibration, ["list", "--device", "pump:media"])
     assert feed.exit_code == 0 and "original" in feed.output
     assert media.exit_code == 0 and "original" not in media.output
+    registry.update_registry("remove", "media_pump")
+    assert registry.calibration_device_info("media_pump") == ("feed (removed pump)", True)
 
 
 def test_calibration_stays_with_its_pump_after_role_reassignment(tmp_path: Path) -> None:
@@ -576,3 +588,44 @@ def test_named_inflow_checks_positional_name_before_dispatch(client: FlaskClient
         assert response.status_code == 400, response.data
         assert "safety threshold" in response.get_json()["error"]
         dispatch.assert_not_called()
+
+
+def test_editing_onto_a_used_port_swaps_pumps_and_keeps_calibrations() -> None:
+    for name, port in (("media", "2"), ("alt_media", "3")):
+        registry.update_registry(
+            "add", values={"name": name, "role": name, "tracking": "inflow", "port": port}
+        )
+    registry.update_registry("add", values={"model": registry.AERATION_MODEL, "port": "4"})
+    ids = {p.name: p.id for p in registry.installed()}
+    calibration = pump.get_default_calibration()
+    calibration.calibration_name = "active"
+    for name in ("media", "alt_media"):
+        calibration.set_as_active_calibration_for_device(ids[name])
+
+    result = CliRunner().invoke(pumps, ["edit", "media", "--port", "3"])
+    assert result.exit_code == 0, result.output
+    assert {p.name: p.port for p in registry.installed()} == {"media": "3", "alt_media": "2", "Aeration": "4"}
+    assert {p.name: p.id for p in registry.installed()} == ids
+    for name in ("media", "alt_media"):
+        assert calibrations.load_active_calibration(ids[name]) == calibration
+
+    # Adding a pump must never displace an installed one.
+    with pytest.raises(ValueError, match="unavailable"):
+        registry.update_registry("add", values={"name": "feed", "tracking": "inflow", "port": "2"})
+
+
+@pytest.mark.parametrize("mover", ["media", "Aeration"])
+@pytest.mark.parametrize("busy_job", ["pump", "air_bubbler"])
+def test_swap_is_refused_while_either_pump_may_be_running(
+    mover: str, busy_job: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry.update_registry(
+        "add", values={"name": "media", "role": "media", "tracking": "inflow", "port": "2"}
+    )
+    registry.update_registry("add", values={"model": registry.AERATION_MODEL, "port": "4"})
+    before = registry.installed()
+    moving = next(p for p in before if p.name == mover)
+    monkeypatch.setattr(registry, "is_pio_job_running", lambda jobs: [job == busy_job for job in jobs])
+    with pytest.raises(ValueError, match="^Stop "):
+        registry.update_registry("edit", moving.id, {"port": "4" if moving.port == "2" else "2"})
+    assert registry.installed() == before

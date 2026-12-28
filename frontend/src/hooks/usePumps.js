@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useReducer, useState } from "react";
 
 export const AERATION_MODEL = "aeration-pump-v1.0";
 export const isAerationPump = (pump) => pump.model === AERATION_MODEL;
@@ -28,6 +28,7 @@ async function requestPumps(unit, change, signal) {
 
 export default function usePumps(unit) {
   const [result, setResult] = useState(null);
+  const [revision, refresh] = useReducer(n => n + 1, 0);
   useEffect(() => {
     if (!unit) return;
     const controller = new AbortController();
@@ -37,12 +38,12 @@ export default function usePumps(unit) {
         if (!controller.signal.aborted) setResult({ unit, error: error.message });
       });
     return () => controller.abort();
-  }, [unit]);
+  }, [unit, revision]);
   async function changePump(change) {
     const data = await requestPumps(unit, change);
     setResult({ unit, data });
   }
   const current = result?.unit === unit ? result : null;
   const dosingPumps = current?.data?.pumps.filter((p) => !isAerationPump(p));
-  return { ...current, dosingPumps, changePump };
+  return { ...current, dosingPumps, changePump, refresh };
 }

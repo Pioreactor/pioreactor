@@ -6,16 +6,15 @@ from iniparse import INIConfig
 from msgspec.json import encode
 from pioreactor import config as cfg
 from pioreactor import exc
-from pioreactor.calibrations import load_active_calibration
 from pioreactor.logging import create_logger
 from pioreactor.pump_registry import AerationPump
 from pioreactor.pump_registry import available_ports
+from pioreactor.pump_registry import has_usable_calibration
 from pioreactor.pump_registry import Installation
 from pioreactor.pump_registry import Pump
 from pioreactor.pump_registry import PUMP_LOADS
 from pioreactor.pump_registry import read_pwm
 from pioreactor.pump_registry import ROLES
-from pioreactor.structs import SimplePeristalticPumpCalibration
 from pioreactor.utils import local_persistent_storage
 from pioreactor.whoami import UNIVERSAL_EXPERIMENT
 
@@ -38,18 +37,6 @@ def legacy_pumps(pwm: dict[str, str]) -> list[Installation]:
     if "air_bubbler" in ports:
         pumps.append(AerationPump(id="air_bubbler", port=ports["air_bubbler"]))
     return sorted(pumps, key=lambda p: p.port)
-
-
-def has_usable_calibration(pump: Pump) -> bool:
-    try:
-        active = load_active_calibration(pump.id)
-    except (OSError, ValueError):
-        # Missing or unreadable. The pump is already imported, so this must not fail the software update.
-        return False
-    return (
-        isinstance(active, SimplePeristalticPumpCalibration)
-        and active.calibration_name != "__default_pump_calibration"
-    )
 
 
 def clear_pump_assignments(path: Path) -> None:

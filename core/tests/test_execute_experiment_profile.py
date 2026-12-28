@@ -1267,7 +1267,6 @@ def test_wrong_syntax_in_if_statement(mock__load_experiment_profile) -> None:
         execute_experiment_profile("profile.yaml", experiment)
 
 
-@pytest.mark.slow
 @patch("pioreactor.actions.leader.experiment_profile._load_experiment_profile")
 def test_repeat_block(mock__load_experiment_profile) -> None:
     repeat_num = 6
@@ -1797,7 +1796,6 @@ def run_profile_and_collect_rpms(experiment: str) -> list[float]:
     return actions
 
 
-@pytest.mark.slow
 @patch("pioreactor.actions.leader.experiment_profile._load_experiment_profile")
 @pytest.mark.timeout(10)
 def test_execute_experiment_profile_when_action_condition_eventually_met(
@@ -1832,7 +1830,6 @@ def test_execute_experiment_profile_when_action_condition_eventually_met(
     assert run_profile_and_collect_rpms(experiment) == [500, 1000, 200]
 
 
-@pytest.mark.slow
 @patch("pioreactor.actions.leader.experiment_profile._load_experiment_profile")
 @pytest.mark.timeout(10)
 def test_execute_experiment_profile_when_action_nested(

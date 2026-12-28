@@ -2,7 +2,6 @@
 import re
 from pathlib import Path
 
-import pytest
 from msgspec.yaml import decode
 from pioreactor.automations import dosing
 from pioreactor.automations import led
@@ -15,7 +14,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SHARED_UI_DIR = REPO_ROOT / "packaging" / "shared-assets" / "pioreactor" / "ui"
 
 
-@pytest.mark.slow
 def test_automations_and_their_yamls_have_the_same_data() -> None:
     for family, registry in [
         (led, available_led_automations),

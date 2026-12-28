@@ -1,3 +1,4 @@
+import PumpHardwareDialog from "./components/PumpHardwareDialog";
 import InstalledPumpControls from "./components/InstalledPumpControls";
 import usePumps from "./hooks/usePumps";
 import { isSelfTestRunningState, SelfTestResultIcon, selfTestSecondary } from "./components/SelfTestResult";
@@ -496,7 +497,7 @@ function SettingsActionsDialog({
   settingsCollections,
 }) {
   const [open, setOpen] = useState(false);
-  const {dosingPumps: installedPumps, error: pumpError} = usePumps(open ? unit : null);
+  const {dosingPumps: installedPumps, error: pumpError, refresh: refreshPumps} = usePumps(open ? unit : null);
   const [config, setConfig] = useState({})
   const [snackbarOpen, setSnackbarOpen] = useState(false);
   const [snackbarMessage, setSnackbarMessage] = useState("");
@@ -1206,7 +1207,8 @@ function SettingsActionsDialog({
         </>} />
 
         <TabPanel value={tabValue} index={2} render={() =>
-          <InstalledPumpControls pumps={installedPumps} error={pumpError} unit={unit} jobs={jobs} experiment={experiment}
+          <InstalledPumpControls label={label} refreshPumps={refreshPumps}
+            pumps={installedPumps} error={pumpError} unit={unit} jobs={jobs} experiment={experiment}
             currentVolumeMl={dosingLiquidVolume} thresholdMl={modelDetails.reactor_max_fill_volume_ml} />
         } />
 
@@ -2678,6 +2680,7 @@ export function PioreactorCard({unit, isUnitActive, experiment, config, initialL
               justifyContent: "flex-end",
               flexDirection: "row",
               flexWrap: "wrap",
+              "& .MuiButton-root": { px: { xs: 0.5, sm: 1 } },
               }}
             >
               <div>
@@ -2702,6 +2705,7 @@ export function PioreactorCard({unit, isUnitActive, experiment, config, initialL
                   disabled={!isUnitActive}
                 />
               </div>
+              <PumpHardwareDialog unit={unit} label={label} />
               <SettingsActionsDialog
                 client={client}
                 unit={unit}

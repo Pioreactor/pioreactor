@@ -14,7 +14,6 @@ import {
   FormControl,
   FormLabel,
 } from "@mui/material";
-import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 import ReplayIcon from '@mui/icons-material/Replay';
 
 import PioreactorIcon from "./PioreactorIcon";
@@ -135,8 +134,8 @@ export default function AutomationAdvancedConfigButton({
 
   return (
     <>
-      <Button size="small" variant="text" disabled={disabled} onClick={handleOpen} sx={{  mr: 0}}>
-        <ExpandMoreIcon sx={{width: 21, mb: 0.25, mr: .25}} /> Advanced
+      <Button size="small" variant="text" disabled={disabled} onClick={handleOpen} aria-haspopup="dialog">
+        Advanced
       </Button>
 
       <Dialog open={open} onClose={handleClose} aria-labelledby="form-dialog-title" slotProps={{ paper: { sx: { height: "100%" } } }} fullWidth>

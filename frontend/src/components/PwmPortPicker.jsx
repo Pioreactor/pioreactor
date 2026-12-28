@@ -9,21 +9,32 @@ const socket = "20.55,13.55 27.45,14.13 25.73,18.01 25.73,25.01 17.95,24.35 17.9
 // The sockets are dark in both colour schemes, so the highlight doesn't follow the theme.
 const socketStyles = {
   "& polygon": { fill: "transparent", stroke: "transparent", strokeWidth: 0.34, strokeLinejoin: "round" },
-  "& .free": { cursor: "pointer" },
-  "& .free:hover": { fill: "#B9A5FF33", stroke: "#B9A5FF" },
-  "& .taken": { fill: "#000000A0" },
+  "& .free, & .swap": { cursor: "pointer" },
+  "& .taken, & .swap": { fill: "#000000A0" },
+  "& .free:hover, & .swap:hover": { fill: "#B9A5FF33", stroke: "#B9A5FF" },
   "& .selected, & .selected:hover": { fill: "#B9A5FF66", stroke: "#D3C6FF" },
 };
 
-export default function PwmPortPicker({ value, freePorts, otherPumps, onChange }) {
+// `currentPort` is set when editing an installed pump, which can swap ports with another pump.
+export default function PwmPortPicker({ value, currentPort, freePorts, otherPumps, onChange }) {
   const usedBy = Object.fromEntries(otherPumps.map((pump) => [pump.port, pump.name]));
   // Port 1 normally runs the stirring fan, so it's only listed when a pump could use it.
   const ports = [...new Set(["2", "3", "4", ...freePorts, ...Object.keys(usedBy)])].sort();
   const drawing = ports.includes("1") ? "hat-pwm-ports-open" : "hat-pwm-ports";
 
+  const canSwap = (port) => Boolean(currentPort && usedBy[port]);
+  const canSelect = (port) => freePorts.includes(port) || canSwap(port);
+
   function socketClass(port) {
     if (port === value) return "selected";
+    if (canSwap(port)) return "swap";
     return freePorts.includes(port) ? "free" : "taken";
+  }
+
+  function portStatus(port) {
+    if (freePorts.includes(port)) return "Available";
+    if (!usedBy[port]) return "Unavailable";
+    return canSwap(port) ? `Swap with ${usedBy[port]}` : `Used by ${usedBy[port]}`;
   }
 
   return (
@@ -70,7 +81,7 @@ export default function PwmPortPicker({ value, freePorts, otherPumps, onChange }
                   className={socketClass(port)}
                   points={socket}
                   transform={`translate(${(port - 1) * 8.075} ${(port - 1) * 0.69})`}
-                  onClick={freePorts.includes(port) ? () => onChange(port) : undefined}
+                  onClick={canSelect(port) ? () => onChange(port) : undefined}
                 />
               ))}
           </Box>
@@ -82,13 +93,11 @@ export default function PwmPortPicker({ value, freePorts, otherPumps, onChange }
           onChange={(event) => onChange(event.target.value)}
         >
           {ports.map((port) => {
-            const free = freePorts.includes(port);
-            const status = free ? "Available" : usedBy[port] ? `Used by ${usedBy[port]}` : "Unavailable";
             return (
               <FormControlLabel
                 key={port}
                 value={port}
-                disabled={!free}
+                disabled={!canSelect(port)}
                 control={<Radio size="small" />}
                 label={
                   <>
@@ -100,7 +109,7 @@ export default function PwmPortPicker({ value, freePorts, otherPumps, onChange }
                       variant="caption"
                       sx={{ display: "block", lineHeight: 1.3, overflowWrap: "anywhere" }}
                     >
-                      {status}
+                      {portStatus(port)}
                     </Typography>
                   </>
                 }

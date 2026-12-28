@@ -311,12 +311,12 @@ def _pump_action(
 
     with ExitStack() as stack:
         if cancel_event is None:
-            # Standalone UI/CLI actions own a job and its stop control.
+            # Independent pumps share the CLI command but need distinct job and MQTT stop targets.
             state = stack.enter_context(
                 utils.managed_lifecycle(
                     unit,
                     experiment,
-                    action_name,
+                    action_name if installation.role else installation.selector,
                     mqtt_client=mqtt_client,
                     exit_on_mqtt_disconnect=True,
                     mqtt_client_kwargs={"keepalive": 10},
