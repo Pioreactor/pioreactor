@@ -22,7 +22,10 @@ if ! grep -qxF "acl_file $broker/ui.acl" "$config"; then
 fi
 
 printf 'user pioreactor_ui\ntopic read pioreactor/#\n' > "$broker/ui.acl"
-mosquitto_passwd -b -c "$broker/ui.pw" pioreactor_ui read-only
+# Mosquitto 2.1 refuses -c for an existing file. Preserve the salted hash on repeat updates.
+if [[ ! -e $broker/ui.pw ]]; then
+    mosquitto_passwd -b -c "$broker/ui.pw" pioreactor_ui read-only
+fi
 chown root:mosquitto "$broker/ui.acl" "$broker/ui.pw"
 chmod 0640 "$broker/ui.acl" "$broker/ui.pw"
 

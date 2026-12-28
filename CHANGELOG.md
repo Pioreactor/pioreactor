@@ -47,6 +47,9 @@
 #### Bug fixes
 
  - Fixed the bioreactor diagram showing a long waste tube when no waste pump was assigned.
+ - Updated Mosquitto to 2.1.4 and SQLite to 3.55.0 for new and existing Debian 13 and Raspberry Pi OS Trixie installations. The release archive includes both upgrades for offline updates.
+   - Mosquitto no longer disconnects clients when the system clock jumps forward after boot. Expect a brief MQTT interruption while the broker upgrades.
+   - SQLite fixes a rare risk of database corruption when a write overlaps a write-ahead log (WAL) checkpoint.
  - Fixed duplicate automation history entries when a job reconnected to MQTT.
  - Raised `events/led_change` to MQTT QoS 1 so a bridged worker can queue LED changes while disconnected and forward them when the leader returns.
  - Fixed stirring settling ~30% above its target RPM when dodging OD readings. Thanks to felpeg for reporting!

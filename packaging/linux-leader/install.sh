@@ -125,8 +125,7 @@ install_apt_dependencies() {
     lighttpd-mod-openssl \
     lighttpd-modules-lua \
     logrotate \
-    mosquitto \
-    mosquitto-clients \
+    curl \
     openssl \
     openssh-client \
     python3 \
@@ -135,11 +134,11 @@ install_apt_dependencies() {
     python3-venv \
     rsyslog \
     rsync \
-    sqlite3 \
     sshpass \
     sudo \
     unzip \
     ufw
+  bash "$RUNTIME_FILES_DIR/bash/install-trixie-packages.sh"
 }
 
 ensure_pioreactor_user() {
