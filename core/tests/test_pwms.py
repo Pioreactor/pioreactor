@@ -3,11 +3,14 @@
 import gc
 import json
 import logging
+import multiprocessing
 import signal
 import sys
 import threading
 import types
 import weakref
+from multiprocessing.synchronize import Event
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -17,10 +20,12 @@ from pioreactor.exc import PWMError
 from pioreactor.types import MQTTMessage
 from pioreactor.utils import local_intermittent_storage
 from pioreactor.utils import pwm as pwm_module
+from pioreactor.utils.locks import local_file_lock
 from pioreactor.utils.pwm import PWM
 from pioreactor.utils.pwm import SoftwarePWMOutputDevice
 from pioreactor.whoami import get_unit_name
 from tests.utils import FakeMQTTClient
+from tests.utils import FakeMQTTMessageInfo
 from tests.utils import wait_for
 
 
@@ -72,6 +77,66 @@ def test_channel_telemetry_uses_worker_mapping_and_keeps_pin_cache(
 
     assert json.loads(mqtt_client.published[-1][1])["channels"] == {}
     assert all(topic.endswith("/pwms/channel_dc") and retain for topic, _, retain in mqtt_client.published)
+
+
+def _stop_first_pwm(held: Event, release: Event, retained: Path) -> None:
+    def hold_snapshot(topic: str, payload: bytes) -> None:
+        assert json.loads(payload)["channels"] == {"4": 75}
+        held.set()
+        assert release.wait(5)
+        retained.write_bytes(payload)
+
+    client = FakeMQTTClient()
+    with PWM(17, 10, experiment="concurrent_stop", pub_client=client, logger=logging.getLogger()) as pwm:
+        pwm.start(50)
+        client.on_publish = hold_snapshot
+        pwm.stop()
+        assert client.message_infos[-1].wait_calls == [0.05]
+
+
+def test_concurrent_pwm_stops_retain_idle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TESTING", "1")
+    ctx = multiprocessing.get_context("spawn")
+    held, release = ctx.Event(), ctx.Event()
+    retained = tmp_path / "retained.json"
+    first = ctx.Process(target=_stop_first_pwm, args=(held, release, retained))
+    client = FakeMQTTClient(on_publish=lambda topic, payload: retained.write_bytes(payload))
+    with PWM(12, 10, experiment="concurrent_stop", pub_client=client) as second:
+        second.start(75)
+        first.start()
+        try:
+            assert held.wait(10)
+            second.stop(serialize=False)
+            assert second._pwm.dc == 0
+            # If the first writer owns the lock, release it so the second can proceed.
+            # Otherwise let idle publish first to deterministically reproduce the race.
+            try:
+                with local_file_lock("pwm-telemetry.lock", blocking=False):
+                    pass
+            except BlockingIOError:
+                release.set()
+            second._serialize()
+        finally:
+            release.set()
+            first.join(timeout=5)
+
+    assert json.loads(retained.read_bytes())["channels"] == {}
+    assert first.exitcode == 0
+
+
+@pytest.mark.timeout(5)
+def test_pwm_exit_during_publish_can_report_idle() -> None:
+    client = FakeMQTTClient()
+    with PWM(12, 10, experiment="exit_during_publish", pub_client=client) as pwm:
+
+        def interrupt(timeout: float | None) -> None:
+            client.message_info_factory = FakeMQTTMessageInfo
+            pwm._exit(signal.SIGTERM)
+
+        client.message_info_factory = lambda: FakeMQTTMessageInfo(on_wait=interrupt)
+        pwm.start(75)
+        assert pwm.is_cleaned_up
+        assert json.loads(client.published[-1][1])["channels"] == {}
 
 
 def test_unmapped_pin_is_omitted_from_channel_telemetry(monkeypatch: pytest.MonkeyPatch) -> None:

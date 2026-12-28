@@ -28,6 +28,7 @@ from pioreactor.utils import clamp
 from pioreactor.utils import is_lock_owner_alive
 from pioreactor.utils import local_intermittent_storage
 from pioreactor.utils import remove_signal_handlers
+from pioreactor.utils.locks import local_file_lock
 from pioreactor.utils.timing import current_utc_datetime
 from pioreactor.whoami import get_assigned_experiment_name
 from pioreactor.whoami import get_unit_name
@@ -35,6 +36,25 @@ from pioreactor.whoami import is_testing_env
 
 if is_testing_env():
     from pioreactor.utils.mock import MockPWMOutputDevice
+
+
+_publisher = threading.local()
+
+
+@contextmanager
+def _pwm_publication_lock() -> Iterator[None]:
+    # A signal can interrupt a publish and clean up every PWM on this thread.
+    # Opening the same flock again would deadlock shutdown against itself.
+    if getattr(_publisher, "active", False):
+        yield
+        return
+
+    _publisher.active = True
+    try:
+        with local_file_lock("pwm-telemetry.lock"):
+            yield
+    finally:
+        _publisher.active = False
 
 
 class HardwarePWMOutputDevice:
@@ -330,7 +350,8 @@ class PWM:
 
     def _serialize(self) -> None:
         # Storage and network work must never hold the hardware mutex.
-        with self._telemetry_lock:
+        # All pins share one retained snapshot, even across independent job processes.
+        with self._telemetry_lock, _pwm_publication_lock():
             with self._lifecycle_lock:
                 if self._is_cleaned_up:
                     return
@@ -364,11 +385,15 @@ class PWM:
                 for channel, pin in self._pwm_to_pin.items()
                 if pin in current_values
             }
-            self.pub_client.publish(
+            message = self.pub_client.publish(
                 f"pioreactor/{self.unit}/{self.experiment}/pwms/channel_dc",
                 encode(PWMDutyCycles(timestamp=current_utc_datetime(), channels=channel_values)),
                 retain=True,
             )
+            # QoS 0 publish queues a write. Give it time to leave this client's
+            # socket before the next writer publishes, without waiting on the broker.
+            if message.rc == 0:
+                message.wait_for_publish(timeout=0.05)
             self._last_serialized_dc = duty_cycle
 
     def start(self, duty_cycle: pt.FloatBetween0and100, *, serialize: bool = True) -> None:
