@@ -50,6 +50,8 @@ import { useExperiment } from './providers/ExperimentContext';
 import DialogCloseButton from "./components/DialogCloseButton";
 import { textIcon } from "./theme";
 
+const inventoryCardSize = { minWidth: 275, minHeight: 240, height: "100%" };
+
 function Header(props) {
   const leaderHostname = props.config?.["cluster.topology"]?.leader_hostname ?? null;
 
@@ -331,8 +333,6 @@ function WorkerCard({
   const [state, setState] = React.useState(null)
   const [versions, setVersions] = React.useState({})
   const [ipv4, setIpv4] = React.useState(worker.ipv4_address || null)
-  const [WLANaddress, setWLANaddress] = React.useState(null)
-  const [ETHAddress, setETHAddress] = React.useState(null)
   const { selectExperiment } = useExperiment();
   const navigate = useNavigate()
   const onMonitorData = (topic, message, _packet) => {
@@ -352,12 +352,6 @@ function WorkerCard({
         break;
       case "ipv4":
         setIpv4(message.toString());
-        break;
-      case "wlan_mac_address":
-        setWLANaddress(message.toString());
-        break;
-      case "eth_mac_address":
-        setETHAddress(message.toString());
         break;
       default:
         break;
@@ -406,8 +400,8 @@ function WorkerCard({
   };
 
   return (
-    <Card sx={{ minWidth: 275 }}>
-      <CardContent>
+    <Card sx={{ ...inventoryCardSize, display: "flex", flexDirection: "column" }}>
+      <CardContent sx={{ flexGrow: 1, display: "flex", flexDirection: "column" }}>
 
         <Box sx={{display: "flex", alignItems: "center", flexWrap: "wrap"}}>
           <PioreactorIconWithModel badgeContent={modelBadgeContent(model, availableModels)} color={isActive ? "inherit" : inactiveGrey} />
@@ -443,7 +437,7 @@ function WorkerCard({
 
         <Divider sx={{m: "5px 0px"}}/>
 
-        <Box component="table" sx={{borderCollapse: "separate", borderSpacing: "5px", fontSize: "0.90rem"}}>
+        <Box component="table" sx={{borderCollapse: "separate", borderSpacing: "5px", fontSize: "0.90rem", mb: 2}}>
           <Box component="tbody" sx={{color: isActive ? "inherit" : inactiveGrey}}>
           <tr>
             <Box component="td" sx={{textAlign: "left", minWidth: "120px", color: ""}}>
@@ -475,33 +469,9 @@ function WorkerCard({
               <Box component="code" sx={{backgroundColor: uiColors.codeBackground, padding: "1px 4px"}}>{ipv4 || "-"}</Box>
             </td>
           </tr>
-          <tr>
-            <Box component="td" sx={{textAlign: "left", minWidth: "120px", color: ""}}>
-                Raspberry Pi
-            </Box>
-            <td >
-              <Box component="code" sx={{backgroundColor: uiColors.codeBackground, padding: "1px 4px"}}>{versions.rpi_machine || "-"}</Box>
-            </td>
-          </tr>
-          <tr>
-            <Box component="td" sx={{textAlign: "left", minWidth: "120px", color: ""}}>
-                WLAN MAC
-            </Box>
-            <td>
-              <Box component="code" sx={{backgroundColor: uiColors.codeBackground, padding: "1px 4px"}}>{WLANaddress || "-"}</Box>
-            </td>
-          </tr>
-          <tr>
-            <Box component="td" sx={{textAlign: "left", minWidth: "120px", color: ""}}>
-                Ethernet MAC
-            </Box>
-            <td>
-              <Box component="code" sx={{backgroundColor: uiColors.codeBackground, padding: "1px 4px"}}>{ETHAddress || "-"}</Box>
-            </td>
-          </tr>
           </Box>
         </Box>
-        <Divider sx={{m: "5px 0px"}}/>
+        <Divider sx={{ mt: "auto", mb: "5px" }} />
       </CardContent>
       <CardActions sx={{display: "flex", justifyContent: "space-between"}}>
         <Box>
@@ -609,8 +579,7 @@ function InventoryDisplay({
                   variant="outlined"
                   onClick={() => document.getElementById('add-new-pioreactor-button')?.click()}
                   sx={{
-                    minWidth: 275,
-                    minHeight: 360,
+                    ...inventoryCardSize,
                     border: `2px dashed ${uiColors.border}`,
                     display: 'flex',
                     alignItems: 'center',
