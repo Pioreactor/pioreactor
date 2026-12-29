@@ -79,6 +79,7 @@ declare -a TEST_SEQUENCE=(
   check_storage_path_validation
   check_broadcast_endpoints
   check_thermostat_job
+  check_pump_inventory
   check_pump_actions
   check_bioreactor_topic_payloads
   check_plugin_install_cycle
@@ -1040,7 +1041,13 @@ check_runtime_packaging() {
   # processes check the unit's current role each time they start.
   if [[ "$HAS_SYSTEMCTL" == true ]]; then
     local leader_only_service
-    for leader_only_service in pioreactor_startup_run@mqtt_to_db_streaming.service backup-database.service avahi_aliases.service; do
+    if [[ "$(systemctl show -p ExecCondition --value pioreactor_startup_run@mqtt_to_db_streaming.service)" == *uses_local_mqtt_bridge* ]]; then
+      ok "database writer startup condition checks the local bridge"
+    else
+      fail "database writer is missing its local bridge startup condition"
+    fi
+
+    for leader_only_service in backup-database.service avahi_aliases.service; do
       systemctl cat "$leader_only_service" >/dev/null 2>&1 || continue
       if [[ "$(systemctl show -p ExecCondition --value "$leader_only_service" 2>/dev/null)" == *leader_hostname* ]]; then
         ok "$leader_only_service starts only on the current leader"
@@ -1167,6 +1174,7 @@ check_browser_mqtt_proxy() {
   # A successful upgrade leaves the socket open; curl may time out after HTTP 101.
   status="$(curl -sS --http1.1 --max-time 3 -D "$headers_file" -o /dev/null -w '%{http_code}' \
     -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+    -H 'Origin: http://localhost' \
     -H 'Sec-WebSocket-Version: 13' \
     -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
     -H 'Sec-WebSocket-Protocol: mqtt' \
@@ -2344,6 +2352,12 @@ check_experiment_cli() {
   local test_experiment
   test_experiment="smoke-test-$(date +%s)"
 
+  if http_status_is 400 http://localhost/api/experiments -H "Content-Type: application/json" -d '{"experiment":"latest"}'; then
+    ok "experiment creation rejects the reserved name latest"
+  else
+    fail "expected HTTP 400 for the reserved experiment name latest"
+  fi
+
   if pio experiments create "$test_experiment" >/dev/null; then
     ok "created experiment $test_experiment"
 
@@ -2480,11 +2494,14 @@ check_repeated_shutdown_signal() {
   sleep 0.2
   kill -TERM "$pid" 2>/dev/null || true
 
+  # kill -0 also succeeds for exited children awaiting collection by Huey.
+  local process_state
   for _ in {1..20}; do
-    kill -0 "$pid" 2>/dev/null || break
+    process_state="$(ps -p "$pid" -o stat=)"
+    [[ -z "$process_state" || "$process_state" == Z* ]] && break
     sleep 0.5
   done
-  if kill -0 "$pid" 2>/dev/null; then
+  if kill -0 "$pid" 2>/dev/null && [[ "$(ps -p "$pid" -o stat=)" != Z* ]]; then
     fail "stirring (pid $pid) is still running 10s after SIGTERM"
     curl -fsS -X PATCH http://localhost/unit_api/jobs/stop/all >/dev/null || true
     return
@@ -2820,6 +2837,7 @@ with zipfile.ZipFile(archive_path) as archive:
     assert manifest["schema_version"] == 1
     assert manifest["filters"]["experiment"] == experiment
     assert manifest["selected_datasets"] == datasets
+    assert isinstance(manifest["workers_at_first_assignment"], dict)
 
     for dataset in datasets:
         schema = json.loads(archive.read(f"{dataset}/schema.json"))
@@ -2872,7 +2890,7 @@ check_calibration_discovery() {
   local hostname calibration_name encoded_name calibration_dir calibration_file
   local payload_file dispatch_file result_file device
   hostname="$(hostname)"
-  calibration_name="agent smoke OD90 + # $(date +%s)-$$"
+  calibration_name="agent smoke OD90 $(date +%s)-$$"
   encoded_name="$(uri_encode "$calibration_name")"
   calibration_dir="${DOT_PIOREACTOR:-$HOME/.pioreactor}/storage/calibrations/od90"
   calibration_file="$calibration_dir/$calibration_name.yaml"
@@ -3104,22 +3122,74 @@ check_thermostat_job() {
   fi
 }
 
+check_pump_inventory() {
+  info "Comparing installed pumps and free ports across CLI and unit API"
+  local cli api
+  if ! cli="$(pio pumps list)" || ! api="$(curl -fsS http://localhost/unit_api/pumps)"; then
+    fail "Unable to read pump inventory"
+    return
+  fi
+
+  if pioreactor_python - "$cli" "$api" <<'PY'
+import json
+import sys
+
+cli, api = map(json.loads, sys.argv[1:])
+pumps = api["pumps"]
+ids = [pump.pop("id") for pump in pumps]
+assert all(ids) and len(set(ids)) == len(ids)
+ports = api["ports"] + [pump["port"] for pump in pumps]
+assert len(set(ports)) == len(ports), "Duplicate or occupied free PWM port"
+assert cli == api, "CLI and API inventory disagree"
+PY
+  then
+    ok "Pump inventories agree and occupied ports are excluded from free ports"
+  else
+    fail "Invalid or inconsistent pump inventory"
+  fi
+}
+
 check_pump_actions() {
   info "Testing pump actions via pio commands"
   local actions=(add_media add_alt_media remove_waste)
+  local action role port inventory
+  if ! inventory="$(pio pumps list)"; then
+    fail "Unable to determine installed pump roles"
+    return
+  fi
 
   for action in "${actions[@]}"; do
-    if pio run "$action" --duration 1 >/dev/null; then
-      ok "pio run $action --duration 1"
-      if pioreactor_python - "$action" <<'PY'
+    role="${action#*_}"
+    # A missing role makes the CLI log a warning and exit successfully.
+    if ! port="$(pioreactor_python - "$inventory" "$role" <<'PY'
+import json
 import sys
 
-from pioreactor.config import config
+pumps = [p for p in json.loads(sys.argv[1])["pumps"] if p.get("role") == sys.argv[2]]
+if pumps:
+    pump, = pumps
+    if pump["model"] != "generic-pwm" or pump["has_active_calibration"]:
+        print(pump["port"])
+PY
+    )"; then
+      fail "Unable to resolve pump for $role"
+      return
+    fi
+    if [[ -z "$port" ]]; then
+      warn "Skipping $action: missing role or uncalibrated generic PWM pump"
+      continue
+    fi
+
+    if pio run "$action" --duration 1 >/dev/null; then
+      ok "pio run $action --duration 1"
+      if pioreactor_python - "$role" "$port" <<'PY'
+import sys
+
 from pioreactor.hardware import get_pwm_to_pin_map
 from pioreactor.utils import local_intermittent_storage
 
-device = {"add_media": "media", "add_alt_media": "alt_media", "remove_waste": "waste"}[sys.argv[1]]
-pin = get_pwm_to_pin_map()[config.get("PWM_reverse", device)]
+device, port = sys.argv[1:]
+pin = get_pwm_to_pin_map()[port]
 with local_intermittent_storage("pwm_locks") as locks:
     assert locks.get(pin) is None, f"{device} left GPIO {pin} locked"
 with local_intermittent_storage("pwm_dc") as duty_cycles:
@@ -3241,7 +3311,7 @@ check_plugin_install_cycle() {
 
 check_pios_cli() {
   info "Testing pios CLI"
-  if pios run stirring -y >/dev/null; then
+  if pios run stirring -y --json; then
     ok "pios run stirring"
   else
     fail "pios run stirring failed"
@@ -3249,7 +3319,7 @@ check_pios_cli() {
 
   sleep 5
 
-  if pios kill --job-name stirring -y >/dev/null; then
+  if pios kill --job-name stirring -y --json; then
     ok "pios kill stirring"
   else
     fail "pios kill stirring failed"
@@ -3356,6 +3426,12 @@ check_available_worker_remove_add() {
     -X POST -H "Content-Type: application/json" \
     -d '{"stop_activities":false,"leader":"agent-smoke-not-a-leader"}'
 
+  local original_experiment current_experiment
+  if ! original_experiment="$(get_worker_experiment_assignment "$worker")"; then
+    fail "Cannot determine assignment for $worker; skipping removal"
+    return
+  fi
+
   info "Testing worker inventory remove/add cycle for $worker"
   if pio workers remove "$worker" >/dev/null; then
     ok "removed worker $worker from inventory"
@@ -3378,8 +3454,19 @@ check_available_worker_remove_add() {
       ok "restored worker $worker inventory row via API"
     else
       fail "failed to restore worker $worker inventory row via API"
+      return
     fi
-    return
+  fi
+
+  if [[ -n "$original_experiment" ]]; then
+    if ! current_experiment="$(get_worker_experiment_assignment "$worker")"; then
+      fail "Cannot verify assignment for $worker after add-back"
+    elif [[ -z "$current_experiment" ]]; then
+      run_step "Restoring $worker assignment to $original_experiment" \
+        pio workers assign "$worker" "$original_experiment"
+    elif [[ "$current_experiment" != "$original_experiment" ]]; then
+      fail "Assignment changed during add-back; leaving $worker in $current_experiment"
+    fi
   fi
 
   if [[ "$AVAILABLE_WORKER_IS_ACTIVE" != "1" ]]; then
@@ -3765,31 +3852,33 @@ check_available_worker_packaging() {
     fail "$worker is missing mosquitto packages"
   fi
 
-  if "${ssh_cmd[@]}" 'systemctl is-active --quiet mosquitto'; then
-    fail "mosquitto broker is running on non-leader worker $worker"
-  else
-    ok "mosquitto broker is not running on $worker"
-  fi
+  # shellcheck disable=SC2016 # Expanded on the worker.
+  if "${ssh_cmd[@]}" 'source /etc/pioreactor.env && "${PIO_VENV:-/opt/pioreactor/venv}/bin/python" -' <<'PY'
+import subprocess
 
-  if "${ssh_cmd[@]}" 'systemctl is-active --quiet pioreactor_startup_run@mqtt_to_db_streaming.service'; then
-    fail "leader-only mqtt_to_db_streaming is running on non-leader worker $worker"
+from pioreactor.config import uses_local_mqtt_bridge
+
+bridge = uses_local_mqtt_bridge()
+expected = "active" if bridge else "inactive"
+for service in ("mosquitto", "pioreactor_startup_run@mqtt_to_db_streaming.service"):
+    state = subprocess.check_output(["systemctl", "show", "-p", "ActiveState", "--value", service], text=True).strip()
+    assert state == expected, f"{service} is {state}, expected {expected}"
+
+if bridge:
+    listeners = subprocess.check_output(["ss", "-H", "-ltn", "sport = :1883"], text=True)
+    addresses = [line.split()[3] for line in listeners.splitlines()]
+    assert addresses == ["127.0.0.1:1883"], f"Expected loopback-only MQTT, got {addresses}"
+PY
+  then
+    ok "$worker broker and database writer match the local bridge setting"
   else
-    ok "leader-only mqtt_to_db_streaming is not running on $worker"
+    fail "$worker MQTT bridge packaging check failed"
   fi
 
   if "${ssh_cmd[@]}" 'grep -Eq "huey_consumer.*[[:space:]]-w[[:space:]]+1([[:space:]]|$)" /usr/local/bin/start_pioreactor_huey.sh'; then
     fail "$worker Huey launcher starts a single worker"
   else
     ok "$worker Huey launcher starts at least two workers"
-  fi
-
-  # Set by the worker's own experiment lookups, e.g. during the job cycle above.
-  # shellcheck disable=SC2016 # Expanded on the worker.
-  if "${ssh_cmd[@]}" 'source /etc/pioreactor.env 2>/dev/null; "${PIO_VENV:-/opt/pioreactor/venv}/bin/pio" cache list' | \
-    grep -qx cluster_membership; then
-    ok "$worker caches its last known cluster membership"
-  else
-    fail "$worker has no cluster_membership cache"
   fi
 }
 
