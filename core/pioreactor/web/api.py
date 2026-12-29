@@ -89,6 +89,7 @@ from pioreactor.web.app import publish_to_experiment_log
 from pioreactor.web.app import publish_to_log
 from pioreactor.web.app import query_app_db
 from pioreactor.web.app import query_temp_local_metadata_db
+from pioreactor.web.config_secrets import CONFIG_FILENAMES
 from pioreactor.web.config_secrets import MASK
 from pioreactor.web.config_secrets import redact_config
 from pioreactor.web.config_secrets import redact_merged
@@ -1049,12 +1050,16 @@ def get_unit_system_path(pioreactor_unit: str, req_path: str) -> Response:
     if ".." in req_path.split("/"):
         abort_with(400, "Use a path relative to the Pioreactor directory.")
 
-    return stream_unit_response(
+    response = stream_unit_response(
         registered_unit_or_abort(pioreactor_unit),
         f"/unit_api/system/path/{quote(req_path)}",
         error_message=f"Could not read files on {pioreactor_unit}.",
         default_content_type="text/plain",
     )
+    # Older workers still serve raw config files during rolling updates.
+    if Path(req_path).name.lower() in CONFIG_FILENAMES and response.mimetype == "text/plain":
+        response.set_data(redact_config(response.get_data(as_text=True)))
+    return response
 
 
 def stream_unit_response(

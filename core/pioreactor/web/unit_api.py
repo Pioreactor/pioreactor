@@ -93,6 +93,7 @@ from pioreactor.web.app import publish_to_error_log
 from pioreactor.web.app import publish_to_log
 from pioreactor.web.app import query_temp_local_metadata_db
 from pioreactor.web.config import huey
+from pioreactor.web.config_secrets import CONFIG_FILENAMES
 from pioreactor.web.config_secrets import redact_config
 from pioreactor.web.config_secrets import restore_config
 from pioreactor.web.plugin_registry import registered_unit_api_routes
@@ -1296,6 +1297,9 @@ def list_system_path(req_path: str) -> ResponseReturnValue:
                 cause="SQLite files are blocked from download via the API.",
                 remediation="Access the database directly on the device.",
             )
+
+        if requested_path.name.lower() in CONFIG_FILENAMES or Path(req_path).name.lower() in CONFIG_FILENAMES:
+            return Response(redact_config(_read_config_text(requested_path)), mimetype="text/plain")
 
         return send_file(requested_path, mimetype="text/plain")
 

@@ -303,6 +303,32 @@ def _get_sqlite_temp_directory() -> Path:
     raise ExportResourceLimitError("Export cannot find a writable directory for SQLite temporary files.")
 
 
+def _export_wal_bytes(database_path: Path) -> int:
+    """Count outstanding WAL frames, falling back to allocated bytes when SQLite cannot report them."""
+    try:
+        allocated = Path(f"{database_path}-wal").stat().st_size
+    except FileNotFoundError:
+        return 0
+
+    # Older SQLite versions interpret an unknown checkpoint mode as PASSIVE, which can write.
+    if allocated <= MAX_EXPORT_WAL_BYTES or sqlite3.sqlite_version_info < (3, 51, 0):
+        return allocated
+
+    # The export holds a read snapshot and may be inside its progress callback.
+    # Inspect the current WAL through a separate, nonblocking read-only connection.
+    try:
+        uri = f"{database_path.resolve().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0)) as probe:
+            page_size = probe.execute("PRAGMA main.page_size").fetchone()[0]
+            busy, frames, checkpointed = probe.execute("PRAGMA main.wal_checkpoint(NOOP)").fetchone()
+    except sqlite3.Error:
+        return allocated
+
+    if busy or not 0 <= checkpointed <= frames:
+        return allocated
+    return (frames - checkpointed) * (page_size + 24)  # Each WAL frame has a 24-byte header.
+
+
 def _check_export_resources(output_path: Path, database_path: Path) -> None:
     mem_available_bytes = _read_mem_available_bytes()
     if mem_available_bytes is not None and mem_available_bytes < MINIMUM_EXPORT_AVAILABLE_MEMORY_BYTES:
@@ -321,15 +347,13 @@ def _check_export_resources(output_path: Path, database_path: Path) -> None:
                 f"Export stopped because {path} is low on free space. {required_mb} MB required, {free_mb} MB available."
             )
 
-    wal_path = Path(f"{database_path}-wal")
-    if wal_path.exists():
-        wal_size_bytes = wal_path.stat().st_size
-        if wal_size_bytes > MAX_EXPORT_WAL_BYTES:
-            wal_size_mb = wal_size_bytes // (1024 * 1024)
-            max_wal_mb = MAX_EXPORT_WAL_BYTES // (1024 * 1024)
-            raise ExportResourceLimitError(
-                f"Export stopped because SQLite WAL grew too large. {max_wal_mb} MB limit, {wal_size_mb} MB current."
-            )
+    wal_bytes = _export_wal_bytes(database_path)
+    if wal_bytes > MAX_EXPORT_WAL_BYTES:
+        wal_mb = wal_bytes // (1024 * 1024)
+        max_wal_mb = MAX_EXPORT_WAL_BYTES // (1024 * 1024)
+        raise ExportResourceLimitError(
+            f"Export stopped because SQLite WAL grew too large. {max_wal_mb} MB limit, {wal_mb} MB current."
+        )
 
 
 def validate_dataset_information(dataset: Dataset, cursor: sqlite3.Cursor) -> None:

@@ -17,6 +17,7 @@ from flask import g
 from flask.testing import FlaskClient
 from msgspec.yaml import encode as yaml_encode
 from pioreactor import structs
+from pioreactor.config import config
 from pioreactor.web.app import HOSTNAME
 from pioreactor.web.config import huey
 from pioreactor.web.utils import decode_ui_descriptor
@@ -2581,6 +2582,7 @@ def test_get_config_for_worker_surfaces_merged_config_failure(
 def test_unit_api_specific_config_round_trip(
     client: FlaskClient, monkeypatch: MonkeyPatch, tmp_path: Path
 ) -> None:
+    monkeypatch.setitem(config["storage"], "persistent_cache", str(tmp_path / "persistent.sqlite"))
     dot_pioreactor = tmp_path / ".pioreactor"
     dot_pioreactor.mkdir()
     (dot_pioreactor / "config.ini").write_text(

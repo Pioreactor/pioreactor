@@ -1,19 +1,58 @@
 # -*- coding: utf-8 -*-
+from contextlib import nullcontext
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import Mock
 from zipfile import ZipFile
 
+import pytest
 from flask.testing import FlaskClient
+from pioreactor.config import config
 from pioreactor.web.app import HOSTNAME
 from pioreactor.web.config_secrets import MASK
 from pioreactor.web.config_secrets import redact_config
 from pytest import MonkeyPatch
 
 SECRETS = "[mqtt]\npassword = broker-secret\n[local_access_point]\npassphrase: wifi-secret\n"
+MASKED = f"[mqtt]\npassword = {MASK}\n[local_access_point]\npassphrase: {MASK}\n"
+
+
+@pytest.mark.parametrize("filename", ["config.ini", "unit_config.ini"])
+def test_system_path_redacts_config(
+    client: FlaskClient, monkeypatch: MonkeyPatch, tmp_path: Path, filename: str
+) -> None:
+    monkeypatch.setenv("DOT_PIOREACTOR", str(tmp_path))
+    path = tmp_path / filename
+    original = SECRETS + "ssid = lab\n"
+    path.write_text(original, encoding="utf-8")
+    (tmp_path / "alias").symlink_to(path)
+
+    for name in (filename, "alias"):
+        response = client.get(f"/unit_api/system/path/{name}")
+        assert response.status_code == 200
+        assert response.mimetype == "text/plain"
+        assert response.get_data(as_text=True) == MASKED + "ssid = lab\n"
+    assert path.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("filename", ["config.ini", "unit_config.ini"])
+def test_system_path_redacts_config_from_older_worker(
+    client: FlaskClient, monkeypatch: MonkeyPatch, filename: str
+) -> None:
+    upstream = Mock(
+        status=200, headers={"Content-Length": str(len(SECRETS))}, read=BytesIO(SECRETS.encode()).read
+    )
+    monkeypatch.setattr("pioreactor.web.api.yield_response", Mock(return_value=nullcontext(upstream)))
+    monkeypatch.setattr("pioreactor.web.api.resolve_to_address", lambda unit: f"{unit}.local")
+
+    response = client.get(f"/api/units/unit1/system/path/{filename}")
+    assert response.status_code == 200
+    assert response.data == MASKED.encode()
+    assert response.content_length == len(response.data)
 
 
 def test_config_secrets_round_trip(client: FlaskClient, tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    monkeypatch.setitem(config["storage"], "persistent_cache", str(tmp_path / "persistent.sqlite"))
     monkeypatch.setenv("DOT_PIOREACTOR", str(tmp_path))
     shared = (
         f"[cluster.topology]\nleader_hostname={HOSTNAME}\nleader_address=leader.local\n"

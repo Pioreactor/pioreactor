@@ -6,6 +6,7 @@ from pathlib import Path
 from pioreactor.config import ConfigParserMod
 
 MASK = "<redacted>"
+CONFIG_FILENAMES = {"config.ini", "unit_config.ini"}
 _SECRET = re.compile(r"^(\s*(?:password|passphrase)\s*[:=]\s*)(.*)$", re.IGNORECASE)
 
 

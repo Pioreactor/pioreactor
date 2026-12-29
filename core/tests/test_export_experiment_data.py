@@ -486,6 +486,60 @@ def test_check_export_resources_checks_sqlite_temp_directory(
     assert checked_paths == [output_directory, sqlite_temp_directory]
 
 
+@pytest.mark.skipif(
+    sqlite3.sqlite_version_info < (3, 51, 0), reason="WAL checkpoint NOOP requires SQLite 3.51"
+)
+def test_export_wal_limit_counts_only_uncheckpointed_frames(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    path = tmp_path / "export #1.sqlite"
+    output = tmp_path / "export.zip"
+    monkeypatch.setattr(export_experiment_data_module, "_read_mem_available_bytes", lambda: None)
+    with closing(sqlite3.connect(path)) as writer, closing(sqlite3.connect(path)) as reader:
+        writer.executescript(
+            """
+            PRAGMA page_size=8192;
+            PRAGMA journal_mode=WAL;
+            PRAGMA wal_autocheckpoint=0;
+            CREATE TABLE samples (value INTEGER);
+            INSERT INTO samples VALUES (1);
+            """
+        )
+        wal = Path(f"{path}-wal")
+        allocated = wal.stat().st_size
+        writer.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        assert wal.stat().st_size == allocated
+        # Leave room for one frame, including its header.
+        monkeypatch.setattr(export_experiment_data_module, "MAX_EXPORT_WAL_BYTES", 8192 + 24)
+        _check_export_resources(output, path)
+
+        writer.executescript("INSERT INTO samples VALUES (2);")
+        reader.executescript("BEGIN; SELECT * FROM samples;")
+        writer.executescript("INSERT INTO samples VALUES (3);")
+        # The export's snapshot lets the writer checkpoint only the first frame.
+        assert writer.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone() == (0, 2, 1)
+        _check_export_resources(output, path)
+        writer.executescript("INSERT INTO samples VALUES (4);")
+        with pytest.raises(ExportResourceLimitError, match="SQLite WAL grew too large"):
+            _check_export_resources(output, path)
+        assert writer.execute("PRAGMA wal_checkpoint(NOOP)").fetchone() == (0, 3, 1)
+        assert reader.execute("SELECT COUNT(*) FROM samples").fetchone() == (2,)
+
+
+def test_export_wal_limit_uses_file_size_on_older_sqlite(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    path = tmp_path / "db.sqlite"
+    monkeypatch.setattr(export_experiment_data_module, "_read_mem_available_bytes", lambda: None)
+    monkeypatch.setattr(export_experiment_data_module, "MAX_EXPORT_WAL_BYTES", 0)
+    with closing(sqlite3.connect(path)) as writer:
+        writer.executescript("PRAGMA journal_mode=WAL; CREATE TABLE samples (value INTEGER);")
+        writer.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 46, 1))
+        with pytest.raises(ExportResourceLimitError, match="SQLite WAL grew too large"):
+            _check_export_resources(tmp_path / "export.zip", path)
+
+
 def test_check_export_resources_rejects_large_wal(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     class Usage:
         free = export_experiment_data_module.MINIMUM_EXPORT_FREE_BYTES
