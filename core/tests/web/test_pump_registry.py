@@ -602,6 +602,16 @@ def test_named_pump_blocks_calibration_until_stopped(client: FlaskClient) -> Non
     assert response.status_code == 201, response.data
 
 
+def test_pump_cli_rejects_stale_names() -> None:
+    runner = CliRunner()
+    registry.update_registry("add", values=dict(name="feed", port="2", tracking="inflow"))
+    registry.update_registry("edit", registry.installed()[0].id, {"name": "water"})
+    for name in ("feed", "unknown"):
+        result = runner.invoke(pump.click_run_pump, [name, "--ml", "1"])
+        assert result.exit_code == 1
+        assert f"Pump `{name}` is not installed" in result.output
+
+
 def test_pump_cli_positional_names() -> None:
     from pioreactor.cli.run import run
 
@@ -615,7 +625,7 @@ def test_pump_cli_positional_names() -> None:
         result = runner.invoke(run, ["pump", "feed", "--ml", "5"])
         assert result.exit_code == 0, result.output
         execute.assert_called_once_with(
-            "feed", duration=None, ml=5.0, continuously=False, source_of_event="CLI"
+            "feed", raise_on_missing=True, duration=None, ml=5.0, continuously=False, source_of_event="CLI"
         )
     assert runner.invoke(pumps, ["remove", "feed"]).exit_code == 0
     assert registry.installed() == []

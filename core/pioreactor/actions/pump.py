@@ -543,11 +543,11 @@ def click_add_media(
     )
 
 
-def run_pump(name: str, **kwargs: Any) -> pt.mL:
+def run_pump(name: str, *, raise_on_missing: bool = False, **kwargs: Any) -> pt.mL:
     """Run an installed pump by its user-facing name."""
     pump = next((p for p in pump_registry.dosing_pumps() if p.name == name), None)
     if not pump:
-        if kwargs.get("cancel_event") is not None:
+        if raise_on_missing or kwargs.get("cancel_event") is not None:
             raise exc.CalibrationError(f"Pump `{name}` is not installed.")
         create_logger("pump").warning(f"Skipping missing pump `{name}`.")
         return 0.0
@@ -565,4 +565,14 @@ def click_run_pump(
     name: str, duration: float | None, ml: float | None, continuously: bool, source_of_event: str
 ) -> None:
     """Run an installed pump by name. Specify one of --ml, --duration or --continuously."""
-    run_pump(name, duration=duration, ml=ml, continuously=continuously, source_of_event=source_of_event)
+    try:
+        run_pump(
+            name,
+            raise_on_missing=True,
+            duration=duration,
+            ml=ml,
+            continuously=continuously,
+            source_of_event=source_of_event,
+        )
+    except exc.CalibrationError as error:
+        raise click.ClickException(str(error)) from error
