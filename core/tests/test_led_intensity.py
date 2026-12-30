@@ -7,6 +7,7 @@ import pytest
 from click.testing import CliRunner
 from pioreactor.actions.led_intensity import ALL_LED_CHANNELS
 from pioreactor.actions.led_intensity import change_leds_intensities_temporarily
+from pioreactor.actions.led_intensity import click_led_intensity
 from pioreactor.actions.led_intensity import is_led_channel_locked
 from pioreactor.actions.led_intensity import led_intensity
 from pioreactor.actions.led_intensity import LedChannel
@@ -54,7 +55,7 @@ def test_led_intensity_does_not_construct_dac_without_an_eligible_channel(
     dac_constructor.assert_not_called()
 
 
-def test_led_intensity_preserves_partial_write_behavior_on_hardware_error(
+def test_led_intensity_tracks_completed_writes_on_hardware_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     dac = MagicMock(A=8, B=9, C=10, D=11)
@@ -62,13 +63,15 @@ def test_led_intensity_preserves_partial_write_behavior_on_hardware_error(
     dac_constructor = MagicMock(return_value=dac)
     monkeypatch.setattr("pioreactor.utils.mock.Mock_DAC", dac_constructor)
 
-    assert not led_intensity({"A": 10.0, "C": 30.5}, verbose=False, source_of_event="test")
+    assert CliRunner().invoke(click_led_intensity, ["--A", "10", "--C", "30.5"]).exit_code == 1
 
     dac_constructor.assert_called_once_with()
     assert dac.set_intensity_to.call_args_list == [call(8, 10.0), call(10, 30.5)]
     with local_intermittent_storage("leds") as cache:
-        assert cache.get("A", 0.0) == pytest.approx(0.0)
+        assert cache.getfloat("A") == 10.0
         assert cache.get("C", 0.0) == pytest.approx(0.0)
+    with JobManager() as jobs:
+        assert jobs.is_job_running("led_intensity")
 
 
 def test_led_intensity_validates_every_channel_before_touching_the_dac(
@@ -179,8 +182,39 @@ def test_local_cache_is_updated() -> None:
         assert float(cache[channel]) == 20
 
 
+def test_partial_led_command_is_tracked_and_can_be_stopped() -> None:
+    from pioreactor.cli.pio import kill
+
+    runner = CliRunner()
+    with lock_leds_temporarily(["B"]), JobManager() as jobs:
+        assert runner.invoke(click_led_intensity, ["--A", "10", "--B", "10"]).exit_code == 1
+        assert jobs.is_job_running("led_intensity")
+        result = runner.invoke(kill, ["--job-name", "led_intensity"])
+        assert result.exit_code == 0, result.output
+        assert not jobs.is_job_running("led_intensity")
+
+
+def test_led_adjustments_share_one_running_job() -> None:
+    runner = CliRunner()
+    with JobManager() as jobs:
+        jobs.register_and_set_running(
+            get_unit_name(), "_testing_experiment", "led_intensity", "CLI", 12345, "", False
+        )
+        assert runner.invoke(click_led_intensity, ["--A", "10"]).exit_code == 0
+        assert runner.invoke(click_led_intensity, ["--A", "20"]).exit_code == 0
+        assert len([job for job in jobs.list_jobs() if job[0] == "led_intensity"]) == 1
+
+
+def test_inactive_led_start_reports_failure() -> None:
+    from pioreactor.unit_active import save_local_active
+
+    save_local_active(False, stop_activities=False)
+    runner = CliRunner()
+    assert runner.invoke(click_led_intensity, ["--A", "10"]).exit_code == 1
+    assert runner.invoke(click_led_intensity, ["--A", "0"]).exit_code == 0
+
+
 def test_led_intensity_can_be_killed_by_pio_kill() -> None:
-    from pioreactor.actions.led_intensity import click_led_intensity
     from pioreactor.cli.pio import kill
 
     runner = CliRunner()
@@ -196,7 +230,6 @@ def test_led_intensity_can_be_killed_by_pio_kill() -> None:
 
 
 def test_pio_kill_reports_leds_that_could_not_be_turned_off() -> None:
-    from pioreactor.actions.led_intensity import click_led_intensity
     from pioreactor.cli.pio import kill
     from pioreactor.unit_active import save_local_active
 
@@ -222,7 +255,6 @@ def test_pio_kill_reports_leds_that_could_not_be_turned_off() -> None:
 
 
 def test_turning_all_leds_off_from_the_cli_ends_the_led_intensity_job() -> None:
-    from pioreactor.actions.led_intensity import click_led_intensity
 
     runner = CliRunner()
     runner.invoke(click_led_intensity, ["--A", "10"])

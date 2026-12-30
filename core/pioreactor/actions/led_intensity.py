@@ -21,6 +21,7 @@ from pioreactor.types import Unit
 from pioreactor.utils import is_lock_owner_alive
 from pioreactor.utils import local_intermittent_storage
 from pioreactor.utils.job_manager import JobManager
+from pioreactor.utils.locks import local_file_lock
 from pioreactor.utils.sqlite_cache import cache
 from pioreactor.utils.timing import current_utc_datetime
 from pioreactor.whoami import get_assigned_experiment_name
@@ -182,11 +183,16 @@ def led_intensity(
             for channel in list(desired_state.keys()):
                 current_lock_owner = _live_lock_owner(lock_cache, channel)
                 if current_lock_owner is not None and current_lock_owner != lock_owner:
+                    requested = desired_state[channel]
+                    desired_state = {k: v for k, v in desired_state.items() if k != channel}
+                    # Stop requests target every channel, including locked channels already off.
+                    if requested == 0:
+                        with local_intermittent_storage("leds") as led_cache:
+                            if led_cache.getfloat(channel, fallback=0.0) == 0:
+                                continue
                     logger.debug(
                         f"Unable to update channel {channel} due to a software lock on it. Please try again."
                     )
-                    desired_state = {k: v for k, v in desired_state.items() if k != channel}
-
                     updated_successfully = False
 
         # Validate every channel before touching the DAC, so a bad entry can't leave earlier
@@ -199,20 +205,22 @@ def led_intensity(
                 logger.error(f"Channel {channel} intensity should be between 0 and 100, inclusive")
                 return False
 
+        applied: LEDsToIntensityMapping = {}
         for channel, intensity in desired_state.items():
             try:
                 if dac is None:
                     dac = DAC()
                 dac.set_intensity_to(getattr(dac, channel), intensity)
+                applied[channel] = intensity
             except (ValueError, HardwareNotFoundError) as e:
                 logger.debug(e, exc_info=True)
                 logger.error(
                     "Unable to find i2c for LED driver. Is the Pioreactor HAT attached to the Raspberry Pi? Is the firmware loaded?"
                 )
                 updated_successfully = False
-                return updated_successfully
+                break
 
-        new_state, old_state = _update_current_state(desired_state)
+        new_state, old_state = _update_current_state(applied)
 
         mqtt_publish(
             f"pioreactor/{unit}/{experiment}/leds/intensity",
@@ -224,7 +232,7 @@ def led_intensity(
         if verbose:
             timestamp_of_change = current_utc_datetime()
 
-            for channel, intensity in desired_state.items():
+            for channel, intensity in applied.items():
                 event = structs.LEDChangeEvent(
                     channel=channel,
                     intensity=intensity,
@@ -273,6 +281,7 @@ def led_intensity(
     help="whom is calling this function (for logging purposes)",
 )
 @click.option("--no-log", is_flag=True, help="skip logging")
+@local_file_lock("led-command.lock")
 def click_led_intensity(
     a: LedIntensityValue | None = None,
     b: LedIntensityValue | None = None,
@@ -289,7 +298,7 @@ def click_led_intensity(
 
     # Turning LEDs off is always allowed: stopping an inactive unit's activities does it.
     if not is_active(unit) and any(v for v in (a, b, c, d)):
-        return False
+        raise click.ClickException("Cannot turn on LEDs while the unit is inactive.")
 
     state: LEDsToIntensityMapping = {}
     if a is not None:
@@ -301,14 +310,13 @@ def click_led_intensity(
     if d is not None:
         state["D"] = d
 
-    if not led_intensity(
+    success = led_intensity(
         state,
         source_of_event=source_of_event,
         unit=unit,
         experiment=experiment,
         verbose=not no_log,
-    ):
-        raise click.ClickException("Unable to update all requested LED channels.")
+    )
 
     # Only the standalone CLI command represents persistent LED state as a running job.
     # Internal callers such as camera and OD reading share their host process and must not
@@ -317,11 +325,16 @@ def click_led_intensity(
         all_leds_are_off = not any(read_led_intensities(cache).values())
 
     with JobManager() as job_manager:
-        if all_leds_are_off:
-            # an earlier `pio run led_intensity` registered itself; with every LED off, it's no longer running.
-            while (job_id := job_manager.get_running_job_id("led_intensity")) is not None:
+        # Keep a single record across CLI processes, retiring duplicates from older versions.
+        registered = False
+        for job_id, name, exp, *_ in job_manager.list_job_history(running_only=True):
+            if name != "led_intensity":
+                continue
+            if all_leds_are_off or registered or exp != experiment:
                 job_manager.set_not_running(job_id)
-        elif not job_manager.does_pid_exist(os.getpid()):
+            else:
+                registered = True
+        if not all_leds_are_off and not registered:
             job_manager.register_and_set_running(
                 unit,
                 experiment,
@@ -332,4 +345,6 @@ def click_led_intensity(
                 False,
             )
 
+    if not success:
+        raise click.ClickException("Unable to update all requested LED channels.")
     return True
