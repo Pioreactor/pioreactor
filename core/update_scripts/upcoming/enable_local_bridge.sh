@@ -31,7 +31,7 @@ broker_accepts_login() (
 # Units flashed with a worker-only image have no database, and a custom MQTT password is only set on the
 # leader's broker. Neither can use the bridge, so keep them connected straight to the leader.
 if ! { systemctl restart mosquitto.service && broker_accepts_login; }; then
-    systemctl stop mosquitto.service
+    systemctl stop mosquitto.service || :  # Worker-only images may have no broker to stop.
     sudo -u pioreactor "$CRUDINI" --ini-options=nospace --set "$DOT_PIOREACTOR/unit_config.ini" mqtt local_bridge false
     chown pioreactor:www-data "$DOT_PIOREACTOR/unit_config.ini"
     sudo -u pioreactor -i pio log -l WARNING -m "The local MQTT bridge could not start, so this unit keeps using the leader's broker. Set [mqtt] local_bridge=false in unit_config.ini."

@@ -2,6 +2,7 @@
 import re
 import runpy
 import sqlite3
+import subprocess
 from contextlib import closing
 from pathlib import Path
 from typing import Generator
@@ -27,6 +28,28 @@ def find_shell_scripts(directory: str | Path) -> Generator[Path, None, None]:
     for script_file in Path(directory).rglob("*"):
         if script_file.is_file() and script_file.name in types:
             yield script_file
+
+
+def test_missing_mosquitto_still_disables_local_bridge() -> None:
+    script = SCRIPT_DIRECTORY / "enable_local_bridge.sh"
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            """
+            systemctl() { return 5; }
+            chown() { :; }
+            sudo() { echo "$@"; }
+            source "$1"
+            """,
+            "bash",
+            str(script),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "unit_config.ini mqtt local_bridge false" in result.stdout
 
 
 def test_pio_commands() -> None:
