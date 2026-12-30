@@ -52,26 +52,103 @@ def test_missing_mosquitto_still_disables_local_bridge() -> None:
     assert "unit_config.ini mqtt local_bridge false" in result.stdout
 
 
+@pytest.mark.parametrize("creator", ["create_release", "create_rc", "create_hotfix_release"])
+def test_release_version_check_ignores_login_banner(creator: str) -> None:
+    script = Path(__file__).resolve().parents[2] / "scripts" / f"{creator}.py"
+    check = runpy.run_path(str(script))["render_pre_update_script"](None, "26.13.0")
+    result = subprocess.run(
+        ["bash"],
+        input="""sudo() {
+            if [[ $3 == -i ]]; then echo; echo "Wi-Fi is currently blocked by rfkill."; echo; fi
+            echo 26.13.0
+        }
+        """
+        + check,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == "Version check passed: 26.13.0"
+
+
+def test_pre_update_adds_columns_despite_login_banner(tmp_path: Path) -> None:
+    database = tmp_path / "production.sqlite"
+    expected = {
+        "workers": {"software_version"},
+        "dosing_events": {"pump_name", "pump_model"},
+        "experiment_worker_assignments_history": {"model_name", "model_version", "software_version"},
+    }
+    with closing(sqlite3.connect(database)) as db:
+        for table in expected:
+            db.execute(f"CREATE TABLE {table} (pioreactor_unit TEXT)")
+
+        # The SQL phase must reject a skipped pre-update even on an empty database.
+        with pytest.raises(sqlite3.OperationalError, match="no such column: software_version"):
+            db.executescript((SCRIPT_DIRECTORY / "update.sql").read_text())
+
+        for _ in range(2):
+            subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    """
+                    dpkg() { echo armhf; }
+                    dpkg-query() { echo 'install ok installed'; }
+                    sudo() {
+                        if [[ $* == *"pio config get storage database" ]]; then
+                            if [[ $3 == -i ]]; then echo; echo "Wi-Fi is currently blocked by rfkill."; echo; fi
+                            echo "$db_path"
+                        fi
+                    }
+                    db_path=$2
+                    source "$1"
+                    """,
+                    "bash",
+                    str(SCRIPT_DIRECTORY / "pre_update.sh"),
+                    str(database),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            for table, columns in expected.items():
+                assert columns <= {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+
+
+@pytest.mark.parametrize("upgrade", [False, True])
+def test_dosing_trigger_without_double_quoted_strings(upgrade: bool) -> None:
+    sql = Path(__file__).resolve().parents[2] / "packaging/shared-assets/sql"
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript((sql / "create_tables.sql").read_text())
+        db.executescript((sql / "create_triggers.sql").read_text())
+        if upgrade:
+            db.executescript((SCRIPT_DIRECTORY / "update.sql").read_text())
+        db.setconfig(sqlite3.SQLITE_DBCONFIG_DQS_DML, False)
+        db.setconfig(sqlite3.SQLITE_DBCONFIG_DQS_DDL, False)
+        db.execute("INSERT INTO experiments (experiment, created_at, started_at) VALUES ('test', 't', 't')")
+        db.executemany(
+            "INSERT INTO dosing_events (experiment, pioreactor_unit, timestamp, event, volume_change_ml) "
+            "VALUES ('test', 'u', 't', ?, ?)",
+            [("add_media", 1), ("remove_waste", 2), ("add_alt_media", 3)],
+        )
+        assert db.execute(
+            "SELECT add_media_ml, remove_waste_ml, add_alt_media_ml FROM pioreactor_unit_activity_data"
+        ).fetchall() == [(1, 2, 3)]
+
+
 def test_pio_commands() -> None:
-    scripts = find_shell_scripts(SCRIPT_DIRECTORY)
     error_msgs = []
-
-    for script in scripts:
-        with open(script, "r") as file:
-            for line_number, line in enumerate(file, start=1):
-                if line.lstrip().startswith("#"):  # comment
-                    continue
-
-                commands_that_need_pioreactor_user_and_env = ["pio", "pios", "python"]
-
-                for command in commands_that_need_pioreactor_user_and_env:
-                    # Checking for 'pio', `pios` and `python` not preceded by 'sudo -u pioreactor -i'
-                    if (f"{command} " in line or line.strip().startswith(f"{command} ")) and (
-                        "sudo -u pioreactor -i" not in line
-                    ):
-                        error_msgs.append(
-                            f"Error in {script} at line {line_number}: '{command}' command must be prefixed with 'sudo -u pioreactor -i'."
-                        )
+    main_scripts = set(find_shell_scripts(SCRIPT_DIRECTORY))
+    for script in SCRIPT_DIRECTORY.glob("*.sh"):
+        for line_number, line in enumerate(script.read_text().splitlines(), start=1):
+            if line.lstrip().startswith("#"):
+                continue
+            # A login shell can prepend a banner to the value captured by command substitution.
+            if "pio config get " in line or "pio version" in line:
+                if "sudo -u pioreactor -H /opt/pioreactor/venv/bin/pio " not in line:
+                    error_msgs.append(f"{script}:{line_number}: capture CLI output without a login shell")
+            elif script in main_scripts and re.search(r"\b(pio|pios|python) ", line):
+                if "sudo -u pioreactor -i" not in line:
+                    error_msgs.append(f"{script}:{line_number}: run the command as the pioreactor login user")
 
     assert not error_msgs, "\n".join(error_msgs)
 

@@ -13,7 +13,8 @@ systemctl try-restart pioreactor_startup_run@mqtt_to_db_streaming.service || :
 
 # The leader updates first. Run one pass after workers have had time to upgrade.
 # Pass the source to systemd because the release directory is removed on exit.
-if [[ $(hostname) == "$(sudo -u pioreactor -i pio config get cluster.topology leader_hostname)" ]]; then
+leader_hostname=$(sudo -u pioreactor -H /opt/pioreactor/venv/bin/pio config get cluster.topology leader_hostname)
+if [[ $(hostname) == "$leader_hostname" ]]; then
     if systemctl is-active --quiet pioreactor-worker-ssh.timer pioreactor-worker-ssh.service; then
         exit 0
     fi

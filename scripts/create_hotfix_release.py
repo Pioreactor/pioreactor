@@ -47,7 +47,7 @@ export LC_ALL=C
 min_version="{min_version}"
 
 # Get the current version of pio
-current_version=$(sudo -u pioreactor -i pio version)
+current_version=$(sudo -u pioreactor -H /opt/pioreactor/venv/bin/pio version)
 
 # Use sorting to determine if the current version is less than the minimum version
 is_valid=$(printf "%s\\n%s" "$current_version" "$min_version" | sort -V | head -n1)
@@ -394,11 +394,11 @@ def stage_update_scripts_changes(version: str, dry_run: bool) -> None:
     missing_tracked_upcoming_paths = [
         tracked_path for tracked_path in tracked_upcoming_paths if not Path(tracked_path).exists()
     ]
-    for path in missing_tracked_upcoming_paths:
+    for missing_path in missing_tracked_upcoming_paths:
         if dry_run:
-            print(f"DRY-RUN: $ git rm --cached --ignore-unmatch --quiet {path}")
+            print(f"DRY-RUN: $ git rm --cached --ignore-unmatch --quiet {missing_path}")
         else:
-            subprocess.run(["git", "rm", "--cached", "--ignore-unmatch", "--quiet", path], check=True)
+            subprocess.run(["git", "rm", "--cached", "--ignore-unmatch", "--quiet", missing_path], check=True)
 
 
 def ensure_frontend_build_is_up_to_date(dry_run: bool) -> bool:

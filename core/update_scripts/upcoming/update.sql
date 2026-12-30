@@ -1,5 +1,10 @@
 PRAGMA foreign_keys = ON;
 
+-- Fail the upgrade if pre_update.sh skipped columns on a unit with a database.
+SELECT software_version FROM workers LIMIT 0;
+SELECT pump_name, pump_model FROM dosing_events LIMIT 0;
+SELECT model_name, model_version, software_version FROM experiment_worker_assignments_history LIMIT 0;
+
 -- Replay 26.9.0 for standalone databases that were dormant while joined.
 CREATE TABLE IF NOT EXISTS experiment_chart_preferences (
     experiment TEXT NOT NULL PRIMARY KEY,
@@ -106,9 +111,9 @@ WHEN new.event IN ('add_media','remove_waste','add_alt_media')
 BEGIN
     INSERT INTO pioreactor_unit_activity_data(pioreactor_unit, experiment, timestamp, add_media_ml, remove_waste_ml, add_alt_media_ml) VALUES (
         new.pioreactor_unit, new.experiment, new.timestamp,
-        CASE WHEN new.event = "add_media" THEN new.volume_change_ml END,
-        CASE WHEN new.event = "remove_waste" THEN new.volume_change_ml END,
-        CASE WHEN new.event = "add_alt_media" THEN new.volume_change_ml END
+        CASE WHEN new.event = 'add_media' THEN new.volume_change_ml END,
+        CASE WHEN new.event = 'remove_waste' THEN new.volume_change_ml END,
+        CASE WHEN new.event = 'add_alt_media' THEN new.volume_change_ml END
     )
     ON CONFLICT(experiment, pioreactor_unit, timestamp) DO UPDATE SET
         add_media_ml=COALESCE(excluded.add_media_ml, pioreactor_unit_activity_data.add_media_ml),

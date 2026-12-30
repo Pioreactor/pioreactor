@@ -23,8 +23,8 @@ sudo -u pioreactor -i /opt/pioreactor/venv/bin/python -c \
 
 broker_accepts_login() (
     set +x # Keep the password out of the update log.
-    username=$(sudo -u pioreactor -i pio config get mqtt username 2>/dev/null || echo pioreactor)
-    password=$(sudo -u pioreactor -i pio config get mqtt password 2>/dev/null || echo raspberry)
+    username=$(sudo -u pioreactor -H /opt/pioreactor/venv/bin/pio config get mqtt username 2>/dev/null || echo pioreactor)
+    password=$(sudo -u pioreactor -H /opt/pioreactor/venv/bin/pio config get mqtt password 2>/dev/null || echo raspberry)
     mosquitto_sub -h 127.0.0.1 -p 1883 -u "$username" -P "$password" -t '$SYS/broker/version' -C 1 -W 10 >/dev/null
 )
 

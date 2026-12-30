@@ -42,7 +42,8 @@ HOSTNAME=$(hostname)
 
 # Get the leader hostname
 # Don't use `leader_address`, as users do change that.
-LEADER_HOSTNAME=$(crudini --get $PIO_DIR/config.ini cluster.topology leader_hostname)
+# Avoid a login shell when capturing output. Raspberry Pi OS can print a Wi-Fi banner.
+LEADER_HOSTNAME=$(sudo -u pioreactor -H /opt/pioreactor/venv/bin/pio config get cluster.topology leader_hostname)
 
 if [ "$HOSTNAME" = "$LEADER_HOSTNAME" ]; then
   ...

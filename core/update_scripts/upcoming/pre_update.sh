@@ -39,7 +39,7 @@ if ! installed lighttpd-modules-lua; then
 fi
 
 # SQLite has no ADD COLUMN IF NOT EXISTS. Leave older assignments unknown.
-database=$(sudo -u pioreactor -i pio config get storage database)
+database=$(sudo -u pioreactor -H /opt/pioreactor/venv/bin/pio config get storage database)
 if [ -f "$database" ]; then
     add_column() {
         local table=$1 column=$2

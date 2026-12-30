@@ -49,7 +49,7 @@ export LC_ALL=C
 min_version="{min_version}"
 
 # Get the current version of pio
-current_version=$(sudo -u pioreactor -i pio version)
+current_version=$(sudo -u pioreactor -H /opt/pioreactor/venv/bin/pio version)
 
 # Use sorting to determine if the current version is less than the minimum version
 is_valid=$(printf "%s\\n%s" "$current_version" "$min_version" | sort -V | head -n1)

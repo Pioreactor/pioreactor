@@ -62,9 +62,9 @@ WHEN new.event IN ('add_media','remove_waste','add_alt_media')
 BEGIN
     INSERT INTO pioreactor_unit_activity_data(pioreactor_unit, experiment, timestamp, add_media_ml, remove_waste_ml, add_alt_media_ml) VALUES (
         new.pioreactor_unit, new.experiment, new.timestamp,
-        CASE WHEN new.event = "add_media" THEN new.volume_change_ml END,
-        CASE WHEN new.event = "remove_waste" THEN new.volume_change_ml END,
-        CASE WHEN new.event = "add_alt_media" THEN new.volume_change_ml END
+        CASE WHEN new.event = 'add_media' THEN new.volume_change_ml END,
+        CASE WHEN new.event = 'remove_waste' THEN new.volume_change_ml END,
+        CASE WHEN new.event = 'add_alt_media' THEN new.volume_change_ml END
     )
     ON CONFLICT(experiment, pioreactor_unit, timestamp) DO UPDATE SET
         add_media_ml=COALESCE(excluded.add_media_ml, pioreactor_unit_activity_data.add_media_ml),
