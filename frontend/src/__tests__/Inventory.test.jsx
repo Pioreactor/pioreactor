@@ -6,12 +6,13 @@ global.TextDecoder = TextDecoder;
 
 let mockMQTTClient = {};
 const mockSubscribeToTopic = jest.fn();
+const mockUnsubscribeFromTopic = jest.fn();
 
 jest.mock("../providers/MQTTContext", () => ({
   useMQTT: () => ({
     client: mockMQTTClient,
     subscribeToTopic: mockSubscribeToTopic,
-    unsubscribeFromTopic: jest.fn(),
+    unsubscribeFromTopic: mockUnsubscribeFromTopic,
   }),
 }));
 
@@ -52,7 +53,7 @@ function renderAddNewPioreactor() {
   return { setWorkers };
 }
 
-function setupFetchMocks({taskResult = {status: "succeeded", result: true}} = {}) {
+function setupFetchMocks({taskResult = {status: "succeeded", result: true}, getRunningJobs = () => []} = {}) {
   global.fetch = jest.fn((url) => {
     if (url === "/api/models") {
       return Promise.resolve({
@@ -95,6 +96,22 @@ function setupFetchMocks({taskResult = {status: "succeeded", result: true}} = {}
       return Promise.resolve({
         ok: false,
         json: async () => ({}),
+      });
+    }
+
+    if (url === "/api/workers/unit1/jobs/running") {
+      return Promise.resolve({
+        ok: true,
+        status: 202,
+        json: async () => ({ result_url_path: "/unit_api/task_results/running-jobs" }),
+      });
+    }
+
+    if (url === "/unit_api/task_results/running-jobs") {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({ status: "succeeded", result: { unit1: { ok: true, value: getRunningJobs() } } }),
       });
     }
 
@@ -403,6 +420,70 @@ describe("WorkerCard", () => {
 
     await screen.findByText("No model selected");
     expect(screen.queryByText("Select a Pioreactor model.")).not.toBeInTheDocument();
+  });
+
+  describe("while activities are running", () => {
+    const worker = {
+      pioreactor_unit: "unit1",
+      is_active: true,
+      model_name: "pioreactor_40ml",
+      model_version: "1.5",
+      ipv4_address: "192.168.1.10",
+    };
+    const renderCard = () => render(
+      <WorkerCard
+        worker={worker}
+        config={{ "cluster.topology": { leader_hostname: "leader" } }}
+        leaderVersion={null}
+        availableModels={modelsResponse.models}
+      />,
+    );
+    const monitor = { job_name: "monitor", is_long_running_job: 1 };
+    const stirring = { job_name: "stirring", is_long_running_job: 0 };
+    const odReading = { job_name: "od_reading", is_long_running_job: 0 };
+
+    test("locks the model and says which activities to stop", async () => {
+      setupFetchMocks({ getRunningJobs: () => [monitor, stirring, odReading] });
+      renderCard();
+
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent("The model can't be changed while activities are running (od reading, stirring)");
+      expect(screen.getByRole("combobox")).toHaveAttribute("aria-disabled", "true");
+    });
+
+    test("leaves the model editable when only always-on jobs run", async () => {
+      setupFetchMocks({ getRunningJobs: () => [monitor] });
+      renderCard();
+
+      await waitFor(() => expect(global.fetch).toHaveBeenCalledWith("/unit_api/task_results/running-jobs"));
+      await act(async () => {});
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(screen.getByRole("combobox")).not.toHaveAttribute("aria-disabled", "true");
+    });
+
+    test("locks and unlocks as activities start and stop", async () => {
+      let running = [];
+      let announceStateChange;
+      mockSubscribeToTopic.mockImplementation((topic, onMessage, key) => {
+        if (key === "useRunningActivities") {
+          expect(topic).toBe("pioreactor/unit1/+/+/$state");
+          announceStateChange = onMessage;
+        }
+      });
+      setupFetchMocks({ getRunningJobs: () => running });
+      renderCard();
+      await waitFor(() => expect(announceStateChange).toBeDefined());
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+      running = [stirring];
+      act(() => announceStateChange());
+      await screen.findByRole("alert", {}, { timeout: 3000 });
+
+      running = [];
+      act(() => announceStateChange());
+      await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument(), { timeout: 3000 });
+      expect(screen.getByRole("combobox")).not.toHaveAttribute("aria-disabled", "true");
+    });
   });
 
   test("distinguishes inactive units from active units that are offline", async () => {

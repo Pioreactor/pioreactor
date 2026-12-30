@@ -1,4 +1,5 @@
 import useDocumentTitle from "./hooks/useDocumentTitle";
+import useRunningActivities from "./hooks/useRunningActivities";
 import PageHeader from "./components/PageHeader";
 import { uiColors } from "./theme/colors";
 import React, {useState, useEffect, useCallback} from "react";
@@ -418,6 +419,8 @@ function WorkerCard({
 
   const {client, subscribeToTopic, unsubscribeFromTopic} = useMQTT();
   const selfTestDefinition = useSelfTestJobDefinition();
+  const { activities: runningActivities, refresh: refreshRunningActivities } = useRunningActivities(unit);
+  const isModelLocked = runningActivities.length > 0;
   const [state, setState] = React.useState(null)
   const [versions, setVersions] = React.useState({})
   const [ipv4, setIpv4] = React.useState(worker.ipv4_address || null)
@@ -594,6 +597,8 @@ function WorkerCard({
       setModel([modelName, modelVersion]);
       showSnackbar(`Updated ${unit} to ${displayName}`);
     } catch (error) {
+      // An activity may have started since the last check.
+      refreshRunningActivities();
       showSnackbar(`Failed to update ${unit}: ${error.message}`);
     }
   }
@@ -757,9 +762,12 @@ function WorkerCard({
                 Model
             </Box>
             <td >
-              <FormControl variant="standard" error={showModelError}>
+              <FormControl variant="standard" error={showModelError} disabled={isModelLocked}>
                 <Select
-                  inputProps={{ "aria-label": "Model" }}
+                  inputProps={{
+                    "aria-label": "Model",
+                    "aria-describedby": isModelLocked ? `${unit}-model-locked` : undefined,
+                  }}
                   variant="standard"
                   value={selectValue}
                   onChange={handleModelChange}
@@ -802,6 +810,17 @@ function WorkerCard({
               </FormControl>
             </td>
           </tr>
+          {isModelLocked && (
+            <tr>
+              <td colSpan={2}>
+                <Alert severity="warning" id={`${unit}-model-locked`}>
+                  The model can&apos;t be changed while activities are running
+                  ({runningActivities.map((name) => name.replaceAll("_", " ")).join(", ")}).
+                  Stop them first, then change the model.
+                </Alert>
+              </td>
+            </tr>
+          )}
           <tr>
             <Box component="td" sx={{textAlign: "left", minWidth: "120px", color: ""}}>
                 Software version
