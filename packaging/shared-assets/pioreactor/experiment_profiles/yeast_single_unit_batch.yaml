@@ -1,0 +1,58 @@
+experiment_profile_name: Yeast growth, one temperature per run (single Pioreactor)
+
+version: "1.0"
+
+metadata:
+  description: >-
+    For a cluster with one Pioreactor. Each run is one temperature for 24 hours; change
+    `target_temperature` below and run again with fresh medium and the same inoculum to
+    compare temperatures across runs. Use the same strain, medium batch, inoculum density
+    and stir rate every time, since the temperature should be the only thing that changes
+    between runs. The setpoint must be above room temperature, because the Pioreactor
+    heats but cannot cool.
+
+# Change this between runs: 25, then 29, then 33.
+inputs:
+  target_temperature: 25.0
+
+common:
+  jobs:
+    stirring:
+      actions:
+        - type: start
+          t: 0s
+          options:
+            target_rpm: 400.0
+        - type: stop
+          t: 24h
+    temperature_automation:
+      actions:
+        - type: start
+          t: 1m
+          options:
+            automation_name: thermostat
+            target_temperature: ${{ target_temperature }}
+        - type: stop
+          t: 24h
+    od_reading:
+      description: Started once stirring and heating have had time to settle.
+      actions:
+        - type: start
+          t: 15m
+        - type: stop
+          t: 24h
+    growth_rate_calculating:
+      description: Needs a baseline from od_reading, so it starts last.
+      actions:
+        - type: start
+          t: 18m
+        - type: log
+          t: 18m
+          options:
+            message: "Batch run on ${{unit()}} at ${{ target_temperature }} C has started recording."
+        - type: log
+          t: 24h
+          options:
+            message: "Batch run on ${{unit()}} at ${{ target_temperature }} C is complete."
+        - type: stop
+          t: 24h

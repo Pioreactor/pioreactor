@@ -13,6 +13,7 @@ Install by copying this file to `~/.pioreactor/plugins/` on the leader, then
 from __future__ import annotations
 
 import typing as t
+from time import monotonic
 
 import click
 from pioreactor.background_jobs.base import LongRunningBackgroundJobContrib
@@ -27,7 +28,11 @@ __plugin_version__ = "0.1.0"
 __plugin_summary__ = "Alerts when growth stalls, OD runs away, or temperature drifts."
 
 # Severities, in the order the Pioreactor log levels are ranked.
-Severity = t.Literal["notice", "warning", "error"]
+Severity = t.Literal["notice", "warning"]
+
+
+# A noisy value hovering at its threshold may re-alert at most this often.
+REPEAT_ALERT_AFTER_SECONDS = 30 * 60
 
 
 class Alert(t.NamedTuple):
@@ -149,8 +154,9 @@ class CultureWatcher(LongRunningBackgroundJobContrib):
         # The last target each unit reported, so a temperature reading can be compared
         # against it. Retained topics mean these usually arrive before the first reading.
         self._target_temperatures: dict[str, float] = {}
-        # Conditions already reported, so a setting that stays bad is logged once.
+        # Conditions already reported, so one that stays bad is logged once.
         self._active_alerts: set[str] = set()
+        self._last_alerted_at: dict[str, float] = {}
 
         self.start_passive_listeners()
 
@@ -206,20 +212,23 @@ class CultureWatcher(LongRunningBackgroundJobContrib):
         value = self._value(message, "growth_rate")
         if value is None:
             return
+        unit = self._unit_from_topic(message.topic)
         self._handle(
+            f"{unit}:growth_rate",
             evaluate_growth_rate(
-                self._unit_from_topic(message.topic),
+                unit,
                 value,
                 stalled_below=self.stalled_below,
                 runaway_above=self.runaway_above,
-            )
+            ),
         )
 
     def _on_od(self, message: MQTTMessage) -> None:
         value = self._value(message, "od_filtered")
         if value is None:
             return
-        self._handle(evaluate_od(self._unit_from_topic(message.topic), value, max_od=self.max_od))
+        unit = self._unit_from_topic(message.topic)
+        self._handle(f"{unit}:od", evaluate_od(unit, value, max_od=self.max_od))
 
     def _on_target_temperature(self, message: MQTTMessage) -> None:
         value = self._value(message, "target_temperature")
@@ -235,45 +244,70 @@ class CultureWatcher(LongRunningBackgroundJobContrib):
             return
         unit = self._unit_from_topic(message.topic)
         self._handle(
+            f"{unit}:temperature",
             evaluate_temperature(
                 unit,
                 value,
                 self._target_temperatures.get(unit),
                 max_drift=self.max_temperature_drift,
-            )
+            ),
         )
 
-    def _handle(self, alert: Alert | None) -> None:
-        if alert is None:
+    def _handle(self, condition: str, alert: Alert | None) -> None:
+        """`condition` is `<unit>:<measurement>`, the prefix shared by its alert keys."""
+        key = alert.key if alert is not None else None
+        # Re-arm whatever this reading shows is no longer true.
+        self._active_alerts = {
+            active
+            for active in self._active_alerts
+            if active == key or not active.startswith(f"{condition}:")
+        }
+        if alert is None or alert.key in self._active_alerts:
             return
-        if alert.key in self._active_alerts:
+
+        now = monotonic()
+        last_alerted_at = self._last_alerted_at.get(alert.key)
+        if last_alerted_at is not None and now - last_alerted_at < REPEAT_ALERT_AFTER_SECONDS:
             return
+
         self._active_alerts.add(alert.key)
+        self._last_alerted_at[alert.key] = now
         self.alerts_raised = self.alerts_raised + 1
-        getattr(self.logger, "warning" if alert.severity == "error" else alert.severity)(alert.message)
+        getattr(self.logger, alert.severity)(alert.message)
         publish(
             f"pioreactor/{self.unit}/{self.experiment}/{self.job_name}/alert",
             alert.message,
             retain=False,
         )
 
+    def _rearm(self, measurement: str) -> None:
+        """Forget reported alerts, so a changed threshold is judged afresh."""
+        self._active_alerts = {key for key in self._active_alerts if f":{measurement}:" not in key}
+        self._last_alerted_at = {
+            key: at for key, at in self._last_alerted_at.items() if f":{measurement}:" not in key
+        }
+
     def set_stalled_below(self, value: float) -> None:
         self.stalled_below = float(value)
-        self._active_alerts = {key for key in self._active_alerts if not key.endswith(":growth_rate:stalled")}
+        self._rearm("growth_rate")
+
+    def set_runaway_above(self, value: float) -> None:
+        self.runaway_above = float(value)
+        self._rearm("growth_rate")
 
     def set_max_od(self, value: float) -> None:
         value = float(value)
         if value <= 0:
             raise ValueError("max_od must be > 0")
         self.max_od = value
-        self._active_alerts = {key for key in self._active_alerts if not key.endswith(":od:over_max")}
+        self._rearm("od")
 
     def set_max_temperature_drift(self, value: float) -> None:
         value = float(value)
         if value <= 0:
             raise ValueError("max_temperature_drift must be > 0")
         self.max_temperature_drift = value
-        self._active_alerts = {key for key in self._active_alerts if ":temperature:" not in key}
+        self._rearm("temperature")
 
     def on_disconnected(self) -> None:
         self._active_alerts.clear()

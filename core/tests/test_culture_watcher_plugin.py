@@ -88,3 +88,34 @@ def test_alert_keys_separate_units() -> None:
 
     assert first is not None and second is not None
     assert first.key != second.key
+
+
+def test_watcher_alerts_once_then_rearms_after_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = [0.0]
+    monkeypatch.setattr(watcher, "monotonic", lambda: now[0])
+
+    with watcher.CultureWatcher(
+        unit="unit",
+        experiment="test_watcher_alerts_once_then_rearms",
+        stalled_below=0.0,
+        runaway_above=1.5,
+        max_od=3.0,
+        max_temperature_drift=2.0,
+    ) as job:
+
+        def read_od(value: float) -> int:
+            job._handle("worker1:od", watcher.evaluate_od("worker1", value, max_od=job.max_od))
+            return job.alerts_raised
+
+        assert read_od(4.0) == 1
+        assert read_od(4.0) == 1  # still bad, already reported
+
+        read_od(1.0)
+        assert read_od(4.0) == 1  # recovered, but too soon to repeat
+
+        read_od(1.0)
+        now[0] = watcher.REPEAT_ALERT_AFTER_SECONDS + 1
+        assert read_od(4.0) == 2
+
+        job.set_max_od(3.5)
+        assert read_od(4.0) == 3  # a new threshold is judged afresh

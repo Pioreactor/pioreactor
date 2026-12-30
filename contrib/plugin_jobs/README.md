@@ -20,25 +20,25 @@ It reports:
   unit's own target, naming whether it is above or below, since the Pioreactor heats but
   cannot cool
 
-Each condition is logged once until it clears or its threshold changes, so a unit that
-stays too cool does not fill `pioreactor.log`. Alerts also go to
-`pioreactor/<leader>/$experiment/culture_watcher/alert`, which the UI's log feed and any
-MQTT client can subscribe to.
+Each condition is logged once and re-arms when a reading returns to normal, at most once
+every 30 minutes per condition, so a value hovering at its threshold does not fill
+`pioreactor.log`. Alerts are also published to
+`pioreactor/<leader>/$experiment/culture_watcher/alert`.
 
 ### Install
 
 On the leader:
 
 ```bash
-cp culture_watcher.py ~/.pioreactor/plugins/
+sudo install -o pioreactor -g www-data -m 664 culture_watcher.py /home/pioreactor/.pioreactor/plugins/
 ```
 
 ```bash
-pio plugins list
+sudo -u pioreactor pio plugins list
 ```
 
 ```bash
-pio run culture_watcher
+sudo -u pioreactor pio run culture_watcher
 ```
 
 To keep it running across reboots, start it the way the other long-running jobs are
@@ -49,10 +49,10 @@ started, with `pioreactor_startup_run@culture_watcher`.
 Override per run:
 
 ```bash
-pio run culture_watcher --max-od 2.0 --max-temperature-drift 1.0
+sudo -u pioreactor pio run culture_watcher --max-od 2.0 --max-temperature-drift 1.0
 ```
 
-Or set defaults in `~/.pioreactor/config.ini`:
+Or set defaults in `/home/pioreactor/.pioreactor/config.ini`:
 
 ```ini
 [culture_watcher.config]
@@ -65,17 +65,17 @@ max_temperature_drift=2.0
 Every threshold is also settable at runtime over MQTT, which clears the alerts it governs:
 
 ```bash
-pio mqtt -t "pioreactor/+/+/culture_watcher/#"
+sudo -u pioreactor pio mqtt -t "pioreactor/+/+/culture_watcher/#"
 ```
 
 ### Remove
 
 ```bash
-pio kill --job-name culture_watcher
+sudo -u pioreactor pio kill --job-name culture_watcher
 ```
 
 ```bash
-rm ~/.pioreactor/plugins/culture_watcher.py
+sudo rm /home/pioreactor/.pioreactor/plugins/culture_watcher.py
 ```
 
 ### Tests
