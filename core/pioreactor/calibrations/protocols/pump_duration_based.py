@@ -24,7 +24,6 @@ from pioreactor.calibrations.structured_session import CalibrationStep
 from pioreactor.calibrations.structured_session import utc_iso_timestamp
 from pioreactor.hardware import voltage_in_aux
 from pioreactor.logging import create_logger
-from pioreactor.utils import is_pio_job_running
 from pioreactor.utils.math_helpers import correlation
 from pioreactor.utils.math_helpers import simple_linear_regression_with_forced_nil_intercept
 from pioreactor.utils.timing import current_utc_datestamp
@@ -124,21 +123,12 @@ def _execute_pump_for_calibration(
 
 
 def start_duration_based_session(pump_device: str) -> CalibrationSession:
-    # Calibration needs exclusive control of pumping.
-    conflicting_jobs = [
-        "pump",
-        "dosing_automation",
-        "add_media",
-        "add_alt_media",
-        "remove_waste",
-    ]
-    running_jobs = [
-        job for job, running in zip(conflicting_jobs, is_pio_job_running(conflicting_jobs)) if running
-    ]
+    pumps = pump_registry.dosing_pumps()
+    running_jobs = pump_registry.running_pump_jobs(pumps)
     if running_jobs:
         raise ValueError(f"Stop these jobs before starting pump calibration: {', '.join(running_jobs)}.")
 
-    pump = next((p for p in pump_registry.dosing_pumps() if p.id == pump_device), None)
+    pump = next((p for p in pumps if p.id == pump_device), None)
     if pump is None:
         raise ValueError("This pump is no longer installed.")
 

@@ -18,6 +18,7 @@ from pioreactor.background_jobs.dosing_automation import (
 from pioreactor.calibrations.registry import get_calibration_protocols
 from pioreactor.cli.pumps import pumps
 from pioreactor.exc import CalibrationError
+from pioreactor.utils import managed_lifecycle
 from pioreactor.web import tasks
 from tests.utils import FakeMQTTClient
 
@@ -584,6 +585,21 @@ def test_migrate_air_bubbler(tmp_path: Path) -> None:
     run_update_migration()
     assert registry.installed() == [liquid]
     assert registry.read_pwm()["4"] == ""
+
+
+def test_named_pump_blocks_calibration_until_stopped(client: FlaskClient) -> None:
+    registry.update_registry("add", values=dict(name="feed", port="2", tracking="inflow"))
+    registry.update_registry("add", values=dict(name="water", port="3", tracking="inflow"))
+    feed, water = registry.dosing_pumps()
+    url = "/unit_api/calibrations/sessions"
+    with managed_lifecycle("unit1", "test_registry", feed.selector):
+        for target in (feed, water):
+            response = client.post(url, json={"protocol_name": "duration_based", "target_device": target.id})
+            assert response.status_code == 400, response.data
+            assert feed.selector in response.get_json()["error"]
+
+    response = client.post(url, json={"protocol_name": "duration_based", "target_device": feed.id})
+    assert response.status_code == 201, response.data
 
 
 def test_pump_cli_positional_names() -> None:

@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Unit-local pump installations. Only the registry assigns identity and roles."""
 import re
+from collections.abc import Sequence
 from typing import ClassVar
 from typing import Literal
 from uuid import uuid4
@@ -190,6 +191,13 @@ def validate_ports(pwm: dict[str, str], pumps: list[Installation]) -> None:
             )
 
 
+def running_pump_jobs(pumps: Sequence[Installation]) -> list[str]:
+    """Calibration and registry edits both require exclusive access to liquid pumps."""
+    jobs = ["dosing_automation", "add_media", "add_alt_media", "remove_waste", "pump"]
+    jobs.extend(p.selector for p in pumps if isinstance(p, Pump) and p.role is None)
+    return [job for job, running in zip(jobs, is_pio_job_running(jobs)) if running]
+
+
 def change_installation(
     pumps: list[Installation], ports: list[str], action: str, pump_id: str, values: dict
 ) -> list[Installation]:
@@ -205,12 +213,7 @@ def change_installation(
         is_pio_job_running(["air_bubbler", "air_bubbler_continuous"])
     ):
         raise ValueError("Stop aeration before changing the aeration pump.")
-    independent_jobs = [p.selector for p in pumps if isinstance(p, Pump) and p.role is None]
-    if (not aeration or isinstance(displaced, Pump)) and any(
-        is_pio_job_running(
-            ["dosing_automation", "add_media", "add_alt_media", "remove_waste", "pump", *independent_jobs]
-        )
-    ):
+    if (not aeration or isinstance(displaced, Pump)) and running_pump_jobs(pumps):
         raise ValueError("Stop dosing and pump jobs before changing pumps.")
     if action == "add":
         if pump_id:
