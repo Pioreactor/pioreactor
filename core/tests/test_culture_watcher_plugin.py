@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Tests for the drop-in alert logic in contrib/plugins/culture_watcher.py."""
+"""Tests for the drop-in alert logic in contrib/plugin_jobs/culture_watcher.py."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import pytest
 
 
 def _load_module() -> t.Any:
-    path = Path(__file__).resolve().parents[2] / "contrib" / "plugins" / "culture_watcher.py"
+    path = Path(__file__).resolve().parents[2] / "contrib" / "plugin_jobs" / "culture_watcher.py"
     spec = importlib.util.spec_from_file_location("culture_watcher_under_test", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
