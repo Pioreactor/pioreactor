@@ -1,0 +1,74 @@
+experiment_profile_name: Yeast growth at varying temperatures
+
+version: "1.0"
+
+metadata:
+  description: >-
+    Batch growth curves at three temperatures, one setpoint per Pioreactor, over 30 hours.
+    Rename the units under `pioreactors` to your own hostnames before running. Every
+    setpoint must sit above room temperature, since the Pioreactor heats but cannot cool;
+    raise all three in a warm room. With only three units there is one vial per
+    temperature and no replicates, so run the control test profile first to learn how much
+    the units differ on their own.
+
+common:
+  jobs:
+    stirring:
+      description: Identical stir rate everywhere; differences between units should come from temperature alone.
+      actions:
+        - type: start
+          t: 0s
+          options:
+            target_rpm: 400.0
+        - type: stop
+          t: 30h
+    od_reading:
+      actions:
+        - type: start
+          t: 5m
+        - type: stop
+          t: 30h
+    growth_rate_calculating:
+      description: Needs a baseline from od_reading, so it starts last.
+      actions:
+        - type: start
+          t: 8m
+        - type: stop
+          t: 30h
+    temperature_automation:
+      description: Stopped here for every unit; each unit starts its own setpoint below.
+      actions:
+        - type: stop
+          t: 30h
+
+pioreactors:
+  worker1:
+    label: cool
+    jobs:
+      temperature_automation:
+        actions:
+          - type: start
+            t: 1m
+            options:
+              automation_name: thermostat
+              target_temperature: 25.0
+  worker2:
+    label: mid
+    jobs:
+      temperature_automation:
+        actions:
+          - type: start
+            t: 1m
+            options:
+              automation_name: thermostat
+              target_temperature: 29.0
+  worker3:
+    label: warm
+    jobs:
+      temperature_automation:
+        actions:
+          - type: start
+            t: 1m
+            options:
+              automation_name: thermostat
+              target_temperature: 33.0

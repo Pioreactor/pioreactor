@@ -1,0 +1,65 @@
+experiment_profile_name: Temperature cycling (30C / 37C)
+
+version: "1.0"
+
+metadata:
+  description: >-
+    Holds the culture at 30 C for 2 hours, then 37 C for 2 hours, and repeats that 4-hour
+    cycle for 24 hours. Both setpoints must sit above room temperature, since the
+    Pioreactor heats but cannot cool, and cooling back to the lower setpoint is passive, so
+    it takes longer in a warm room than heating up does.
+
+common:
+  jobs:
+    stirring:
+      actions:
+        - type: start
+          t: 0s
+          options:
+            target_rpm: 400.0
+        - type: stop
+          t: 24h
+    od_reading:
+      actions:
+        - type: start
+          t: 5m
+        - type: stop
+          t: 24h
+    growth_rate_calculating:
+      description: Needs a baseline from od_reading, so it starts last.
+      actions:
+        - type: start
+          t: 8m
+        - type: stop
+          t: 24h
+    temperature_automation:
+      description: Starts at the low setpoint, then alternates. Inner times are measured from the start of each cycle.
+      actions:
+        - type: start
+          t: 1m
+          options:
+            automation_name: thermostat
+            target_temperature: 30.0
+        - type: repeat
+          t: 10m
+          every: 4h
+          max_time: 24h
+          actions:
+            - type: update
+              t: 0s
+              options:
+                target_temperature: 30.0
+            - type: log
+              t: 0s
+              options:
+                message: "Cooling phase: ${{unit()}} target set to 30 C."
+            - type: update
+              t: 2h
+              options:
+                target_temperature: 37.0
+            - type: log
+              t: 2h
+              options:
+                message: "Heating phase: ${{unit()}} target set to 37 C."
+        - type: stop
+          t: 24h

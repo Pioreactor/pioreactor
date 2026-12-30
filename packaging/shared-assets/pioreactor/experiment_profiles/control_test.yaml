@@ -1,0 +1,54 @@
+experiment_profile_name: Control test (identical conditions)
+
+version: "1.0"
+
+metadata:
+  description: >-
+    Runs every Pioreactor under identical conditions for 6 hours. Use this before a
+    comparison experiment to measure how much the units differ from each other on their
+    own, so a later difference between treatments can be told apart from unit-to-unit
+    variation.
+
+common:
+  jobs:
+    stirring:
+      description: Same stir rate everywhere, started first so the culture is mixed before readings begin.
+      actions:
+        - type: start
+          t: 0s
+          options:
+            target_rpm: 400.0
+        - type: stop
+          t: 6h
+    temperature_automation:
+      description: One setpoint for all units. Must be above room temperature; the Pioreactor heats but cannot cool.
+      actions:
+        - type: start
+          t: 1m
+          options:
+            automation_name: thermostat
+            target_temperature: 30.0
+        - type: stop
+          t: 6h
+    od_reading:
+      description: Started after stirring and heating have settled.
+      actions:
+        - type: start
+          t: 5m
+        - type: stop
+          t: 6h
+    growth_rate_calculating:
+      description: Needs a baseline from od_reading, so it starts last.
+      actions:
+        - type: start
+          t: 8m
+        - type: log
+          t: 8m
+          options:
+            message: "Control test started on ${{unit()}} at ${{::temperature_automation:target_temperature}} C."
+        - type: log
+          t: 6h
+          options:
+            message: "Control test finished on ${{unit()}}."
+        - type: stop
+          t: 6h
