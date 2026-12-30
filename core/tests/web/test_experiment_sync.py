@@ -282,6 +282,23 @@ def test_replay_after_rejoin_and_stale_notification(
     assert local_experiment("unit2") == "exp1"
 
 
+def test_refresh_updates_metadata_only_when_changed(worker: sqlite3.Connection, client: FlaskClient) -> None:
+    path = "/api/workers/unit2/experiment_history"
+    apply_history(decode(client.get(path).data, type=WorkerHistory))
+    edits = {"started_at": "2023-10-01T13:00:00.000Z", "description": "Edited on leader"}
+    assert client.patch("/api/experiments/exp1", json=edits).status_code == 200
+    snapshot = decode(client.get(path).data, type=WorkerHistory)
+    assert apply_history(snapshot) == set()
+    assert worker.execute("SELECT started_at, description FROM experiments").fetchone() == (
+        edits["started_at"],
+        edits["description"],
+    )
+    worker.execute(
+        "CREATE TRIGGER fail_repeat BEFORE UPDATE ON experiments BEGIN SELECT RAISE(ABORT, 'unchanged'); END"
+    )
+    assert apply_history(snapshot) == set()
+
+
 def test_collision_preserves_metadata_and_keeps_assignment(
     worker: sqlite3.Connection, client: FlaskClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -306,7 +323,7 @@ def test_collision_preserves_metadata_and_keeps_assignment(
     tasks.reconcile_experiments.call_local()
     warning.assert_called_once()
     debug.assert_called_once_with(*warning.call_args.args)
-    assert worker.execute("SELECT created_at FROM experiments").fetchall() == [("2022",)]
+    assert worker.execute("SELECT created_at, started_at FROM experiments").fetchall() == [("2022", "2022")]
     assert local_experiment("unit2") == "exp1"
     assert worker.execute("SELECT count(*) FROM experiment_worker_assignments_history").fetchone() == (1,)
 

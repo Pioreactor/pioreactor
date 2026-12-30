@@ -74,6 +74,13 @@ def save_experiments(db: sqlite3.Connection, assignments: list[Assignment]) -> s
             known[a.experiment] = a.created_at
         elif known[a.experiment] != a.created_at:
             conflicts.add(a.experiment)
+        else:
+            db.execute(
+                """UPDATE experiments SET started_at = :started_at, description = :description
+                   WHERE experiment = :experiment
+                     AND (started_at, description) IS NOT (:started_at, :description)""",
+                asdict(a),
+            )
 
     return conflicts
 
