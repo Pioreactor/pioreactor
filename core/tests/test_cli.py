@@ -1500,6 +1500,15 @@ def test_pios_run_requests() -> None:
     assert [request.headers["X-Pioreactor-Target"] for request in sorted(bucket)] == ["unit1", "unit2"]
 
 
+def test_pios_run_preserves_order_and_repeated_pump_steps() -> None:
+    steps = ["--media", "2", "--sleep", "5", "--waste", "2", "--media", "1.5"]
+    with capture_requests() as bucket:
+        result = CliRunner().invoke(pios, ["run", "pumps", "--units", "unit1", "-y", *steps])
+
+    assert result.exit_code == 0, result.output
+    assert [req.json for req in bucket] == [structs.ArgsOptionsEnvsConfigOverrides(args=steps)]
+
+
 def test_parse_click_arguments_returns_request_struct() -> None:
     request = parse_click_arguments(["positional", "--target-rpm", "500", "--skip-first-run"])
 

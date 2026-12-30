@@ -1365,7 +1365,9 @@ def run_job(job_name: str) -> DelayedResponseReturnValue:
     commands: tuple[str, ...] = (job_name,)
     commands += tuple(args)
     for option, value in options.items():
-        commands += (f"--{option.replace('_', '-')}",)
+        # Pump profiles use trailing underscores to distinguish repeated steps.
+        flag = option if job_name == "pumps" else option.replace("_", "-")
+        commands += (f"--{flag}",)
         if value is not None:
             commands += (str(value),)
 

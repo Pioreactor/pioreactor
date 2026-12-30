@@ -1345,6 +1345,29 @@ def test_run_job_rejects_manual_add_media_that_reaches_safety_threshold(
     assert data["error"] == "Requested dose would meet or exceed the reactor safety threshold."
 
 
+def test_run_job_preserves_profile_pump_steps(client: FlaskClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    run = Mock(return_value=SimpleNamespace(id="pump-sequence"))
+    monkeypatch.setattr(unit_api.tasks, "pio_run", run)
+    monkeypatch.setattr(unit_api, "is_rate_limited", lambda _job_name: False)
+    response = client.post(
+        "/unit_api/jobs/run/job_name/pumps",
+        json={"options": {"alt_media": 2, "sleep": 5, "waste": 2, "alt_media_": 1.5}},
+    )
+
+    assert response.status_code == 202
+    assert run.call_args.args == (
+        "pumps",
+        "--alt_media",
+        "2",
+        "--sleep",
+        "5",
+        "--waste",
+        "2",
+        "--alt_media_",
+        "1.5",
+    )
+
+
 def test_run_job_rejects_unknown_request_fields(client, monkeypatch) -> None:
     import pioreactor.web.unit_api as mod
 

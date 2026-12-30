@@ -1053,7 +1053,11 @@ if am_I_leader() or is_testing_env():
             if confirm != "Y":
                 raise click.Abort()
 
-        data = parse_click_arguments(extra_args)
+        # A pump script is an ordered sequence. Parsing it as options drops repeated steps.
+        if job == "pumps":
+            data = structs.ArgsOptionsEnvsConfigOverrides(args=extra_args)
+        else:
+            data = parse_click_arguments(extra_args)
         data.config_overrides = [list(override) for override in config_override]
 
         def _thread_function(unit: str) -> tuple[bool, dict]:
