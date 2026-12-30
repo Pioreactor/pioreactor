@@ -15,6 +15,8 @@ from pioreactor.automations import events as automation_events  # noqa: F401
 from pioreactor.background_jobs.base import LongRunningBackgroundJob
 from pioreactor.config import config
 from pioreactor.config import uses_local_mqtt_bridge
+from pioreactor.pubsub import Client
+from pioreactor.pubsub import create_client
 from pioreactor.pubsub import QOS
 from pioreactor.utils import local_intermittent_storage
 from pioreactor.utils.sqlite_worker import Sqlite3Worker
@@ -90,8 +92,6 @@ class MqttToDBStreamer(LongRunningBackgroundJob):
         )
 
         self.logger.debug(f"Listening to {topics_to_tables}")
-        # MQTT subscriptions are declarations, not one-time constructor work.
-        # start_passive_listeners registers them after initialization and after every reconnect.
         self.topics_and_callbacks = [
             TopicToCallback(
                 topic_to_table.topic,
@@ -99,6 +99,18 @@ class MqttToDBStreamer(LongRunningBackgroundJob):
             )
             for topic_to_table in topics_to_tables
         ]
+
+        # Only data subscriptions should survive a process restart. Never replay job controls.
+        self.ingestion_client = create_client(
+            client_id=f"mqtt-to-db-{unit}",
+            randomize_client_id=False,
+            clean_session=False,
+            on_connect=self._subscribe_to_data,
+            skip_loop=True,
+        )
+        # subscribe_and_callback logs callback errors. Keep consuming subsequent messages.
+        self.ingestion_client.suppress_exceptions = True
+        self.ingestion_client.loop_start()
 
         self.timer = RepeatedTimer(
             60,
@@ -131,6 +143,7 @@ class MqttToDBStreamer(LongRunningBackgroundJob):
 
     def on_disconnected(self) -> None:
         self.timer.cancel()
+        self.ingestion_client.shutdown()
         self.sqliteworker.close()  # close the db safely
 
     def create_on_message_callback(
@@ -190,12 +203,19 @@ class MqttToDBStreamer(LongRunningBackgroundJob):
                 (app, produce_metadata(message.topic).pioreactor_unit, app),
             )
 
-    def start_passive_listeners(self) -> None:
+    def _subscribe_to_data(
+        self, client: Client, userdata: object, flags: object, reason_code: object, properties: object
+    ) -> None:
+        # Paho runs on_connect before dispatching queued messages, including on session resume.
+        if reason_code != 0:
+            self.logger.error(f"MQTT ingestion connection failed: {reason_code}")
+            return
         if am_I_leader():
             self.subscribe_and_callback(
                 self.update_worker_version,
                 f"pioreactor/+/{UNIVERSAL_EXPERIMENT}/monitor/versions",
                 allow_retained=True,
+                client=client,
             )
         for topic_and_callback in self.topics_and_callbacks:
             self.subscribe_and_callback(
@@ -203,6 +223,7 @@ class MqttToDBStreamer(LongRunningBackgroundJob):
                 topic_and_callback.topic,  # this can be a str, or list of str
                 qos=QOS.EXACTLY_ONCE,
                 allow_retained=False,
+                client=client,
             )
 
 

@@ -104,6 +104,7 @@ def create_client(
     port: int = _mqtt_port,
     tls: bool = _mqtt_tls,
     skip_loop: bool = False,
+    randomize_client_id: bool = True,
 ) -> Client:
     """
     Create a MQTT client and connect to a host.
@@ -121,7 +122,7 @@ def create_client(
     client = Client(
         callback_api_version=CallbackAPIVersion.VERSION2,
         # Note: if empty string, paho or mosquitto will autogenerate a good client id.
-        client_id=add_hash_suffix(client_id) if client_id else "",
+        client_id=add_hash_suffix(client_id) if client_id and randomize_client_id else client_id,
         clean_session=clean_session,
         userdata=userdata,
     )

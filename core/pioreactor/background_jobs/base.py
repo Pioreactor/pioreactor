@@ -498,6 +498,7 @@ class _BackgroundJob(metaclass=PostInitCaller):
         subscriptions: list[str] | str,
         allow_retained: bool = True,
         qos: int = QOS.EXACTLY_ONCE,
+        client: Client | None = None,
     ) -> None:
         """
         Parameters
@@ -533,9 +534,11 @@ class _BackgroundJob(metaclass=PostInitCaller):
 
         subscriptions = [subscriptions] if isinstance(subscriptions, str) else subscriptions
 
+        if client is None:
+            client = self.sub_client
         for topic in subscriptions:
-            self.sub_client.message_callback_add(str(topic), wrap_callback(callback))
-            self.sub_client.subscribe(str(topic), qos=qos)
+            client.message_callback_add(str(topic), wrap_callback(callback))
+            client.subscribe(str(topic), qos=qos)
         return
 
     def set_state(self, new_state: JobState) -> None:

@@ -6,6 +6,7 @@ from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
 from pathlib import Path
+from typing import Any
 
 import pioreactor.background_jobs.leader.mqtt_to_db_streaming as m2db
 import pytest
@@ -15,7 +16,9 @@ from pioreactor.automations import temperature  # noqa: F401
 from pioreactor.automations.base import AutomationJob
 from pioreactor.config import config
 from pioreactor.config import temporary_config_change
+from pioreactor.pubsub import Client
 from pioreactor.pubsub import collect_all_logs_of_level
+from pioreactor.pubsub import create_client
 from pioreactor.pubsub import publish
 from pioreactor.utils import local_intermittent_storage
 from pioreactor.utils.timing import current_utc_datetime
@@ -52,6 +55,23 @@ def test_pwm_channels_parse_without_leader_hardware_or_model(
     }
 
 
+@pytest.fixture(autouse=True)
+def isolate_ingestion_sessions(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    # Each test declares its own topic filters. Only restarts within a test share a session.
+    client_ids: set[str] = set()
+
+    def create_test_client(client_id: str, **kwargs: Any) -> Client:
+        client_id = f"pytest-{client_id}"
+        client_ids.add(client_id)
+        return create_client(client_id=client_id, **kwargs)
+
+    monkeypatch.setattr(m2db, "create_client", create_test_client)
+    yield
+    for client_id in client_ids:
+        with create_client(client_id=client_id, randomize_client_id=False, clean_session=True) as client:
+            wait_for_broker(client)
+
+
 @pytest.fixture
 def streaming_database(
     tmp_path: Path, request: pytest.FixtureRequest
@@ -69,6 +89,33 @@ def streaming_database(
             (experiment, current_utc_datetime().isoformat()),
         )
         yield connection.cursor(), experiment
+
+
+@pytest.mark.parametrize("qos", [1, 2])
+def test_writer_resumes_queued_data_without_replaying_control_commands(
+    streaming_database: tuple[sqlite3.Cursor, str], qos: int
+) -> None:
+    cursor, experiment = streaming_database
+    unit = get_unit_name()
+    topic = f"pioreactor/{unit}/{experiment}/probe/value"
+    cursor.execute("CREATE TABLE probe (value INTEGER)")
+
+    def parse(topic: str, payload: bytes) -> dict[str, int]:
+        return {"value": int(payload)}
+
+    parsers = [m2db.TopicToParserToTable(topic, parse, "probe")]
+    with m2db.MqttToDBStreamer(unit, experiment, parsers) as job:
+        wait_for_broker(job.ingestion_client)
+        publish(topic, "1", qos=qos)
+        assert wait_for(lambda: cursor.execute("SELECT value FROM probe").fetchall() == [(1,)])
+
+    publish(topic, "2", qos=qos)
+    publish(f"pioreactor/{unit}/{experiment}/mqtt_to_db_streaming/$state/set", "disconnected", qos=qos)
+
+    with m2db.MqttToDBStreamer(unit, experiment, parsers) as job:
+        assert wait_for(lambda: cursor.execute("SELECT value FROM probe").fetchall() == [(1,), (2,)])
+        wait_for_broker(job.ingestion_client)
+        assert job.state == job.READY
 
 
 def test_offset_log_timestamps_are_stored_as_utc(streaming_database: tuple[sqlite3.Cursor, str]) -> None:
@@ -118,22 +165,21 @@ def test_activity_triggers_merge_readings_without_rowid(
 
 
 @pytest.mark.parametrize("leader", [True, False])
-def test_start_passive_listeners_resubscribes_to_database_topics(
+def test_ingestion_client_resubscribes_to_database_topics(
     monkeypatch: pytest.MonkeyPatch, leader: bool
 ) -> None:
     monkeypatch.setattr(m2db, "am_I_leader", lambda: leader)
     topic = "pioreactor/+/+/od_reading/od2"
     client = FakeMQTTClient()
     job = object.__new__(m2db.MqttToDBStreamer)
-    object.__setattr__(job, "sub_client", client)
     object.__setattr__(
         job,
         "topics_and_callbacks",
         [m2db.TopicToCallback(topic, lambda message: None)],
     )
 
-    job.start_passive_listeners()
-    job.start_passive_listeners()
+    job._subscribe_to_data(client, None, None, 0, None)
+    job._subscribe_to_data(client, None, None, 0, None)
 
     expected = ["pioreactor/+/$experiment/monitor/versions", topic] if leader else [topic]
     assert client.subscriptions == expected * 2
@@ -150,7 +196,7 @@ def assert_streamer_filters_message(experiment: str, payload: bytes) -> None:
         collect_all_logs_of_level("ERROR", "unit", experiment) as errors,
         m2db.MqttToDBStreamer("unit", experiment, [parser]) as job,
     ):
-        wait_for_broker(job.sub_client)
+        wait_for_broker(job.ingestion_client)
         # Send a valid message on the same connection to prove the filter had a chance
         # to process the first message before we assert that it skipped the parser.
         job.publish(f"pioreactor/unit/{experiment}/test_job/some_key", payload, retain=False)
@@ -175,7 +221,7 @@ def test_dosing_and_led_change_events_land_in_db(
 
     monkeypatch.setattr(m2db, "source_to_sinks", [])
     with m2db.start_mqtt_to_db_streaming() as job:
-        wait_for_broker(job.sub_client)
+        wait_for_broker(job.ingestion_client)
         assert led_intensity({"A": 25.0}, unit=unit, experiment=exp, source_of_event="test_suite")
         add_media(
             unit,
@@ -284,7 +330,7 @@ def test_bioreactor_topics_land_in_db(streaming_database: tuple[sqlite3.Cursor, 
     ]
 
     with m2db.MqttToDBStreamer(unit, exp, parsers) as job:
-        wait_for_broker(job.sub_client)
+        wait_for_broker(job.ingestion_client)
         publish(
             f"pioreactor/{unit}/{exp}/bioreactor/current_volume_ml",
             encode(structs.BioreactorValue(timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc), value=13.5)),
@@ -343,7 +389,7 @@ def test_table_does_not_exist_in_db_but_parser_exists_logs_write_error(
         m2db.MqttToDBStreamer(unit, exp, [parser]) as job,
     ):
         # A job can republish its settings on reconnect. Send exactly one write.
-        wait_for_broker(job.sub_client)
+        wait_for_broker(job.ingestion_client)
         publish(f"pioreactor/{unit}/{exp}/test_job/some_key", "where_am_i", qos=1, retain=False)
         assert wait_for(lambda: bool(bucket))
         job.write_stats()
@@ -449,7 +495,7 @@ def test_self_test_events_land_in_db(
     )
 
     with m2db.start_mqtt_to_db_streaming() as job:
-        wait_for_broker(job.sub_client)
+        wait_for_broker(job.ingestion_client)
         publish(topic, encode(result), retain=False)
         assert wait_for(lambda: cursor.execute("SELECT COUNT(*) FROM self_test_results").fetchone() == (1,))
         publish(topic, encode(result), retain=False)
