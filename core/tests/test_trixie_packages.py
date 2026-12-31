@@ -1,10 +1,65 @@
 # -*- coding: utf-8 -*-
 import re
 import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 
 SCRIPT_DIRECTORY = Path(__file__).resolve().parents[1] / "update_scripts" / "upcoming"
+
+
+@pytest.mark.parametrize(
+    ("unit", "bridge", "should_continue"),
+    [("worker", None, True), ("worker", "false", True), ("worker", "true", False), ("leader", None, False)],
+)
+def test_upgrade_when_previously_running_broker_stops(
+    tmp_path: Path, unit: str, bridge: str | None, should_continue: bool
+) -> None:
+    # On 26.13.0 a joined leader-worker can still have a running broker. The new
+    # ExecCondition skips it during package installation, before post_update.sh.
+    (tmp_path / "config.ini").write_text(
+        "[cluster.topology]\nleader_hostname=leader\nleader_address=leader.local\n"
+    )
+    if bridge is not None:
+        (tmp_path / "unit_config.ini").write_text(f"[mqtt]\nlocal_bridge={bridge}\n")
+    for helper in ("install-local-mqtt-bridge.sh", "install-browser-mqtt.sh", "install-trixie-packages.sh"):
+        (tmp_path / helper).touch()
+    script = (SCRIPT_DIRECTORY / "update.sh").read_text().replace("/home/pioreactor/", f"{tmp_path}/")
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            """
+            export HOSTNAME=$1 TESTING=0 GLOBAL_CONFIG=$PWD/config.ini LOCAL_CONFIG=$PWD/unit_config.ini
+            python_bin=$2
+            sudo() { shift 4; "$python_bin" "$@"; }
+            dpkg-query() { echo installed; }
+            sha256sum() { :; }
+            systemctl() {
+                case "$1" in
+                    show) echo 836 ;;
+                    daemon-reload) : ;;
+                    is-active) return 3 ;;
+                    *) exit 99 ;;
+                esac
+            }
+            """
+            + script,
+            "update.sh",
+            unit,
+            sys.executable,
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    if should_continue:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode != 0
+        assert "Mosquitto is not active" in result.stderr
 
 
 def test_trixie_release_packages_cover_all_targets() -> None:

@@ -25,7 +25,16 @@ if [[ -n ${broker_pid:-} && $broker_pid != 0 ]]; then
     if [[ $before != "$(broker_config)" && $broker_pid == "$(systemctl show -p MainPID --value mosquitto.service)" ]]; then
         systemctl try-restart mosquitto.service
     fi
-    systemctl is-active --quiet mosquitto.service
+    # The new ExecCondition skips a joined worker until post_update.sh enables its bridge.
+    if ! systemctl is-active --quiet mosquitto.service; then
+        sudo -u pioreactor -i /opt/pioreactor/venv/bin/python - <<'PY'
+from pioreactor.config import uses_local_mqtt_bridge
+from pioreactor.whoami import am_I_leader
+
+if am_I_leader() or uses_local_mqtt_bridge():
+    raise SystemExit("Mosquitto is not active after the package upgrade.")
+PY
+    fi
 fi
 
 # Sample the volume and alt-media charts, like the OD charts. Without this, they load every row of the experiment.
