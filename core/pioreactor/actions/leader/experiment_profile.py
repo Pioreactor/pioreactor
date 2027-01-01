@@ -411,14 +411,16 @@ def wrapped_execute_action(
 
 def chain_functions(*funcs: Callable[[], None]) -> Callable[[], None]:
     def combined_function() -> None:
-        for func in funcs:
-            time.sleep(0.01)  # add a tiny sleep to avoid overloading webservers
+        for i, func in enumerate(funcs):
+            if i:
+                time.sleep(0.01)  # pace requests between workers
             func()
 
     return combined_function
 
 
 def common_wrapped_execute_action(
+    workers: tuple[pt.Unit, ...],
     experiment: pt.Experiment,
     job_name: str,
     global_env: Env,
@@ -430,7 +432,7 @@ def common_wrapped_execute_action(
     dry_run: bool = False,
 ) -> Callable[..., None]:
     actions_to_execute = []
-    for worker in get_active_workers_in_experiment(experiment):
+    for worker in workers:
         actions_to_execute.append(
             wrapped_execute_action(
                 worker,
@@ -1055,12 +1057,17 @@ def execute_experiment_profile(
 
         action_metrics = ActionMetrics()
 
+        # Snapshot targets only for this schedule. Each action still checks its assignment.
+        common_workers = None
         for job_name, job in profile.common.jobs.items():
             for action in job.actions:
+                if common_workers is None:
+                    common_workers = get_active_workers_in_experiment(experiment)
                 sched.enter(
                     delay=time_to_seconds(coalesce(action.t, action.hours_elapsed)),
                     priority=get_simple_priority(action),
                     action=common_wrapped_execute_action(
+                        common_workers,
                         experiment,
                         job_name,
                         global_env,
@@ -1113,15 +1120,11 @@ def execute_experiment_profile(
         logger.debug("Starting execution of actions.")
 
         try:
-            # try / finally to handle keyboard interrupts
-
-            # the below is so the schedule can be canceled by setting the event.
-            while not mananged_job.exit_event.wait(timeout=0):
+            while not mananged_job.exit_event.is_set():
                 next_event_in = sched.run(blocking=False)
-                if next_event_in is not None:
-                    time.sleep(min(0.25, next_event_in))
-                else:
+                if next_event_in is None:
                     break
+                mananged_job.exit_event.wait(next_event_in)
         finally:
             if mananged_job.exit_event.is_set():
                 # ended early

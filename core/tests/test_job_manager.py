@@ -417,3 +417,20 @@ def test_count_running_jobs_excludes_stopped_jobs_and_optionally_services(job_ma
     job_manager.set_not_running(ordinary)
     assert job_manager.count_running_jobs(include_long_running_jobs=True) == 1
     assert job_manager.count_running_jobs(include_long_running_jobs=False) == 0
+
+
+def test_active_history_uses_partial_index_and_excludes_retired_jobs(
+    job_manager: JobManager, job_id: int
+) -> None:
+    statements: list[str] = []
+    job_manager.conn.set_trace_callback(statements.append)
+    try:
+        active = job_manager.list_job_history(running_only=True)
+    finally:
+        job_manager.conn.set_trace_callback(None)
+    assert job_id in {row[0] for row in active}
+    plan = job_manager.conn.execute("EXPLAIN QUERY PLAN " + statements[-1]).fetchall()
+    assert any("idx_pio_job_metadata_active_history" in row[3] for row in plan)
+    job_manager.set_not_running(job_id)
+    assert job_id not in {row[0] for row in job_manager.list_job_history(running_only=True)}
+    assert job_id in {row[0] for row in job_manager.list_job_history()}

@@ -77,6 +77,7 @@ class JobManager:
 
         CREATE INDEX IF NOT EXISTS idx_pio_job_metadata_is_running ON pio_job_metadata(is_running);
         CREATE INDEX IF NOT EXISTS idx_pio_job_metadata_is_running_experiment ON pio_job_metadata(is_running, experiment);
+        CREATE INDEX IF NOT EXISTS idx_pio_job_metadata_active_history ON pio_job_metadata(started_at DESC) WHERE ended_at IS NULL;
         CREATE INDEX IF NOT EXISTS idx_pio_job_metadata_job_name ON pio_job_metadata(job_name);
 
         CREATE INDEX IF NOT EXISTS idx_pio_job_published_settings_job_id ON pio_job_published_settings(job_id);

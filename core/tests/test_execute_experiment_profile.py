@@ -74,6 +74,15 @@ def profile_clock(monkeypatch: pytest.MonkeyPatch) -> None:
         nonlocal elapsed
         elapsed += seconds
 
+    class ProfileEvent(Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            if timeout is None:
+                return super().wait()
+            if not self.is_set():
+                advance(timeout)
+            return self.is_set()
+
+    monkeypatch.setattr("pioreactor.utils.Event", ProfileEvent)
     monkeypatch.setattr(experiment_profile_module, "scheduler", lambda: scheduler(now, advance))
     monkeypatch.setattr(experiment_profile_module, "perf_counter", now)
     monkeypatch.setattr(experiment_profile_module, "time", SimpleNamespace(sleep=advance))
@@ -2109,3 +2118,76 @@ def test_push_labels_to_ui_logs_failures_and_continues_to_remaining_labels() -> 
     first_warning, second_warning = (call.args[0] for call in logger.warning.call_args_list)
     assert "unit1" in first_warning and "connection refused" in first_warning
     assert "unit2" in second_warning and "Database is locked." in second_warning
+
+
+def test_common_action_paces_only_between_workers(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str | float] = []
+    monkeypatch.setattr(experiment_profile_module.time, "sleep", calls.append)
+    experiment_profile_module.chain_functions(lambda: calls.append("a"), lambda: calls.append("b"))()
+    assert calls == ["a", 0.01, "b"]
+
+
+def test_common_targets_are_per_schedule_and_assignments_are_live() -> None:
+    experiment = "_testing_experiment"
+    profile = Profile(
+        version="1.0",
+        experiment_profile_name="common",
+        common=CommonBlock(
+            jobs={
+                "stirring": Job(actions=[Pause(t="0s")]),
+                "od_reading": Job(actions=[Pause(t="1s")]),
+            }
+        ),
+    )
+    with (
+        patch.object(experiment_profile_module, "load_and_verify_profile", return_value=profile),
+        patch.object(
+            experiment_profile_module, "get_active_workers_in_experiment", side_effect=[(), ("unit1",)]
+        ) as discover,
+        patch.object(
+            experiment_profile_module,
+            "get_assignment_from_leader",
+            side_effect=[{"experiment": experiment}, {"experiment": "moved"}],
+        ) as assignment,
+        capture_requests() as requests,
+    ):
+        execute_experiment_profile("profile.yaml", experiment)
+        assert discover.call_count == 1
+        assignment.assert_not_called()
+        execute_experiment_profile("profile.yaml", experiment)
+    assert discover.call_count == 2
+    assert assignment.call_count == 2
+    assert len(requests) == 1
+    assert "stirring" in requests[0].path
+
+
+def test_profile_waits_until_deadline_and_refreshes_workers_on_stop() -> None:
+    profile = Profile(
+        version="1.0",
+        experiment_profile_name="sparse",
+        common=CommonBlock(jobs={"stirring": Job(actions=[Pause(t="60s")])}),
+    )
+    event = Event()
+    waits: list[float] = []
+
+    def cancel(timeout: float) -> bool:
+        waits.append(timeout)
+        event.set()
+        return True
+
+    with (
+        patch.object(experiment_profile_module, "load_and_verify_profile", return_value=profile),
+        patch.object(
+            experiment_profile_module, "get_active_workers_in_experiment", side_effect=[("old",), ("new",)]
+        ),
+        patch.object(experiment_profile_module, "ClusterJobManager") as manager,
+        patch.object(experiment_profile_module, "get_assignment_from_leader") as assignment,
+        patch("pioreactor.utils.Event", return_value=event),
+        patch.object(event, "wait", side_effect=cancel),
+    ):
+        execute_experiment_profile("profile.yaml", "_testing_experiment")
+    assert waits == [60.0]
+    assignment.assert_not_called()
+    cleanup = manager.return_value.__enter__.return_value.kill_jobs
+    cleanup.assert_called_once()
+    assert cleanup.call_args.args[0] == ("new",)
