@@ -155,15 +155,20 @@ class GrowthRateCalculator(BackgroundJob):
         self._dosing_topic = f"pioreactor/{unit}/{experiment}/events/dosing"
         self._growth_rate_event_messages: Queue[pt.MQTTMessage] = Queue()
 
+    def _enqueue_growth_rate_event(self, message: pt.MQTTMessage) -> None:
+        if self.state == self.READY or message.topic == self._dosing_topic:
+            self._growth_rate_event_messages.put(message)
+
     def start_passive_listeners(self) -> None:
         self.subscribe_and_callback(
-            self._growth_rate_event_messages.put,
+            self._enqueue_growth_rate_event,
             [self._od_topic, self._dosing_topic],
             allow_retained=False,
         )
 
     def stream_mqtt_growth_rate_events(self) -> Iterator[structs.ODReadings | structs.DosingEvent]:
         od_message_count = 0
+        last_timestamp: datetime | None = None
 
         while not self._blocking_event.is_set():
             try:
@@ -180,16 +185,12 @@ class GrowthRateCalculator(BackgroundJob):
                     raise ValueError(f"Unexpected MQTT topic: {message.topic}")
 
                 # An empty payload clears the previous OD value; it is not an observation.
-                if not message.payload:
-                    continue
-
-                od_message_count += 1
-                if od_message_count <= INITIAL_OD_OBSERVATIONS_TO_SKIP:
+                if self.state != self.READY or not message.payload:
                     continue
 
                 if self._use_fused_od:
                     fused = decode(message.payload, type=structs.ODFused)
-                    yield structs.ODReadings(
+                    readings = structs.ODReadings(
                         timestamp=fused.timestamp,
                         ods={
                             FUSED_PD_CHANNEL: structs.RawODReading(
@@ -202,7 +203,15 @@ class GrowthRateCalculator(BackgroundJob):
                         },
                     )
                 else:
-                    yield decode(message.payload, type=structs.ODReadings)
+                    readings = decode(message.payload, type=structs.ODReadings)
+
+                # Replays must not advance startup, warmup, or the live filter.
+                if last_timestamp is not None and readings.timestamp <= last_timestamp:
+                    continue
+                last_timestamp = readings.timestamp
+                od_message_count += 1
+                if od_message_count > INITIAL_OD_OBSERVATIONS_TO_SKIP:
+                    yield readings
             except DecodeError as error:
                 self.logger.warning(f"Failed to decode message: {error}")
                 continue

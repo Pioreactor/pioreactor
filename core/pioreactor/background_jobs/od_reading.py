@@ -1536,8 +1536,9 @@ class ODReader(BackgroundJob):
         # let a camera cleanup overwrite OD illumination or leave IR in a non-idle state.
         with led_utils.lock_leds_temporarily([self.ir_channel, *self.non_ir_led_channels]) as lock_owner:
             try:
+                led_state = self.ir_led_on_and_rest_off_state
                 with led_utils.change_leds_intensities_temporarily(
-                    desired_state=self.ir_led_on_and_rest_off_state,
+                    desired_state=led_state,
                     unit=self.unit,
                     experiment=self.experiment,
                     source_of_event=self.job_name,
@@ -1551,7 +1552,7 @@ class ODReader(BackgroundJob):
                                 "od_reading.config", "duration_between_led_off_and_od_reading", fallback=0.125
                             )
                         )
-                    raw_od_readings = self._read_from_adc()
+                    raw_od_readings = self._read_from_adc(led_state[self.ir_channel])
                     raw_od_readings = self.blank_transformer(raw_od_readings)
             finally:
                 # Release the lock only after OD has forced its illumination off.
@@ -1670,7 +1671,7 @@ class ODReader(BackgroundJob):
             self.clean_up()
             raise KeyError("`IR` value not found in section.")
 
-    def _read_from_adc(self) -> structs.ODReadings:
+    def _read_from_adc(self, ir_led_intensity: float) -> structs.ODReadings:
         """
         Read from the ADC. This function normalizes by the IR ref.
 
@@ -1697,7 +1698,7 @@ class ODReader(BackgroundJob):
             ods={
                 pd: structs.RawODReading(
                     od=self.ir_led_reference_transformer.transform(raw_pd_reading.reading),
-                    ir_led_intensity=self.ir_led_intensity,
+                    ir_led_intensity=ir_led_intensity,
                     angle=self.channel_angle_map[pd],
                     channel=pd,
                     timestamp=ts,

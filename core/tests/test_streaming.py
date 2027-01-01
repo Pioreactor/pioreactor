@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+from datetime import timedelta
 from threading import Event
 from threading import Thread
 from types import SimpleNamespace
@@ -36,7 +37,15 @@ def test_growth_rate_calculator_subscribes_to_od_and_dosing_on_its_existing_clie
             assert calculator.state == calculator.READY
             assert len(matching_calls) == 1
             assert matching_calls[0].args[0] is calculator
-            assert matching_calls[0].args[1] == calculator._growth_rate_event_messages.put
+            callback = matching_calls[0].args[1]
+            calculator.set_state(calculator.SLEEPING)
+            callback(SimpleNamespace(topic=od_topic))
+            callback(SimpleNamespace(topic=dosing_topic))
+            calculator.set_state(calculator.READY)
+            callback(SimpleNamespace(topic=od_topic))
+            assert calculator._growth_rate_event_messages.get_nowait().topic == dosing_topic
+            assert calculator._growth_rate_event_messages.get_nowait().topic == od_topic
+            assert calculator._growth_rate_event_messages.empty()
             assert matching_calls[0].kwargs == {"allow_retained": False}
 
 
@@ -44,10 +53,10 @@ def test_growth_rate_calculator_stream_preserves_raw_event_order_and_skip_contra
     timestamp = current_utc_datetime()
     readings = [
         structs.ODReadings(
-            timestamp=timestamp,
+            timestamp=timestamp + timedelta(seconds=i),
             ods={
                 "1": structs.RawODReading(
-                    timestamp=timestamp,
+                    timestamp=timestamp + timedelta(seconds=i),
                     angle="90",
                     od=od,
                     channel="1",
@@ -55,7 +64,7 @@ def test_growth_rate_calculator_stream_preserves_raw_event_order_and_skip_contra
                 )
             },
         )
-        for od in (0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6)
+        for i, od in enumerate((0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6))
     ]
     dosing_event = structs.DosingEvent(
         volume_change=1.0,
@@ -80,7 +89,7 @@ def test_growth_rate_calculator_stream_preserves_raw_event_order_and_skip_contra
             calculator._growth_rate_event_messages.put(
                 SimpleNamespace(topic=dosing_topic, payload=encode(dosing_event), retain=False)
             )
-            for reading in readings[1:]:
+            for reading in [*readings[1:6], readings[5], readings[6]]:
                 calculator._growth_rate_event_messages.put(
                     SimpleNamespace(topic=od_topic, payload=encode(reading), retain=False)
                 )
@@ -98,7 +107,6 @@ def test_growth_rate_calculator_stream_preserves_raw_event_order_and_skip_contra
 
 def test_growth_rate_calculator_stream_preserves_fused_od_readings_contract() -> None:
     timestamp = current_utc_datetime()
-    fused = structs.ODFused(od_fused=0.42, timestamp=timestamp)
     od_topic = "pioreactor/unit/experiment/od_reading/od_fused"
 
     with (
@@ -109,7 +117,8 @@ def test_growth_rate_calculator_stream_preserves_fused_od_readings_contract() ->
         patch.object(GrowthRateCalculator, "subscribe_and_callback", autospec=True),
     ):
         with GrowthRateCalculator(unit="unit", experiment="experiment") as calculator:
-            for _ in range(6):
+            for i in (5, 4, 3, 2, 1, 1, 0):
+                fused = structs.ODFused(od_fused=0.42, timestamp=timestamp - timedelta(seconds=i))
                 calculator._growth_rate_event_messages.put(
                     SimpleNamespace(topic=od_topic, payload=encode(fused), retain=False)
                 )

@@ -107,18 +107,18 @@ class TestGrowthRateCalculating:
                     message.payload = payload
                     calc._growth_rate_event_messages.put(message)
 
-                def od_payload(od: float) -> bytes:
-                    timestamp = "2010-01-01T12:00:00.000Z"
+                def od_payload(od: float, index: int) -> bytes:
+                    timestamp = f"2010-01-01T12:00:{index:02d}.000Z"
                     if use_fused_od:
                         return encode(structs.ODFused(od_fused=od, timestamp=to_datetime(timestamp)))
                     return create_encoded_od_raw_batched(["1"], [od], ["90"], timestamp=timestamp)
 
-                for _ in range(initial_observations_to_skip):
+                for i in range(initial_observations_to_skip):
                     enqueue(b"")
-                    enqueue(od_payload(0.1))
+                    enqueue(od_payload(0.1, i))
                 enqueue(b"")
                 enqueue(b"invalid JSON")
-                enqueue(od_payload(0.5))
+                enqueue(od_payload(0.5, initial_observations_to_skip))
 
                 with patch.object(calc.logger, "warning") as warning:
                     events = calc.stream_mqtt_growth_rate_events()

@@ -245,7 +245,7 @@ def test_set_target_rpm_while_paused_does_not_restart_stirring(monkeypatch) -> N
     set_duty_cycle_calls: list[float] = []
     object.__setattr__(
         stirrer,
-        "set_duty_cycle",
+        "_write_duty_cycle",
         lambda value: set_duty_cycle_calls.append(value),
     )
 
@@ -656,7 +656,34 @@ def test_waking_from_sleep_while_dodging_waits_for_the_next_od_reading() -> None
         assert st.duty_cycle == pytest.approx(35.0)
 
 
-def test_dodging_without_rpm_feedback_pauses_and_resumes() -> None:
+@pytest.mark.parametrize("resume", [False, True])
+def test_pause_invalidates_in_flight_rpm(monkeypatch: pytest.MonkeyPatch, resume: bool) -> None:
+    with start_stirring(500, unit, "test_in_flight_rpm") as st:
+
+        def estimate(duration: float) -> float:
+            st.set_state(st.SLEEPING)
+            if resume:
+                st.set_state(st.READY)
+            return 462.0
+
+        monkeypatch.setattr(st.rpm_calculator, "estimate", estimate)
+        assert st.poll(1) is None
+        assert st.measured_rpm.measured_rpm == 0
+
+
+@pytest.mark.parametrize("requested", [0.0, 23.0])
+def test_manual_duty_survives_pause(requested: float) -> None:
+    with start_stirring(None, unit, "test_manual_pause", use_rpm=False, duty_cycle=40) as st:
+        st.set_duty_cycle(requested)
+        st.set_state(st.SLEEPING)
+        assert st.duty_cycle == 0
+        st.set_state(st.READY)
+        assert st.duty_cycle == st.pwm.duty_cycle == requested
+
+
+@pytest.mark.parametrize("requested", [0.0, 23.0])
+@pytest.mark.parametrize("during_rpm", [0, 400])
+def test_dodging_without_rpm_feedback_pauses_and_resumes(requested: float, during_rpm: int) -> None:
     exp = "test_dodging_without_rpm_feedback_pauses_and_resumes"
 
     with start_stirring(
@@ -666,14 +693,21 @@ def test_dodging_without_rpm_feedback_pauses_and_resumes() -> None:
         use_rpm=False,
         enable_dodging_od=True,
         duty_cycle=40.0,
-        target_rpm_during_od_reading=0,
+        target_rpm_during_od_reading=during_rpm,
     ) as st:
+        st.set_duty_cycle(requested)
         st.currently_dodging_od = True
         st.action_to_do_before_od_reading()
         assert st.duty_cycle == 0
 
         st.action_to_do_after_od_reading()
-        assert st.duty_cycle == pytest.approx(40.0)
+        assert st.duty_cycle == st.pwm.duty_cycle == requested
+
+        st.action_to_do_before_od_reading()
+        st.set_duty_cycle(25)
+        assert st.pwm.duty_cycle == 0
+        st.action_to_do_after_od_reading()
+        assert st.duty_cycle == st.pwm.duty_cycle == 25
 
 
 def test_block_until_rpm_is_close_to_target_will_timeout() -> None:

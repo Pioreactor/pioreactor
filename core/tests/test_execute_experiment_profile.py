@@ -1164,7 +1164,7 @@ def test_execute_experiment_profile_pause_and_resume_actions(
 
 @patch("pioreactor.actions.leader.experiment_profile._load_experiment_profile")
 def test_execute_experiment_profile_dry_run_skips_job_mutations(
-    mock__load_experiment_profile,
+    mock__load_experiment_profile: MagicMock,
 ) -> None:
     experiment = "_testing_experiment"
 
@@ -1174,9 +1174,11 @@ def test_execute_experiment_profile_dry_run_skips_job_mutations(
         plugins=[],
         pioreactors={
             "unit1": PioreactorSpecificBlock(
+                label="preview",
                 jobs={
                     "jobbing": Job(
                         actions=[
+                            Log(t="0s", options=_LogOptions(message="preview")),
                             Start(hours_elapsed=0),
                             Update(hours_elapsed=0.1 / 60 / 60, options={"target_rpm": 500}),
                             Pause(hours_elapsed=0.2 / 60 / 60),
@@ -1184,7 +1186,7 @@ def test_execute_experiment_profile_dry_run_skips_job_mutations(
                             Stop(hours_elapsed=0.4 / 60 / 60),
                         ]
                     ),
-                }
+                },
             ),
         },
         metadata=Metadata(author="test_author"),
@@ -1311,14 +1313,26 @@ def test_repeat_block(mock__load_experiment_profile) -> None:
 
 
 @patch("pioreactor.actions.leader.experiment_profile._load_experiment_profile")
-def test_repeat_respects_every_and_time_literals(mock__load_experiment_profile) -> None:
+@pytest.mark.parametrize(
+    "every,limit,count",
+    [
+        ("0.01s", "0.03s", 3),
+        ("0.3s", "0.9s", 3),
+        ("0.09m", "0.27m", 3),
+        ("5.4s", "16.2s", 3),
+        ("0.3s", "0.900001s", 4),
+    ],
+)
+def test_repeat_respects_every_and_time_literals(
+    mock__load_experiment_profile: MagicMock, every: str, limit: str, count: int
+) -> None:
     experiment = "_testing_experiment"
 
     start = Start(t="0s")
     repeat = Repeat(
         t="0s",
-        every="0.01s",
-        max_time="0.03s",
+        every=every,
+        max_time=limit,
         actions=[Update(t="0s", options={"setting": "1"})],
     )
 
@@ -1347,7 +1361,7 @@ def test_repeat_respects_every_and_time_literals(mock__load_experiment_profile) 
         if b.path == "/api/workers/unit1/jobs/update/job_name/jobbing/experiments/_testing_experiment"
     ]
 
-    assert len(updates) == 3
+    assert len(updates) == count
 
 
 @patch("pioreactor.actions.leader.experiment_profile._load_experiment_profile")

@@ -1852,7 +1852,7 @@ def test_od_reader_pauses_local_dosing_automation_when_ir_reference_is_noisy(moc
     od.ir_led_reference_transformer.update.return_value = False
     od.ir_led_reference_transformer.transform.side_effect = lambda reading: reading
 
-    od._read_from_adc()
+    od._read_from_adc(od.ir_led_intensity)
 
     assert published_messages == [
         (
@@ -2747,7 +2747,7 @@ def test_od_reading_forces_ir_off_before_unlock_on_success_and_exception(
         monkeypatch.setattr(
             od,
             "_read_from_adc",
-            lambda: (_ for _ in ()).throw(RuntimeError("synthetic reading failure")),
+            lambda _intensity: (_ for _ in ()).throw(RuntimeError("synthetic reading failure")),
         )
         with pytest.raises(RuntimeError, match="synthetic reading failure"):
             od.record_from_adc()
@@ -2780,7 +2780,7 @@ def test_calibration_failure_clears_previous_od_state(monkeypatch) -> None:
         calibration=False,
         estimator=False,
     ) as od_job:
-        monkeypatch.setattr(od_job, "_read_from_adc", lambda: raw_reading)
+        monkeypatch.setattr(od_job, "_read_from_adc", lambda _intensity: raw_reading)
         od_job.calibration_transformer = FlakyCalibrationTransformer()
 
         first = od_job.record_from_adc()
@@ -2819,7 +2819,7 @@ def test_fused_od_is_cleared_when_estimator_returns_none(monkeypatch) -> None:
         calibration=False,
         estimator=False,
     ) as od_job:
-        monkeypatch.setattr(od_job, "_read_from_adc", lambda: raw_reading)
+        monkeypatch.setattr(od_job, "_read_from_adc", lambda _intensity: raw_reading)
         od_job.estimator_transformer = FlakyEstimatorTransformer()
         published_od_fused_values: list[structs.ODFused | None] = []
         original_publish_setting = od_job._publish_setting
@@ -3012,3 +3012,18 @@ def test_start_od_reading_with_two_channels_at_the_same_angle_loads_calibration_
     ) as od:
         assert loaded_devices == ["od90"]
         assert list(od.calibration_transformer.models) == ["1"]
+
+
+def test_ir_intensity_matches_the_pulse(monkeypatch: pytest.MonkeyPatch) -> None:
+    with start_od_reading(make_channels("90", "REF"), interval=None, fake_data=True, calibration=False) as od:
+        initial = od.ir_led_intensity
+        updated = initial - 5
+        take_reading = od.adc_reader.take_reading
+
+        def change_intensity() -> dict:
+            od.ir_led_intensity = updated
+            return take_reading()
+
+        monkeypatch.setattr(od.adc_reader, "take_reading", change_intensity)
+        assert od.record_from_adc().ods["1"].ir_led_intensity == initial
+        assert od.record_from_adc().ods["1"].ir_led_intensity == updated

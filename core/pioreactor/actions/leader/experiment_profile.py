@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import math
 import random
 import time
 from pathlib import Path
@@ -570,6 +571,8 @@ def repeat(
     # Current invariant: parsed profile structs are immutable definitions;
     # repeat progress belongs to each unit-specific execution callback.
     completed_loops = 0
+    every_seconds = time_to_seconds(every)
+    limit = time_to_seconds(max_time) if max_time is not None else None
 
     def _callable() -> None:
         # first check if the Pioreactor is still part of the experiment.
@@ -587,7 +590,7 @@ def repeat(
             while_, current_env
         ):
             for action in actions:
-                if time_to_seconds(coalesce(action.t, action.hours_elapsed)) > time_to_seconds(every):
+                if time_to_seconds(coalesce(action.t, action.hours_elapsed)) > every_seconds:
                     logger.warning(
                         f"Action {action} start time is greater than the Repeat's cycle time, so it can't ever run. Skipping."
                     )
@@ -612,9 +615,11 @@ def repeat(
                 )
 
             completed_loops += 1
-            if (max_time is None) or (completed_loops * time_to_seconds(every) < time_to_seconds(max_time)):
+            elapsed = completed_loops * every_seconds
+            # Converting units and multiplying can round an exact boundary down by a few ulps.
+            if limit is None or (elapsed < limit and not math.isclose(elapsed, limit, rel_tol=1e-15)):
                 schedule.enter(
-                    delay=time_to_seconds(every),
+                    delay=every_seconds,
                     priority=get_simple_priority(repeat_action),
                     action=repeat_callback,
                 )
@@ -661,6 +666,9 @@ def log(
             "task": parent_job.job_key,
             "source_": "app",
         }
+        if dry_run:
+            logger.debug(f"{action_count}. DRY-RUN: Would log `{body['message']}`")
+            return
         response = post_into_leader(f"/api/workers/{unit}/experiments/{experiment}/logs", json=body)
         _raise_for_worker_error(response)
 
@@ -1079,7 +1087,7 @@ def execute_experiment_profile(
                 continue
 
             pioreactor_specific_block = profile.pioreactors[unit_]
-            if pioreactor_specific_block.label is not None:
+            if not dry_run and pioreactor_specific_block.label is not None:
                 label = pioreactor_specific_block.label
                 push_labels_to_ui(experiment, {unit_: label}, logger)
 
