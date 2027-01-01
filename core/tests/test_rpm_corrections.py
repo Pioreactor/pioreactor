@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Replay captured Hall intervals, rounded as in the logs."""
+from threading import RLock
 from unittest.mock import MagicMock
 
 import pytest
@@ -18,6 +19,7 @@ def make_stirrer() -> Stirrer:
         "state": JobState.READY,
         "currently_dodging_od": False,
         "duty_cycle": 20.0,
+        "duty_cycle_lock": RLock(),
         "target_rpm": 300.0,
         "rpm_calculator": RpmFromFrequency(),
         "logger": MagicMock(),
