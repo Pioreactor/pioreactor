@@ -56,7 +56,7 @@ function Tube({ tube }) {
       <>
         <strong>{label}</strong><br />
         {pumpHardwareLabel(pump)}<br />
-        {trackingLabel && trackingLabel + ' · '}{active ? 'Running' : 'Idle'}
+        {trackingLabel && trackingLabel + ': '}{active ? 'Running' : 'Idle'}
       </>
     }>
       {content}

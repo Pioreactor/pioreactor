@@ -182,7 +182,6 @@ function Overview(props) {
     () => [...unitNames, ...historicalUnitNames.filter((unit) => !unitNames.includes(unit))],
     [unitNames, historicalUnitNames],
   )
-  const colorChoiceUnitNames = useMemo(() => sortNatural(colorUnitNames), [colorUnitNames])
   // Seed colors in the server's sorted worker order so they don't depend on which chart's history loads first.
   const unitsColorMap = useMemo(
     () => createUnitColorMap(colorUnitNames, chartPreferences.unitColors),
@@ -219,7 +218,7 @@ function Overview(props) {
           chartPreferences={chartPreferences}
           experiment={experimentMetadata.experiment}
           relabelMap={relabelMap}
-          units={colorChoiceUnitNames}
+          units={colorUnitNames}
         />
       }
     />

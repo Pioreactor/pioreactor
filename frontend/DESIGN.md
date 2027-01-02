@@ -119,6 +119,9 @@ Legends always use circular color swatches, regardless of line or scatter render
 
 ### UI copy
 
+- UI text must never use the middle dot (U+00B7). Use commas between fields,
+  parentheses for details, or a colon between a label and its value.
+
 - Page titles, section headings, dialog titles, and warning labels use sentence
   case. Preserve capitalization only for proper names such as Pioreactor.
 - Write the product term as `Self-test` at the start of a label or title and

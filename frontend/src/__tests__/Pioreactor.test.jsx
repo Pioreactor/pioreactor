@@ -107,7 +107,7 @@ describe("Pioreactor page for a worker outside the selected experiment", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
     fireEvent.click(await screen.findByRole("button", {name: "Pumps"}));
     expect(await screen.findByText("water")).toBeInTheDocument();
-    expect(screen.getByText("Peristaltic · PWM port 2")).toBeInTheDocument();
+    expect(screen.getByText("Peristaltic (PWM port 2)")).toBeInTheDocument();
     expect(screen.getByText("Aeration")).toBeInTheDocument();
     expect(screen.getByRole("button", {name: "Recalibrate"})).toBeEnabled();
     expect(screen.getAllByRole("button", {name: "Remove"})).toHaveLength(2);

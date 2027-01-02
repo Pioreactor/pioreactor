@@ -285,7 +285,7 @@ function Chart(props) {
       const relabel = (unitName) => relabelMap?.[unitName] || unitName;
       if (overlays[name]?.constant) return { head: overlays[name].label, tail: "" };
       if (overlays[name]) {
-        return { head: relabel(overlays[name].unitName), tail: ` · ${overlays[name].label}` };
+        return { head: relabel(overlays[name].unitName), tail: ` ${overlays[name].label}` };
       }
       const { base, suffix } = isPartitionedBySensor
         ? splitPartitionedName(name)

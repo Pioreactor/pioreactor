@@ -283,7 +283,7 @@ test("offers only installable models and installs Peristaltic on the selected wo
   global.fetch.mockResolvedValueOnce(response({pumps: [{...values, id: "pump_1"}], ports: ["3","4"], hat:"1.5"}));
   fireEvent.click(screen.getByRole("button", {name: "Add pump"}));
   expect(await screen.findByText("glucose")).toBeInTheDocument();
-  expect(screen.getByText("Peristaltic · PWM port 2")).toBeInTheDocument();
+  expect(screen.getByText("Peristaltic (PWM port 2)")).toBeInTheDocument();
   expect(global.fetch).toHaveBeenCalledWith("/api/workers/worker1/pumps", expect.objectContaining({
     method: "POST", body: JSON.stringify({action: "add", pump_id: "", values: {port:"2",name:"glucose",tracking:"inflow",role:null}})
   }));
@@ -305,7 +305,7 @@ test("installs and edits a generic PWM pump using the liquid pump form", async (
   const values = {model: "generic-pwm", port: "2", name: "feed", tracking: "inflow", role: null};
   global.fetch.mockResolvedValueOnce(response({pumps: [{...values, id: "pump_1"}], ports: ["3","4"], hat: "1.5"}));
   fireEvent.click(screen.getByRole("button", {name: "Add pump"}));
-  expect(await screen.findByText("Generic PWM pump · PWM port 2")).toBeInTheDocument();
+  expect(await screen.findByText("Generic PWM pump (PWM port 2)")).toBeInTheDocument();
   expect(global.fetch).toHaveBeenCalledWith("/api/workers/worker1/pumps", expect.objectContaining({
     method: "POST", body: JSON.stringify({action: "add", pump_id: "", values})
   }));
@@ -479,7 +479,7 @@ test.each(["1.2", "1.5"])("swaps ports with another pump on HAT v%s when every p
   expect(screen.getByText("drain will move to port 3. Check that the wiring matches.")).toBeInTheDocument();
   global.fetch.mockResolvedValueOnce(response({pumps: [{...feed, port: "2"}, {...pumps[1], port: "3"}], ports: [], hat}));
   fireEvent.click(screen.getByRole("button", {name: "Save changes"}));
-  expect(await screen.findByText("Peristaltic · PWM port 2")).toBeInTheDocument();
+  expect(await screen.findByText("Peristaltic (PWM port 2)")).toBeInTheDocument();
   expect(global.fetch).toHaveBeenCalledWith("/api/workers/worker1/pumps", expect.objectContaining({
     body: JSON.stringify({action: "edit", pump_id: "pump_feed", values: {port: "2", name: "Feed", tracking: "inflow", role: "media"}}),
   }));

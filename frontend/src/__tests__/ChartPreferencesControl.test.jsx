@@ -105,6 +105,15 @@ test("reset restores config inheritance", async () => {
 });
 
 
+test("former units sort into the list without shifting current units’ automatic colors", () => {
+  renderControl({}, { units: ["unit1", "unit4", "unit2"] });
+  fireEvent.click(screen.getByRole("button", { name: "Customize Overview charts for this experiment" }));
+  const rows = screen.getAllByRole("button", { name: /^unit/ });
+  expect(rows.map((row) => row.textContent)).toEqual(["unit1", "unit2", "unit4"]);
+  expect(rows[2].firstElementChild).toHaveStyle({ backgroundColor: "#009988" });
+});
+
+
 test("line colors tab saves chosen colors", async () => {
   const { save } = renderControl(
     { unitColors: { unit3: "#CC3311" } },

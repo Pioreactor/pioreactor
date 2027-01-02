@@ -30,6 +30,7 @@ import DialogCloseButton from "./DialogCloseButton";
 import UnitColorPicker from "./UnitColorPicker";
 import useChartTheme from "../theme/useChartTheme";
 import { createUnitColorMap } from "../utils/color";
+import { sortNatural } from "../utils/naturalSort";
 
 
 const CustomFormControlLabel = ({ label, sublabel, control, ...props }) => (
@@ -59,7 +60,7 @@ function UnitColorsPanel({ units, relabelMap, unitColors, onChange }) {
     );
   }
 
-  return units.map((unit) => {
+  return sortNatural(units).map((unit) => {
     const isExpanded = unit === expandedUnit;
     const chosenColor = unitColors[unit] ?? null;
     const color = chartTheme.seriesColor(resolvedColors[unit]);
@@ -382,7 +383,7 @@ function ChartPreferencesDialog({
 }
 
 
-// Pass units (sorted unit names) to offer the Line colors tab.
+// Pass units (in chart color order) to offer the Line colors tab.
 export default function ChartPreferencesControl({
   chartPageLabel,
   chartPreferences,

@@ -322,7 +322,7 @@ function ListSuggestedPlugins({
                           variant="body2"
                           color="text.primary"
                         >
-                          Author: {plugin.author} · Version: {plugin.latest_version_available}
+                          Author: {plugin.author}, Version: {plugin.latest_version_available}
                         </Typography>
                         <span>{plugin.description}</span>
                       </>
@@ -422,7 +422,7 @@ function ListInstalledPlugins({ selectedTarget, installedPlugins, getTask, onUni
                       variant="body2"
                       color="text.primary"
                     >
-                      Author: {plugin.author || "unknown author"} · Version: {plugin.version}
+                      Author: {plugin.author || "unknown author"}, Version: {plugin.version}
                     </Typography>
                     <span>
                       {plugin.description === "Unknown"

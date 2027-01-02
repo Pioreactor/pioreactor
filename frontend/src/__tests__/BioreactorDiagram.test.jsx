@@ -285,10 +285,10 @@ describe("BioreactorDiagram SVG", () => {
     fireEvent.mouseOver(tube);
     const tooltip = await diagram.findByRole("tooltip");
     expect(tooltip).toHaveTextContent(name);
-    expect(tooltip).toHaveTextContent("Peristaltic · PWM port 2");
-    expect(tooltip).toHaveTextContent("Inflow · Idle");
+    expect(tooltip).toHaveTextContent("Peristaltic (PWM port 2)");
+    expect(tooltip).toHaveTextContent("Inflow: Idle");
     sendTelemetry("pwms/channel_dc", {channels: {2: 20}});
-    expect(tooltip).toHaveTextContent("Inflow · Running");
+    expect(tooltip).toHaveTextContent("Inflow: Running");
     expect(tube.querySelector("text")).toHaveTextContent("water_f…");
   });
 

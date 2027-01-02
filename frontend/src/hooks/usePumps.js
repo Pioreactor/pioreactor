@@ -7,7 +7,7 @@ export function pumpHardwareLabel(pump) {
   const port = `PWM port ${pump.port}`;
   if (isAerationPump(pump)) return port;
   const model = pump.model === "generic-pwm" ? "Generic PWM pump" : "Peristaltic";
-  return `${model} · ${port}`;
+  return `${model} (${port})`;
 }
 
 async function requestPumps(unit, change, signal) {

@@ -153,7 +153,7 @@ function RecordEventLogDialog({
             label="Local time"
             value={timestampLocal}
             error={!timestampValid}
-            helperText={timestampValid ? "Local time · YYYY-MM-DD HH:mm:ss" : "Enter a valid local time in YYYY-MM-DD HH:mm:ss format."}
+            helperText={timestampValid ? "Local time (YYYY-MM-DD HH:mm:ss)" : "Enter a valid local time in YYYY-MM-DD HH:mm:ss format."}
             onChange={(e) => setTimestampLocal(e.target.value)}
           />
           <TextField
