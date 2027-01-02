@@ -17,7 +17,7 @@ current LED intensities without replaying the last LED change or identify blink.
 `events` is a reserved job name.
 
 Jobs publish non-retained `events/job_run` messages at startup and shutdown.
-Both carry the same UUID, start time, job name, source and optional automation.
+Both carry the same `job_id`, start time, job name, source and optional automation.
 An absent end time means the end is unknown. `events/job_setting_changed`
 carries the initial value and subsequent effective changes, ordered by a
 per-run sequence. A removal has an explicit `removed` change type. Replaying

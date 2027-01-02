@@ -4564,7 +4564,7 @@ def test_get_settings_api(client, monkeypatch: MonkeyPatch) -> None:
                 f"http://{address}{endpoint}",
                 200,
                 headers,
-                b'{"job_id":"e12d9312-515f-461b-8fc5-22e336b05cf8","job_name":"stirring","state":"ready","settings":{"target_rpm":500.0}}',
+                b'{"job_id":"e12d9312515f","job_name":"stirring","state":"ready","settings":{"target_rpm":500.0}}',
             )
         return MureqResponse(
             f"http://{address}{endpoint}",

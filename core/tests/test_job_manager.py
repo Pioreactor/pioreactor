@@ -3,10 +3,10 @@ import time
 from datetime import datetime
 from os import getpid
 from pathlib import Path
+from re import fullmatch
 from signal import Signals
 from subprocess import CompletedProcess
 from unittest.mock import Mock
-from uuid import UUID
 
 import pytest
 from click.testing import CliRunner
@@ -54,7 +54,7 @@ def test_job_ids_survive_reopening_and_distinguish_restarts(
     monkeypatch.setitem(config["storage"], "temporary_cache", str(tmp_path / "jobs.sqlite"))
     with JobManager() as jm:
         first = jm.register_and_set_running("unit", "exp", "demo", "test", getpid(), "leader", False)
-        assert UUID(first).version == 4
+        assert fullmatch("[0-9a-f]{12}", first)
         jm.set_not_running(first)
 
     with JobManager() as jm:

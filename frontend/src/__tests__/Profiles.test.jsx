@@ -241,7 +241,7 @@ describe("Profiles", () => {
   ])("stopping a profile requires confirmation: %s / %s", async (confirmed, reason) => {
     mockConfirm.mockResolvedValue({ confirmed, reason });
     mockRunningProfiles = [{
-      job_id: "e12d9312-515f-461b-8fc5-22e336b05cf8",
+      job_id: "e12d9312515f",
       settings: {
         experiment_profile_name: "Running profile",
         profile_filename: "profile-a.yaml",
@@ -254,7 +254,7 @@ describe("Profiles", () => {
     fireEvent.click(screen.getByRole("button", { name: "Stop" }));
     await waitFor(() => expect(mockConfirm).toHaveBeenCalled());
     if (confirmed) {
-      expect(mockStopProfile).toHaveBeenCalledWith("e12d9312-515f-461b-8fc5-22e336b05cf8");
+      expect(mockStopProfile).toHaveBeenCalledWith("e12d9312515f");
     } else {
       expect(mockStopProfile).not.toHaveBeenCalled();
     }

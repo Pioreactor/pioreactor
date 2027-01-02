@@ -1444,7 +1444,7 @@ def stop_jobs() -> DelayedResponseReturnValue:
       "job_name": "stirring",
       "experiment": "experiment-name",
       "job_source": "user",
-      "job_id": "e12d9312-515f-461b-8fc5-22e336b05cf8"
+      "job_id": "e12d9312515f"
     }
     """
     request_payload = decode_request_body(structs.StopJobsRequest)

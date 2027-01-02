@@ -2099,7 +2099,7 @@ def test_pios_jobs_list_requests_history_endpoint(monkeypatch) -> None:
         def json(self) -> list[dict[str, str | int | None]]:
             return [
                 {
-                    "job_id": "bac34102-515f-461b-8fc5-22e336b05cf8",
+                    "job_id": "bac34102515f",
                     "job_name": "stirring",
                     "experiment": "_testing_experiment",
                     "job_source": "cli",
@@ -2121,7 +2121,7 @@ def test_pios_jobs_list_requests_history_endpoint(monkeypatch) -> None:
     result = runner.invoke(pios, ["jobs", "list", "--units", "unit1"])
     assert result.exit_code == 0
     assert captured == [("unit1.local", "/unit_api/jobs")]
-    assert "[job_id=bac34102-515f-461b-8fc5-22e336b05cf8]" in result.output
+    assert "[job_id=bac34102515f]" in result.output
     assert "stirring" in result.output
 
 
@@ -2133,7 +2133,7 @@ def test_pios_jobs_list_running_requests_running_endpoint(monkeypatch) -> None:
         def json(self) -> list[dict[str, str | int | None]]:
             return [
                 {
-                    "job_id": "33ffc201-515f-461b-8fc5-22e336b05cf8",
+                    "job_id": "33ffc201515f",
                     "job_name": "od_reading",
                     "experiment": "_testing_experiment",
                     "job_source": "cli",
@@ -2155,7 +2155,7 @@ def test_pios_jobs_list_running_requests_running_endpoint(monkeypatch) -> None:
     result = runner.invoke(pios, ["jobs", "list", "running", "--units", "unit1"])
     assert result.exit_code == 0
     assert captured == [("unit1.local", "/unit_api/jobs/running")]
-    assert "[job_id=33ffc201-515f-461b-8fc5-22e336b05cf8]" in result.output
+    assert "[job_id=33ffc201515f]" in result.output
     assert "still running" in result.output
 
 
@@ -2174,7 +2174,7 @@ def test_pios_jobs_list_partitions_output_by_unit(monkeypatch) -> None:
         "unit1.local": DummyResponse(
             [
                 {
-                    "job_id": "bac34102-515f-461b-8fc5-22e336b05cf8",
+                    "job_id": "bac34102515f",
                     "job_name": "stirring",
                     "experiment": "_testing_experiment",
                     "job_source": "cli",
@@ -2187,7 +2187,7 @@ def test_pios_jobs_list_partitions_output_by_unit(monkeypatch) -> None:
         "unit2.local": DummyResponse(
             [
                 {
-                    "job_id": "33ffc201-515f-461b-8fc5-22e336b05cf8",
+                    "job_id": "33ffc201515f",
                     "job_name": "od_reading",
                     "experiment": "_testing_experiment",
                     "job_source": "cli",
@@ -2212,10 +2212,10 @@ def test_pios_jobs_list_partitions_output_by_unit(monkeypatch) -> None:
     lines = result.output.splitlines()
     assert "unit1" in lines
     assert "unit2" in lines
-    assert "  [job_id=bac34102-515f-461b-8fc5-22e336b05cf8]" in result.output
-    assert "  [job_id=33ffc201-515f-461b-8fc5-22e336b05cf8]" in result.output
-    unit1_job_line = next(line for line in lines if "[job_id=bac34102-515f-461b-8fc5-22e336b05cf8]" in line)
-    unit2_job_line = next(line for line in lines if "[job_id=33ffc201-515f-461b-8fc5-22e336b05cf8]" in line)
+    assert "  [job_id=bac34102515f]" in result.output
+    assert "  [job_id=33ffc201515f]" in result.output
+    unit1_job_line = next(line for line in lines if "[job_id=bac34102515f]" in line)
+    unit2_job_line = next(line for line in lines if "[job_id=33ffc201515f]" in line)
     assert lines.index("unit1") < lines.index(unit1_job_line)
     assert lines.index("unit2") < lines.index(unit2_job_line)
 

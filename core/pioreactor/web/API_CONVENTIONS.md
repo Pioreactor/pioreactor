@@ -94,10 +94,10 @@ run in a single snapshot. The leader route
 task for one assigned worker or `$broadcast` across the experiment.
 
 ```json
-{"job_name":"stirring","job_id":"e12d9312-515f-461b-8fc5-22e336b05cf8","state":"disconnected","settings":{}}
+{"job_name":"stirring","job_id":"e12d9312515f","state":"disconnected","settings":{}}
 ```
 
-Each new job gets a UUID at registration. Use the full `job_id` for API requests
+Each new job gets a random 12-character ID at registration. Use `job_id` for API requests
 and joins with job history.
 
 The worker returns 404 when it has no matching run in its temporary history,

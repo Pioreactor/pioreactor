@@ -95,7 +95,8 @@ class JobManager:
     ) -> JobMetadataKey:
         if pid <= 0:
             raise ValueError("A job must have a positive process ID.")
-        job_id = str(uuid4())
+        # job_id is the primary key of the leader's job_runs for every unit; 8 characters would risk collisions.
+        job_id = uuid4().hex[:12]
         self.cursor.execute(
             """
             INSERT INTO pio_job_metadata

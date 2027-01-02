@@ -198,10 +198,10 @@ def test_mutation_accepts_matching_or_absent_target(
     stop_jobs.assert_called_once_with(all_jobs=True)
 
 
-def test_stop_job_preserves_uuid(client: FlaskClient, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_stop_job_preserves_job_id(client: FlaskClient, monkeypatch: pytest.MonkeyPatch) -> None:
     stop = Mock(return_value=SimpleNamespace(id="stop-task"))
     monkeypatch.setattr(unit_api.tasks, "kill_jobs_task", stop)
-    job_id = "e12d9312-515f-461b-8fc5-22e336b05cf8"
+    job_id = "e12d9312515f"
     response = client.post("/unit_api/jobs/stop", json={"job_id": job_id})
     assert response.status_code == 202
     stop.assert_called_once_with(job_name=None, experiment=None, job_source=None, job_id=job_id)
