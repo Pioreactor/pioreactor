@@ -867,15 +867,17 @@ function Chart(props) {
     const topicPaths = topics.map(
       (topicName) => `pioreactor/${unit || "+"}/${experiment}/${topicName}`,
     );
+    // Charts can share a topic, and each topic keeps one handler per key.
+    const subscriptionKey = `Chart-${chartKey}`;
     topicPaths.forEach((topicPath) => {
-      subscribeToTopic(topicPath, onMessage, "Chart");
+      subscribeToTopic(topicPath, onMessage, subscriptionKey);
     });
     return () => {
       topicPaths.forEach((topicPath) => {
-        unsubscribeFromTopic(topicPath, "Chart");
+        unsubscribeFromTopic(topicPath, subscriptionKey);
       });
     };
-  }, [client, experiment, isLiveChart, subscribeToTopic, topics, unit, unsubscribeFromTopic]);
+  }, [chartKey, client, experiment, isLiveChart, subscribeToTopic, topics, unit, unsubscribeFromTopic]);
 
   const exportMenuOpen = Boolean(exportAnchorEl);
   const chartStateKey = names.join("-");

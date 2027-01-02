@@ -1,11 +1,15 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { EventEmitter } from "events";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import dayjs from "dayjs";
 import customParseFormat from "dayjs/plugin/customParseFormat";
 import utc from "dayjs/plugin/utc";
+import mqtt from "mqtt";
 
 dayjs.extend(utc);
 // The Overview also loads this plugin through the event log dialog.
 dayjs.extend(customParseFormat);
+
+jest.mock("mqtt", () => ({ __esModule: true, default: { connect: jest.fn() } }));
 
 jest.mock("victory", () => {
   const MockVictoryComponent = ({ children }) => <div>{children}</div>;
@@ -30,6 +34,7 @@ jest.mock("victory", () => {
 });
 
 import Chart, { resolveUnitColor, thinSeriesData } from "../components/Chart";
+import { MQTTProvider, useMQTT } from "../providers/MQTTContext";
 import { ColorCycler } from "../utils/color";
 
 beforeAll(() => {
@@ -89,24 +94,73 @@ test("subscribes to the selected unit's chart topic and cleans it up when the un
   const { rerender, unmount, props, subscribeToTopic, unsubscribeFromTopic } = renderChart({ unit: "unit1" });
 
   await waitFor(() => expect(subscribeToTopic).toHaveBeenCalled());
-  expect(subscribeToTopic).toHaveBeenCalledWith("pioreactor/unit1/exp1/temperature", expect.any(Function), "Chart");
+  expect(subscribeToTopic).toHaveBeenCalledWith("pioreactor/unit1/exp1/temperature", expect.any(Function), "Chart-temperature");
 
   rerender(<Chart {...props} unit="unit2" />);
 
-  expect(unsubscribeFromTopic).toHaveBeenCalledWith("pioreactor/unit1/exp1/temperature", "Chart");
+  expect(unsubscribeFromTopic).toHaveBeenCalledWith("pioreactor/unit1/exp1/temperature", "Chart-temperature");
   await waitFor(() =>
-    expect(subscribeToTopic).toHaveBeenCalledWith("pioreactor/unit2/exp1/temperature", expect.any(Function), "Chart"),
+    expect(subscribeToTopic).toHaveBeenCalledWith("pioreactor/unit2/exp1/temperature", expect.any(Function), "Chart-temperature"),
   );
 
   unmount();
-  expect(unsubscribeFromTopic).toHaveBeenCalledWith("pioreactor/unit2/exp1/temperature", "Chart");
+  expect(unsubscribeFromTopic).toHaveBeenCalledWith("pioreactor/unit2/exp1/temperature", "Chart-temperature");
 });
 
 test("uses the wildcard unit in overview chart topics", async () => {
   const { subscribeToTopic } = renderChart();
 
   await waitFor(() => expect(subscribeToTopic).toHaveBeenCalled());
-  expect(subscribeToTopic).toHaveBeenCalledWith("pioreactor/+/exp1/temperature", expect.any(Function), "Chart");
+  expect(subscribeToTopic).toHaveBeenCalledWith("pioreactor/+/exp1/temperature", expect.any(Function), "Chart-temperature");
+});
+
+test("charts sharing a topic both update live, and removing either leaves the other updating", () => {
+  jest.useFakeTimers();
+  const client = Object.assign(new EventEmitter(), { end: jest.fn(), subscribe: jest.fn(), unsubscribe: jest.fn() });
+  mqtt.connect.mockReturnValue(client);
+  const config = { mqtt: {} };
+
+  function LiveChart({ chartKey }) {
+    return (
+      <div data-testid={chartKey}>
+        <Chart {...useMQTT()} chartKey={chartKey} config={config} experiment="exp1"
+          experimentStartTime="2026-09-01T00:00:00Z" isLiveChart lookback={0}
+          payloadKey="growth_rate" topic="growth_rate_calculating/growth_rate" />
+      </div>
+    );
+  }
+  const page = (...chartKeys) => (
+    <MQTTProvider name="test" config={config}>
+      {chartKeys.map((chartKey) => <LiveChart key={chartKey} chartKey={chartKey} />)}
+    </MQTTProvider>
+  );
+  const publish = (growthRate) => act(() => {
+    client.emit(
+      "message",
+      "pioreactor/unit1/exp1/growth_rate_calculating/growth_rate",
+      JSON.stringify({ timestamp: new Date().toISOString(), growth_rate: growthRate }),
+      { retain: false },
+    );
+    jest.advanceTimersByTime(5000);
+  });
+  const values = (chartKey) => JSON.parse(
+    within(screen.getByTestId(chartKey)).getByTestId("series").dataset.points
+  ).map(({ y }) => y);
+
+  const { rerender } = render(page("hourly", "daily"));
+  act(() => { client.emit("connect"); });
+  publish(1);
+  expect(values("hourly")).toEqual([1]);
+  expect(values("daily")).toEqual([1]);
+
+  rerender(page("hourly"));
+  publish(2);
+  expect(values("hourly")).toEqual([1, 2]);
+
+  rerender(page("hourly", "daily"));
+  rerender(page("daily"));
+  publish(3);
+  expect(values("daily")).toEqual([3]);
 });
 
 const formatServerTimestamp = (ms) => dayjs.utc(ms).format("YYYY-MM-DDTHH:mm:ss.SSS");

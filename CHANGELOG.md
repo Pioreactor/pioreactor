@@ -56,6 +56,7 @@
  - Fixed the stir bar being thrown off at start-up on 12 V supplies (like the 40 ml XR with external power). The kick that gets the stirring fan going was always 100% duty cycle. The kick stays at 100% through 6 V and decreases linearly to about 29% at 12 V, always at least the running duty cycle. This also applies when resuming stirring, after each OD reading when dodging, and during stirring calibration. The kick to recover a stalled stir bar is still 100%. Thanks to Teo for the measurements!
  - Fixed stirring failing to start, or to change its target RPM, when the active stirring calibration has no duty cycle for the target RPM. It now warns and uses its learned duty cycle instead.
  - Fixed a new experiment inheriting cached values and retained MQTT messages when you reused a deleted experiment’s name.
+ - Fixed charts that share an MQTT topic losing live updates. For example, showing **Implied growth rate** and **Implied daily growth rate** together left only one of them updating until the page was reloaded.
 
 ### 26.13.0
 
