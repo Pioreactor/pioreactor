@@ -1,0 +1,1 @@
+import{jn as e,kn as t}from"./mui-BH3pHk7i.js";import{c as n}from"./ExperimentContext-DAVdl6k0.js";var r=n();function i({children:n}){return(0,r.jsx)(e,{sx:{display:`flex`,justifyContent:`center`,alignItems:`center`,minHeight:`10vh`,py:2,textAlign:`center`},children:(0,r.jsx)(t,{variant:`body2`,component:`p`,color:`text.secondary`,children:n})})}export{i as t};

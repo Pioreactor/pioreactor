@@ -1,0 +1,1 @@
+import{P as e}from"./main-C6MiPVi8.js";import{c as t,i as n}from"./ExperimentContext-DAVdl6k0.js";var r=t();function i({unit:t}){return(0,r.jsx)(e,{to:n(t),style:{color:`inherit`,textDecoration:`underline`},children:t===`$broadcast`?`All Pioreactors`:t})}export{i as t};
