@@ -1,0 +1,1 @@
+import{Mn as e,jn as t}from"./mui-BH3pHk7i.js";import{c as n}from"./ExperimentContext-DAVdl6k0.js";var r=n();function i({label:n=`Loading`}){return(0,r.jsx)(t,{sx:{display:`flex`,justifyContent:`center`,alignItems:`center`,minHeight:`10vh`,py:2},children:(0,r.jsx)(e,{size:33,"aria-label":n})})}export{i as t};

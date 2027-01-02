@@ -1,0 +1,1 @@
+import{a as e}from"./rolldown-runtime-BWaJ3C7D.js";import{n as t,nt as n}from"./ExperimentContext-DAVdl6k0.js";var r=e(n());function i(e){let{experimentMetadata:n}=t()||{},i=n?.experiment;(0,r.useEffect)(()=>{document.title=i?`${e} ~ ${i}`:e},[e,i])}export{i as t};

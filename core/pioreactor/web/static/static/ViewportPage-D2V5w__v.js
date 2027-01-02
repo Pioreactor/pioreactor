@@ -1,0 +1,1 @@
+import{jn as e}from"./mui-BH3pHk7i.js";import{c as t}from"./ExperimentContext-DAVdl6k0.js";var n=t();function r({children:t}){return(0,n.jsx)(e,{sx:{display:`flex`,flexDirection:`column`,height:{xs:`calc(100dvh - 128px)`,sm:`calc(100dvh - 88px)`},minHeight:480},children:t})}export{r as t};

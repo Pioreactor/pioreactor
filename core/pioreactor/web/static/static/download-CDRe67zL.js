@@ -1,0 +1,1 @@
+function e(e,t){let n=window.URL.createObjectURL(e),r=document.createElement(`a`);r.href=n,r.download=t,document.body.appendChild(r);try{r.click()}finally{r.remove(),window.URL.revokeObjectURL(n)}}export{e as t};
