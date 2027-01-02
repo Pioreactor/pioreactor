@@ -24,7 +24,12 @@ def test_upgrade_when_previously_running_broker_stops(
     )
     if bridge is not None:
         (tmp_path / "unit_config.ini").write_text(f"[mqtt]\nlocal_bridge={bridge}\n")
-    for helper in ("install-local-mqtt-bridge.sh", "install-browser-mqtt.sh", "install-trixie-packages.sh"):
+    for helper in (
+        "migrate_job_ids.py",
+        "install-local-mqtt-bridge.sh",
+        "install-browser-mqtt.sh",
+        "install-trixie-packages.sh",
+    ):
         (tmp_path / helper).touch()
     script = (SCRIPT_DIRECTORY / "update.sh").read_text().replace("/home/pioreactor/", f"{tmp_path}/")
     result = subprocess.run(
