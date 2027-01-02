@@ -760,15 +760,24 @@ def test_clear_caches_doesnt_unpublish_settings_without_values(monkeypatch) -> N
 
 
 def test_duplicate_job_cannot_start_while_existing_instance_is_running() -> None:
+    cleared_jobs: list[BackgroundJob] = []
+
     class DuplicateJob(BackgroundJob):
         job_name = "duplicate_job_guard"
+
+        def _clear_caches(self) -> None:
+            cleared_jobs.append(self)
+            super()._clear_caches()
 
     exp = "test_duplicate_job_cannot_start_while_existing_instance_is_running"
     unit = get_unit_name()
 
-    with DuplicateJob(unit=unit, experiment=exp):
+    with DuplicateJob(unit=unit, experiment=exp) as running_job:
         with pytest.raises(JobPresentError):
             DuplicateJob(unit=unit, experiment=exp)
+        assert not cleared_jobs
+
+    assert cleared_jobs == [running_job]
 
 
 def test_simultaneous_starts_claim_a_job_once(monkeypatch: pytest.MonkeyPatch) -> None:

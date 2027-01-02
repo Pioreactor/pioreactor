@@ -995,7 +995,9 @@ class _BackgroundJob(metaclass=PostInitCaller):
 
     def _clean_up_resources(self) -> None:
         try:
-            self._clear_caches()
+            # A rejected duplicate must leave the running job's retained settings intact.
+            if hasattr(self, "job_id"):
+                self._clear_caches()
         except Exception as e:
             if hasattr(self, "logger"):
                 self.logger.debug("Error in _clear_caches:")
