@@ -53,9 +53,16 @@ from pioreactor.pubsub import post_into_unit
 from pioreactor.pubsub import publish
 from pioreactor.pubsub import subscribe_and_callback
 from pioreactor.types import MQTTMessage
+from pioreactor.utils.job_manager import JobManager
 from tests.conftest import capture_requests
 from tests.utils import wait_for
 from tests.utils import wait_for_broker
+
+
+def profile_job_source() -> str:
+    with JobManager() as jobs:
+        (job_id,) = [key for key, name, *_ in jobs.list_job_history() if name == "experiment_profile"]
+    return f"experiment_profile/{job_id}"
 
 
 @pytest.fixture(autouse=True)
@@ -221,7 +228,7 @@ def test_execute_experiment_profile_hack_for_led_intensity(
         "options": {"A": 50},
         "args": [],
         "env": {
-            "JOB_SOURCE": "experiment_profile/1",
+            "JOB_SOURCE": profile_job_source(),
             "EXPERIMENT": "_testing_experiment",
             "HOSTNAME": "unit1",
             "TESTING": "1",
@@ -234,7 +241,7 @@ def test_execute_experiment_profile_hack_for_led_intensity(
         "options": {"A": 40, "B": 22.5},
         "args": [],
         "env": {
-            "JOB_SOURCE": "experiment_profile/1",
+            "JOB_SOURCE": profile_job_source(),
             "EXPERIMENT": "_testing_experiment",
             "HOSTNAME": "unit1",
             "TESTING": "1",
@@ -246,7 +253,7 @@ def test_execute_experiment_profile_hack_for_led_intensity(
     assert bucket[2].json == {
         "options": {"A": 0, "B": 0, "C": 0, "D": 0},
         "env": {
-            "JOB_SOURCE": "experiment_profile/1",
+            "JOB_SOURCE": profile_job_source(),
             "EXPERIMENT": "_testing_experiment",
             "HOSTNAME": "unit1",
             "TESTING": "1",
@@ -560,7 +567,6 @@ def stop_profile_during_first_job_start():
 
 
 def _is_profile_cleanup(request) -> bool:
-    # under TESTING the profile's job_key carries a suffix, ex: experiment_profile/1
     return request.path == "/unit_api/jobs/stop" and request.json.get("job_source", "").startswith(
         "experiment_profile"
     )
@@ -1244,7 +1250,7 @@ def test_execute_experiment_profile_expression(mock__load_experiment_profile, pr
         "options": {"target": 11.0, "dont_eval": "1.0 + 1.0"},
         "env": {
             "EXPERIMENT": "_testing_experiment",
-            "JOB_SOURCE": "experiment_profile/1",
+            "JOB_SOURCE": profile_job_source(),
             "HOSTNAME": "unit1",
             "TESTING": "1",
         },
@@ -1528,7 +1534,7 @@ def test_execute_experiment_profile_expression_in_common(
             "args": [],
             "env": {
                 "EXPERIMENT": "_testing_experiment",
-                "JOB_SOURCE": "experiment_profile/1",
+                "JOB_SOURCE": profile_job_source(),
                 "HOSTNAME": item.url.split("//", 1)[1].split(".local", 1)[0],
                 "TESTING": "1",
             },
@@ -1577,7 +1583,7 @@ def test_execute_experiment_profile_expression_in_common_also_works_with_unit_fu
             "args": [],
             "env": {
                 "EXPERIMENT": "_testing_experiment",
-                "JOB_SOURCE": "experiment_profile/1",
+                "JOB_SOURCE": profile_job_source(),
                 "HOSTNAME": item.url.split("//", 1)[1].split(".local", 1)[0],
                 "TESTING": "1",
             },
@@ -2082,7 +2088,7 @@ def test_execute_experiment_profile_with_config_overrides(
         "options": {"target": 11.0, "dont_eval": "1.0 + 1.0"},
         "env": {
             "EXPERIMENT": "_testing_experiment",
-            "JOB_SOURCE": "experiment_profile/1",
+            "JOB_SOURCE": profile_job_source(),
             "HOSTNAME": "unit1",
             "TESTING": "1",
         },

@@ -1664,9 +1664,8 @@ def get_logs_page(where: str = "1", args: tuple[str, ...] = (), join: str = "") 
 
 @api_bp.get("/experiments/<experiment>/job_setting_changes")
 def get_job_setting_changes(experiment: str) -> ResponseReturnValue:
-    """Page by event time. Resolve the previous value within the same invocation, even across pages."""
-    limit = parse_integer_query_parameter("limit", 50, minimum=1, maximum=200)
-    skip = parse_integer_query_parameter("skip", 0, minimum=0)
+    """Return the latest changes. Resolve each previous value within the same invocation."""
+    limit = parse_integer_query_parameter("limit", 50, minimum=1, maximum=10_000)
     where = "c.experiment = ?"
     args = [experiment]
     for column in ("pioreactor_unit", "job_name", "setting"):
@@ -1678,17 +1677,14 @@ def get_job_setting_changes(experiment: str) -> ResponseReturnValue:
         f"""
         SELECT c.*, r.started_at, r.ended_at, r.job_source,
                (SELECT p.value FROM job_setting_changes p
-                WHERE p.job_run_id = c.job_run_id AND p.experiment = c.experiment
-                  AND p.pioreactor_unit = c.pioreactor_unit AND p.job_name = c.job_name
-                  AND p.setting = c.setting AND p.sequence < c.sequence
+                WHERE p.job_id = c.job_id AND p.setting = c.setting AND p.sequence < c.sequence
                 ORDER BY p.sequence DESC LIMIT 1) AS previous_value
         FROM job_setting_changes c
-        LEFT JOIN job_runs r ON r.job_run_id = c.job_run_id AND r.experiment = c.experiment
-            AND r.pioreactor_unit = c.pioreactor_unit AND r.job_name = c.job_name
+        LEFT JOIN job_runs r ON r.job_id = c.job_id
         WHERE {where}
-        ORDER BY c.timestamp DESC, c.job_run_id, c.sequence DESC LIMIT ? OFFSET ?
+        ORDER BY c.timestamp DESC, c.job_id, c.sequence DESC LIMIT ?
         """,
-        (*args, limit, skip),
+        (*args, limit),
     )
     assert isinstance(rows, list)
     for row in rows:
@@ -1712,36 +1708,32 @@ def get_job_setting_changes(experiment: str) -> ResponseReturnValue:
 
 @api_bp.get("/experiments/<experiment>/job_setting_changes/<job_name>/<setting>")
 def get_chart_setting_changes(experiment: str, job_name: str, setting: str) -> ResponseReturnValue:
-    """Return sparse steps plus the last value before the window for each unit."""
+    """Return numeric values in effect during the window. An unknown end is bounded by the next run."""
     lookback, _ = parse_time_series_query_parameters()
     cutoff = time_series_cutoff_timestamp(
         experiment, to_iso_format(current_utc_datetime() - timedelta(hours=lookback))
     )
     unit = request.args.get("pioreactor_unit")
-    unit_filter, unit_args = ("AND pioreactor_unit = ?5", (unit,)) if unit else ("", ())
+    unit_filter, unit_args = ("AND c.pioreactor_unit = ?", (unit,)) if unit else ("", ())
     rows = query_app_db(
         f"""
-        WITH changes AS (
-            SELECT pioreactor_unit, timestamp, job_run_id, sequence, value,
-                ROW_NUMBER() OVER (
-                    PARTITION BY pioreactor_unit, timestamp < ?4
-                    ORDER BY timestamp DESC, sequence DESC
-                ) AS position
-            FROM job_setting_changes
-            WHERE experiment = ?1 AND job_name = ?2 AND setting = ?3 {unit_filter}
-        )
-        SELECT c.pioreactor_unit, c.timestamp, c.job_run_id, c.sequence,
-               CASE WHEN json_type(c.value) IN ('integer', 'real') THEN json_extract(c.value, '$') END AS value,
-               r.ended_at,
-               (SELECT MIN(n.started_at) FROM job_runs n
-                WHERE n.experiment = ?1 AND n.job_name = ?2 AND n.pioreactor_unit = c.pioreactor_unit
-                  AND n.started_at > COALESCE(r.started_at, c.timestamp)) AS next_run_at
-        FROM changes c LEFT JOIN job_runs r ON r.job_run_id = c.job_run_id
-            AND r.experiment = ?1 AND r.job_name = ?2 AND r.pioreactor_unit = c.pioreactor_unit
-        WHERE (c.timestamp >= ?4 OR c.position = 1) AND (r.ended_at IS NULL OR r.ended_at >= ?4)
+        SELECT c.pioreactor_unit, c.timestamp, json_extract(c.value, '$') AS value,
+               COALESCE(
+                   (SELECT n.timestamp FROM job_setting_changes n
+                    WHERE n.job_id = c.job_id AND n.setting = c.setting AND n.sequence > c.sequence
+                    ORDER BY n.sequence LIMIT 1),
+                   r.ended_at,
+                   (SELECT MIN(n.started_at) FROM job_runs n
+                    WHERE n.experiment = c.experiment AND n.job_name = c.job_name
+                      AND n.pioreactor_unit = c.pioreactor_unit
+                      AND n.started_at > COALESCE(r.started_at, c.timestamp))
+               ) AS ends_at
+        FROM job_setting_changes c LEFT JOIN job_runs r ON r.job_id = c.job_id
+        WHERE c.experiment = ? AND c.job_name = ? AND c.setting = ? {unit_filter}
+          AND json_type(c.value) IN ('integer', 'real') AND COALESCE(ends_at >= ?, 1)
         ORDER BY c.pioreactor_unit, c.timestamp, c.sequence
         """,
-        (experiment, job_name, setting, cutoff, *unit_args),
+        (experiment, job_name, setting, *unit_args, cutoff),
     )
     return jsonify(rows)
 

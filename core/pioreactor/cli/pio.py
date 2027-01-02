@@ -937,16 +937,18 @@ def blink() -> None:
 @click.option("--job-name", type=click.STRING)
 @click.option("--experiment", type=click.STRING)
 @click.option("--job-source", type=click.STRING)
-@click.option("--job-id", type=click.INT)
+@click.option("--job-id", type=click.STRING)
 @click.option("--all-jobs", is_flag=True, help="kill all Pioreactor jobs running")
 def kill(
-    job_name: str | None, experiment: str | None, job_source: str | None, job_id: int | None, all_jobs: bool
+    job_name: str | None, experiment: str | None, job_source: str | None, job_id: str | None, all_jobs: bool
 ) -> None:
     """
     stop job(s).
     """
     from pioreactor.utils.job_manager import JobManager
 
+    if job_id and all_jobs:
+        raise click.UsageError("Choose either --job-id or --all-jobs.")
     if not (job_name or experiment or job_source or all_jobs or job_id):
         raise click.Abort("Provide an option to kill. See --help")
 
@@ -971,7 +973,7 @@ def jobs() -> None:
 
 
 def _format_job_history_line(
-    job_id: int,
+    job_id: str,
     job_name: str,
     experiment: str,
     job_source: str | None,
@@ -1037,9 +1039,9 @@ def _format_timestamp_to_seconds(timestamp: str | None) -> str:
 
 
 @jobs.command(name="info", short_help="show details for a job")
-@click.option("--job-id", type=click.INT)
+@click.option("--job-id", type=click.STRING)
 @click.option("--job-name", type=click.STRING)
-def job_info(job_id: int | None, job_name: str | None) -> None:
+def job_info(job_id: str | None, job_name: str | None) -> None:
 
     if job_id is None and job_name is None:
         click.echo("Provide --job-id or --job-name.")
@@ -1140,9 +1142,9 @@ def job_set(job: str, setting: str, value: str) -> None:
 
 
 @jobs.command(name="purge", short_help="remove a job record")
-@click.option("--job-id", type=click.INT)
+@click.option("--job-id", type=click.STRING)
 @click.option("--job-name", type=click.STRING)
-def job_purge(job_id: int | None, job_name: str | None) -> None:
+def job_purge(job_id: str | None, job_name: str | None) -> None:
     if job_id is None and job_name is None:
         click.echo("Provide --job-id or --job-name.")
         return

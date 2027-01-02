@@ -4,7 +4,6 @@ from datetime import datetime
 from logging import getLogger
 from threading import RLock
 from typing import Any
-from uuid import uuid4
 
 from msgspec import Raw
 from msgspec.json import decode
@@ -38,11 +37,12 @@ class JobHistory:
         experiment: str,
         job_name: str,
         job_source: str,
+        job_id: str,
         automation_name: str | None = None,
     ) -> None:
         self.client = client
         self.topic = f"pioreactor/{unit}/{experiment}/events"
-        self.run = JobRun(str(uuid4()), job_name, automation_name, job_source, current_utc_datetime(), None)
+        self.run = JobRun(job_id, job_name, automation_name, job_source, current_utc_datetime(), None)
         self.sequence = 0
         self.lock = RLock()
         self.values: dict[str, bytes] = {}
@@ -94,7 +94,7 @@ class JobHistory:
 
         self.sequence += 1
         change = JobSettingChange(
-            job_run_id=self.run.job_run_id,
+            job_id=self.run.job_id,
             job_name=self.run.job_name,
             automation_name=self.run.automation_name,
             sequence=self.sequence,

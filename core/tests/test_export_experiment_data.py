@@ -1208,9 +1208,9 @@ def test_history_upgrade_and_export(tmp_path: Path, monkeypatch: pytest.MonkeyPa
             """
             INSERT INTO experiments (experiment, created_at, started_at)
             VALUES ('test', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
-            INSERT INTO job_runs (job_run_id, experiment, pioreactor_unit, job_name, job_source, started_at)
+            INSERT INTO job_runs (job_id, experiment, pioreactor_unit, job_name, job_source, started_at)
             VALUES ('run', 'test', 'unit', 'demo', 'user', '2026-12-01T01:00:00Z');
-            INSERT INTO job_setting_changes (experiment, pioreactor_unit, timestamp, job_name, job_run_id,
+            INSERT INTO job_setting_changes (experiment, pioreactor_unit, timestamp, job_name, job_id,
                sequence, setting, datatype, settable, change_type, value)
             VALUES ('test', 'unit', '2026-12-01T01:00:00.000Z', 'demo', 'run', 1, 'flag', 'boolean', 1, 'initial', 'false'),
                    ('test', 'unit', '2026-12-01T01:15:00.000Z', 'demo', 'run', 2, 'other', 'integer', 0, 'initial', '1'),
@@ -1233,7 +1233,7 @@ def test_history_upgrade_and_export(tmp_path: Path, monkeypatch: pytest.MonkeyPa
             for name in archive.namelist()
             if name.endswith(".csv")
         }
-    assert rows["job_runs"]["job_run_id"] == rows["job_setting_changes"]["job_run_id"] == "run"
+    assert rows["job_runs"]["job_id"] == rows["job_setting_changes"]["job_id"] == "run"
     assert rows["job_runs"]["ended_at"] == ""
     change = rows["job_setting_changes"]
     assert change["value"] == "false"

@@ -1,11 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "react-router";
 import dayjs from "dayjs";
 import DownloadIcon from "@mui/icons-material/Download";
 import { useMQTT } from "./providers/MQTTContext";
 import {
   Alert, Box, Button, Card, CardContent, Divider, MenuItem, Table, TableBody, TableCell,
-  TableContainer, TableHead, TableRow, TextField, Typography,
+  TableContainer, TableHead, TableRow, TextField,
 } from "@mui/material";
 import EmptyState from "./components/EmptyState";
 import FilterToolbar from "./components/FilterToolbar";
@@ -17,11 +17,14 @@ import { uiColors } from "./theme/colors";
 import { ZebraTableRow } from "./components/TableRows";
 import ViewportPage from "./components/ViewportPage";
 import useDocumentTitle from "./hooks/useDocumentTitle";
+import useJobHistoryRefresh from "./hooks/useJobHistoryRefresh";
 import { useExperiment } from "./providers/ExperimentContext";
 import { getRelabelMap } from "./utils/config";
 import { getJobDescriptors } from "./utils/jobs";
 import { sortNatural } from "./utils/naturalSort";
 import { experimentPathSegment } from "./utils/url";
+
+const PAGE_SIZE = 50;
 
 const filters = [
   ["pioreactor_unit", "Pioreactor"],
@@ -57,20 +60,18 @@ function Change({ change }) {
   );
 }
 
-function changeKey(change) {
-  return `${change.job_run_id}-${change.sequence}`;
-}
-
 function ExperimentHistory({ experiment }) {
   const [jobs, setJobs] = useState(() => new Map());
   const [labels, setLabels] = useState({});
   const [selected, setSelected] = useState({});
-  const { client, subscribeToTopic, unsubscribeFromTopic } = useMQTT();
+  const [limit, setLimit] = useState(PAGE_SIZE);
+  const [retries, setRetries] = useState(0);
   const [result, setResult] = useState(null);
-  const request = useRef(null);
-  const params = new URLSearchParams({ ...selected, limit: 50 });
-  const url = `/api/experiments/${experimentPathSegment(experiment)}/job_setting_changes?${params}`;
-  const loading = result?.url !== url;
+  const { client, subscribeToTopic, unsubscribeFromTopic } = useMQTT();
+  const refresh = useJobHistoryRefresh({ client, subscribeToTopic, unsubscribeFromTopic, experiment });
+  const filterQuery = new URLSearchParams(selected).toString();
+  const loading = result?.filterQuery !== filterQuery;
+  const loadingOlder = !loading && result.limit !== limit;
   const exportParams = new URLSearchParams({ experiment, datasets: "job_setting_changes,job_runs" });
 
   useEffect(() => {
@@ -85,88 +86,35 @@ function ExperimentHistory({ experiment }) {
     getRelabelMap(setLabels, experiment);
   }, [experiment]);
 
+  // Always fetch from the newest change, so live updates can't shift or duplicate rows.
   useEffect(() => {
     const controller = new AbortController();
-    let changes = [];
-    let timer;
-    let lastChange = 0;
-    let pending = Promise.resolve();
-
-    // The API resolves previous values across page boundaries. Allow the leader's
-    // 100 ms SQLite batch to commit and combine bursts of initial settings.
-    function scheduleLoad() {
-      lastChange = Date.now();
-      if (timer) return;
-      timer = setTimeout(async () => {
-        const cutoff = Date.now() - 250;
-        await load();
-        timer = undefined;
-        if (lastChange > cutoff && !controller.signal.aborted) scheduleLoad();
-      }, 500);
-    }
-
-    // Serialize live and older requests so offsets always use the latest rows.
-    function load(older = false) {
-      if (older) setResult((prev) => ({ ...prev, loadingOlder: true, error: false }));
-      pending = pending.then(() => fetchChanges(older));
-      return pending;
-    }
-
-    async function fetchChanges(older) {
-      if (controller.signal.aborted) return;
+    const params = new URLSearchParams(filterQuery);
+    params.set("limit", limit);
+    const url = `/api/experiments/${experimentPathSegment(experiment)}/job_setting_changes?${params}`;
+    async function load() {
       try {
-        let offset = older ? changes.length : 0;
-        const incoming = [];
-        let data;
-        // A burst can push every visible change past the first batch. Fetch
-        // through the previous first row so the displayed history stays contiguous.
-        const first = changes.length && changeKey(changes[0]);
-        do {
-          const response = await fetch(`${url}&skip=${offset}`, { signal: controller.signal });
-          if (!response.ok) throw new Error("Failed to load settings history");
-          data = await response.json();
-          if (controller.signal.aborted) return;
-          incoming.push(...data.changes);
-          offset += data.changes.length;
-        } while (!older && first && data.changes.length && offset < data.total &&
-          !data.changes.some((change) => changeKey(change) === first));
-
-        // Offset pages can overlap when new changes arrive during a request.
-        const rows = older ? [...changes, ...incoming] : [...incoming, ...changes];
-        const unique = new Map();
-        for (const row of rows) {
-          if (!unique.has(changeKey(row))) unique.set(changeKey(row), row);
-        }
-        changes = Array.from(unique.values());
-        setResult({ url, ...data, changes });
+        const response = await fetch(url, { signal: controller.signal });
+        if (!response.ok) throw new Error("Failed to load settings history");
+        const data = await response.json();
+        if (!controller.signal.aborted) setResult({ filterQuery, limit, ...data });
       } catch {
         if (!controller.signal.aborted) {
           setResult((prev) => ({
-            ...(prev?.url === url ? prev : { url, changes: [], options: prev?.options }),
-            loadingOlder: false, error: true, retryOlder: older,
+            ...(prev?.filterQuery === filterQuery ? prev : { filterQuery, changes: [], options: prev?.options }),
+            limit, error: true,
           }));
         }
       }
     }
-
-    request.current = { load, scheduleLoad };
     load();
-    return () => {
-      controller.abort();
-      clearTimeout(timer);
-    };
-  }, [url]);
+    return () => controller.abort();
+  }, [experiment, filterQuery, limit, refresh, retries]);
 
-  useEffect(() => {
-    const topic = `pioreactor/+/${experiment}/events/job_setting_changed`;
-    const scheduleLoad = () => request.current.scheduleLoad();
-    subscribeToTopic(topic, scheduleLoad, "SettingsHistory");
-    client?.on("connect", scheduleLoad);
-    return () => {
-      client?.off("connect", scheduleLoad);
-      unsubscribeFromTopic(topic, "SettingsHistory");
-    };
-  }, [experiment, client, subscribeToTopic, unsubscribeFromTopic]);
+  function selectFilters(next) {
+    setSelected(next);
+    setLimit(PAGE_SIZE);
+  }
 
   const activityLabel = (name) => jobs.get(name)?.display_name || displayName(name);
   const settingLabel = ({ job_name, setting }) =>
@@ -216,7 +164,7 @@ function ExperimentHistory({ experiment }) {
                 const next = { ...selected };
                 if (target.value === "$all") delete next[key];
                 else next[key] = target.value;
-                setSelected(next);
+                selectFilters(next);
               }}
               sx={{ minWidth: 180, maxWidth: "100%" }}
             >
@@ -228,7 +176,7 @@ function ExperimentHistory({ experiment }) {
           );
         })}
         {Object.keys(selected).length > 0 && (
-          <Button onClick={() => setSelected({})}>Clear filters</Button>
+          <Button onClick={() => selectFilters({})}>Clear filters</Button>
         )}
       </FilterToolbar>
       <Card sx={{ width: "100%", flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
@@ -260,7 +208,7 @@ function ExperimentHistory({ experiment }) {
                 </TableHead>
                 <TableBody>
                   {result.changes.map((change) => (
-                    <ZebraTableRow key={changeKey(change)}>
+                    <ZebraTableRow key={`${change.job_id}-${change.sequence}`}>
                       <LogTimeTableCell title={change.timestamp}>
                         {dayjs(change.timestamp).format("YYYY-MM-DD HH:mm:ss")}
                       </LogTimeTableCell>
@@ -273,9 +221,7 @@ function ExperimentHistory({ experiment }) {
                       </LogTableCell>
                       <LogSourceTableCell title={change.job_name}>
                         {activityLabel(change.job_name)}
-                        {change.automation_name && (
-                          <Typography fontSize="inherit" color="text.secondary">{displayName(change.automation_name)}</Typography>
-                        )}
+                        {change.automation_name && <div>{displayName(change.automation_name)}</div>}
                       </LogSourceTableCell>
                       <LogTableCell title={change.setting}>{settingLabel(change)}</LogTableCell>
                       <LogTableCell sx={{ minWidth: 170 }}><Change change={change} /></LogTableCell>
@@ -287,17 +233,17 @@ function ExperimentHistory({ experiment }) {
           )}
           {!loading && result.error && (
             <Alert severity="error" action={
-              <Button color="inherit" size="small" onClick={() => request.current.load(result.retryOlder)}>Retry</Button>
+              <Button color="inherit" size="small" onClick={() => setRetries((count) => count + 1)}>Retry</Button>
             }>
               Couldn’t load settings history.
             </Alert>
           )}
           <Box sx={{ display: "flex", justifyContent: "center", mt: 2 }}>
             <Button
-              onClick={() => request.current.load(true)}
-              disabled={loading || result.error || result.loadingOlder || result.changes.length >= result.total}
+              onClick={() => setLimit(limit + PAGE_SIZE)}
+              disabled={loading || result.error || loadingOlder || result.changes.length >= result.total}
             >
-              {!loading && result.loadingOlder ? "Loading..." : "Load older changes"}
+              {loadingOlder ? "Loading..." : "Load older changes"}
             </Button>
           </Box>
         </CardContent>

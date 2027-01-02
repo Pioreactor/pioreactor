@@ -185,11 +185,8 @@ class MqttToDBStreamer(LongRunningBackgroundJob):
                 SQL = f"""INSERT INTO {table} ({cols_placeholder}) VALUES ({values_placeholder})"""
                 if table == "job_runs":
                     # Both events describe the run. A late start cannot reopen a stopped run.
-                    SQL += """ ON CONFLICT(job_run_id) DO UPDATE SET ended_at = excluded.ended_at
-                               WHERE job_runs.ended_at IS NULL AND excluded.ended_at IS NOT NULL
-                                 AND job_runs.experiment = excluded.experiment
-                                 AND job_runs.pioreactor_unit = excluded.pioreactor_unit
-                                 AND job_runs.job_name = excluded.job_name"""
+                    SQL += """ ON CONFLICT(job_id) DO UPDATE
+                               SET ended_at = COALESCE(job_runs.ended_at, excluded.ended_at)"""
                 try:
                     self.sqliteworker.execute(SQL, cast(object, new_row))  # type: ignore[arg-type]
                 except Exception as e:

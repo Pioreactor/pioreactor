@@ -2,14 +2,17 @@
 import time
 from datetime import datetime
 from os import getpid
+from pathlib import Path
 from signal import Signals
 from subprocess import CompletedProcess
 from unittest.mock import Mock
+from uuid import UUID
 
 import pytest
 from click.testing import CliRunner
 from msgspec.json import encode as dumps
 from pioreactor.cli.pio import kill
+from pioreactor.config import config
 from pioreactor.utils.job_manager import ClusterJobManager
 from pioreactor.utils.job_manager import JobManager
 from pioreactor.utils.job_manager import JobMetadataKey
@@ -23,7 +26,7 @@ def job_manager():
 
 
 @pytest.fixture
-def job_id(job_manager: JobManager) -> int:
+def job_id(job_manager: JobManager) -> str:
     # Register a job to get a job_id to use in upsert tests
     return job_manager.register_and_set_running(
         unit="unit_test",
@@ -43,6 +46,22 @@ def test_create_table(job_manager: JobManager) -> None:
         ).fetchone()
         is not None
     )
+
+
+def test_job_ids_survive_reopening_and_distinguish_restarts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(config["storage"], "temporary_cache", str(tmp_path / "jobs.sqlite"))
+    with JobManager() as jm:
+        first = jm.register_and_set_running("unit", "exp", "demo", "test", getpid(), "leader", False)
+        assert UUID(first).version == 4
+        jm.set_not_running(first)
+
+    with JobManager() as jm:
+        second = jm.register_and_set_running("unit", "exp", "demo", "test", getpid(), "leader", False)
+        previous = jm.get_job_info(first)
+        assert previous is not None and previous[0] == first
+        assert second != first
 
 
 def test_register_and_set_running(job_manager: JobManager) -> None:
@@ -231,7 +250,8 @@ def test_running_job_lookup_skips_dead_owner_but_preserves_persistent_leds(
     live = job_manager.register_and_set_running("unit", "exp", "example", "test", getpid(), "leader", False)
     exited = getpid() + 1
     stale = job_manager.register_and_set_running("unit", "exp", "example", "test", exited, "leader", False)
-    assert stale > live
+    # The dead job is the newest, so the lookup must skip past it.
+    assert [row[0] for row in job_manager.list_job_history()] == [stale, live]
     led = job_manager.register_and_set_running(
         "unit", "exp", "led_intensity", "test", exited, "leader", False
     )
@@ -395,7 +415,7 @@ def test_retrieve_setting(job_manager, job_id) -> None:
 
 
 def test_retrieve_setting_with_zero_timeout(
-    job_manager: JobManager, job_id: int, monkeypatch: pytest.MonkeyPatch
+    job_manager: JobManager, job_id: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def unexpected_sleep(seconds: float) -> None:
         pytest.fail("A zero timeout must not poll for missing settings.")
@@ -420,7 +440,7 @@ def test_count_running_jobs_excludes_stopped_jobs_and_optionally_services(job_ma
 
 
 def test_active_history_uses_partial_index_and_excludes_retired_jobs(
-    job_manager: JobManager, job_id: int
+    job_manager: JobManager, job_id: str
 ) -> None:
     statements: list[str] = []
     job_manager.conn.set_trace_callback(statements.append)

@@ -52,7 +52,7 @@ def test_parse_routes_reads_optional_struct_fields_from_decode_request_body() ->
     assert route.required_body_keys == ()
     assert route.optional_body_keys == ("experiment", "job_id", "job_name", "job_source")
     assert route.body_type_names == ("structs.StopJobsRequest",)
-    assert dict(route.body_key_types)["job_id"] == "integer"
+    assert dict(route.body_key_types)["job_id"] == "string"
 
 
 def test_parse_routes_reads_inherited_optional_struct_fields() -> None:

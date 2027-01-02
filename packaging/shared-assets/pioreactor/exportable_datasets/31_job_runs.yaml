@@ -10,7 +10,7 @@ has_unit: true
 column_descriptions:
   experiment: Experiment name.
   pioreactor_unit: Pioreactor unit name.
-  job_run_id: Unique identifier shared with the settings history.
+  job_id: Unique identifier shared with the settings history.
   job_name: Name of the activity.
   automation_name: Automation running within the activity, if applicable.
   job_source: How the job was started.

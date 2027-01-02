@@ -1480,7 +1480,7 @@ def test_pio_kill_cleans_up_automations_correctly() -> None:
                 for name, pid, job_id in jobs.list_jobs()
                 if name == "dosing_automation" and pid == child.pid
             ]
-            result = CliRunner().invoke(pio, ["kill", "--job-id", str(job_id)])
+            result = CliRunner().invoke(pio, ["kill", "--job-id", job_id])
             assert result.exit_code == 0, result.output
             assert "Requested stop for 1 job." in result.output
             child.wait(timeout=10)
@@ -2099,7 +2099,7 @@ def test_pios_jobs_list_requests_history_endpoint(monkeypatch) -> None:
         def json(self) -> list[dict[str, str | int | None]]:
             return [
                 {
-                    "job_id": 42,
+                    "job_id": "bac34102-515f-461b-8fc5-22e336b05cf8",
                     "job_name": "stirring",
                     "experiment": "_testing_experiment",
                     "job_source": "cli",
@@ -2121,7 +2121,7 @@ def test_pios_jobs_list_requests_history_endpoint(monkeypatch) -> None:
     result = runner.invoke(pios, ["jobs", "list", "--units", "unit1"])
     assert result.exit_code == 0
     assert captured == [("unit1.local", "/unit_api/jobs")]
-    assert "[job_id=42]" in result.output
+    assert "[job_id=bac34102-515f-461b-8fc5-22e336b05cf8]" in result.output
     assert "stirring" in result.output
 
 
@@ -2133,7 +2133,7 @@ def test_pios_jobs_list_running_requests_running_endpoint(monkeypatch) -> None:
         def json(self) -> list[dict[str, str | int | None]]:
             return [
                 {
-                    "job_id": 43,
+                    "job_id": "33ffc201-515f-461b-8fc5-22e336b05cf8",
                     "job_name": "od_reading",
                     "experiment": "_testing_experiment",
                     "job_source": "cli",
@@ -2155,7 +2155,7 @@ def test_pios_jobs_list_running_requests_running_endpoint(monkeypatch) -> None:
     result = runner.invoke(pios, ["jobs", "list", "running", "--units", "unit1"])
     assert result.exit_code == 0
     assert captured == [("unit1.local", "/unit_api/jobs/running")]
-    assert "[job_id=43]" in result.output
+    assert "[job_id=33ffc201-515f-461b-8fc5-22e336b05cf8]" in result.output
     assert "still running" in result.output
 
 
@@ -2174,7 +2174,7 @@ def test_pios_jobs_list_partitions_output_by_unit(monkeypatch) -> None:
         "unit1.local": DummyResponse(
             [
                 {
-                    "job_id": 42,
+                    "job_id": "bac34102-515f-461b-8fc5-22e336b05cf8",
                     "job_name": "stirring",
                     "experiment": "_testing_experiment",
                     "job_source": "cli",
@@ -2187,7 +2187,7 @@ def test_pios_jobs_list_partitions_output_by_unit(monkeypatch) -> None:
         "unit2.local": DummyResponse(
             [
                 {
-                    "job_id": 43,
+                    "job_id": "33ffc201-515f-461b-8fc5-22e336b05cf8",
                     "job_name": "od_reading",
                     "experiment": "_testing_experiment",
                     "job_source": "cli",
@@ -2212,10 +2212,10 @@ def test_pios_jobs_list_partitions_output_by_unit(monkeypatch) -> None:
     lines = result.output.splitlines()
     assert "unit1" in lines
     assert "unit2" in lines
-    assert "  [job_id=42]" in result.output
-    assert "  [job_id=43]" in result.output
-    unit1_job_line = next(line for line in lines if "[job_id=42]" in line)
-    unit2_job_line = next(line for line in lines if "[job_id=43]" in line)
+    assert "  [job_id=bac34102-515f-461b-8fc5-22e336b05cf8]" in result.output
+    assert "  [job_id=33ffc201-515f-461b-8fc5-22e336b05cf8]" in result.output
+    unit1_job_line = next(line for line in lines if "[job_id=bac34102-515f-461b-8fc5-22e336b05cf8]" in line)
+    unit2_job_line = next(line for line in lines if "[job_id=33ffc201-515f-461b-8fc5-22e336b05cf8]" in line)
     assert lines.index("unit1") < lines.index(unit1_job_line)
     assert lines.index("unit2") < lines.index(unit2_job_line)
 
@@ -2442,7 +2442,7 @@ def test_pio_job_purge_deletes_finished_job() -> None:
         jm.upsert_setting(job_id, "speed", "fast")
         jm.set_not_running(job_id)
 
-    result = runner.invoke(pio, ["jobs", "purge", "--job-id", str(job_id)])
+    result = runner.invoke(pio, ["jobs", "purge", "--job-id", job_id])
     assert result.exit_code == 0
     assert "Removed job record" in result.output
 

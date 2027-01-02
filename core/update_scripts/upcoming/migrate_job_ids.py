@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Run after the new wheel is installed, before update.sql creates the history indexes."""
+"""Convert temporary job IDs to text after installing the new wheel."""
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -43,16 +43,5 @@ def migrate_cache(path: Path) -> None:
         )
 
 
-def migrate_history(path: Path) -> None:
-    if not path.is_file():
-        return
-    with closing(sqlite3.connect(path, timeout=15)) as db, db:
-        db.execute("BEGIN IMMEDIATE")
-        for table in ("job_runs", "job_setting_changes"):
-            if db.execute("SELECT 1 FROM pragma_table_info(?) WHERE name='job_run_id'", (table,)).fetchone():
-                db.execute(f"ALTER TABLE {table} RENAME COLUMN job_run_id TO job_id")
-
-
 if __name__ == "__main__":
     migrate_cache(Path(config.get("storage", "temporary_cache")))
-    migrate_history(Path(config.get("storage", "database")))

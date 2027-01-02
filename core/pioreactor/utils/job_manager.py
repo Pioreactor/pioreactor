@@ -8,6 +8,7 @@ from subprocess import run
 from sys import stderr
 from time import sleep
 from typing import Any
+from uuid import uuid4
 
 from msgspec import Struct
 from msgspec.json import encode as dumps
@@ -21,7 +22,7 @@ from pioreactor.utils import is_process_alive
 from pioreactor.utils.timing import catchtime
 
 
-JobMetadataKey = int
+JobMetadataKey = str
 
 
 def job_owner_is_alive(job_name: str, pid: int) -> bool:
@@ -44,14 +45,13 @@ class JobManager:
             """
             )
             self.cursor = self.conn.cursor()
-            self._create_tables()
+            self.cursor.executescript(self.CREATE_TABLES)
         except sqlite3.Error:
             raise OSError(f"Unable to open and create temporary_cache database at {db_path}")
 
-    def _create_tables(self) -> None:
-        create_table_query = """
+    CREATE_TABLES = """
         CREATE TABLE IF NOT EXISTS pio_job_metadata (
-            job_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id       TEXT NOT NULL PRIMARY KEY,
             unit         TEXT NOT NULL,
             experiment   TEXT NOT NULL,
             job_name     TEXT NOT NULL,
@@ -70,7 +70,7 @@ class JobManager:
             proposed_value BLOB,
             created_at     TEXT,
             updated_at     TEXT,
-            job_id         INTEGER NOT NULL,
+            job_id         TEXT NOT NULL,
             FOREIGN KEY(job_id) REFERENCES pio_job_metadata(job_id),
             UNIQUE(setting, job_id)
         );
@@ -82,7 +82,6 @@ class JobManager:
 
         CREATE INDEX IF NOT EXISTS idx_pio_job_published_settings_job_id ON pio_job_published_settings(job_id);
         """
-        self.cursor.executescript(create_table_query)
 
     def register_and_set_running(
         self,
@@ -96,22 +95,17 @@ class JobManager:
     ) -> JobMetadataKey:
         if pid <= 0:
             raise ValueError("A job must have a positive process ID.")
-        insert_query = "INSERT INTO pio_job_metadata (started_at, is_running, job_source, experiment, unit, job_name, leader, pid, is_long_running_job, ended_at) VALUES (STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'NOW'), 1, :job_source, :experiment, :unit, :job_name, :leader, :pid, :is_long_running_job, NULL);"
-
+        job_id = str(uuid4())
         self.cursor.execute(
-            insert_query,
-            {
-                "unit": unit,
-                "experiment": experiment,
-                "job_source": job_source,
-                "pid": pid,
-                "leader": leader,
-                "job_name": job_name,
-                "is_long_running_job": is_long_running_job,
-            },
+            """
+            INSERT INTO pio_job_metadata
+                (job_id, started_at, is_running, job_source, experiment, unit, job_name,
+                 leader, pid, is_long_running_job)
+            VALUES (?, STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'NOW'), 1, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (job_id, job_source, experiment, unit, job_name, leader, pid, is_long_running_job),
         )
-        assert isinstance(self.cursor.lastrowid, int)
-        return self.cursor.lastrowid
+        return job_id
 
     def does_pid_exist(self, pid: int) -> bool:
         # a proxy for: is this part of a larger job (ex: led intensity relationship to od_reading)
@@ -181,17 +175,17 @@ class JobManager:
         )
         return int(self.cursor.fetchone()[0])
 
-    def get_running_job_id(self, job_name: str) -> int | None:
+    def get_running_job_id(self, job_name: str) -> str | None:
         select_query = """
             SELECT job_id, pid
             FROM pio_job_metadata
             WHERE job_name = (?) AND is_running = 1
-            ORDER BY started_at DESC, job_id DESC
+            ORDER BY started_at DESC, rowid DESC
         """
         self.cursor.execute(select_query, (job_name,))
         for job_id, pid in self.cursor.fetchall():
             if job_owner_is_alive(job_name, pid):
-                return int(job_id)
+                return job_id
             # An OOM kill or SIGKILL bypasses cleanup. Retire only that job
             # so its replacement can start and the old history is preserved.
             self.set_not_running(job_id)
@@ -224,7 +218,7 @@ class JobManager:
 
     def _get_jobs_to_kill(
         self, all_jobs: bool = False, **query: str | int | None
-    ) -> list[tuple[str, int, int]]:
+    ) -> list[tuple[str, int, str]]:
         if not all_jobs:
             # Construct the WHERE clause based on the query parameters
             where_clause = " AND ".join([f"{key} = :{key}" for key in query.keys() if query[key] is not None])
@@ -274,7 +268,7 @@ class JobManager:
 
         return self.cursor.fetchall()
 
-    def list_jobs(self) -> list[tuple[str, int, int]]:
+    def list_jobs(self) -> list[tuple[str, int, str]]:
         self.cursor.execute(
             """
             SELECT job_name, pid, job_id
@@ -286,7 +280,7 @@ class JobManager:
 
     def list_job_history(
         self, running_only: bool = False
-    ) -> list[tuple[int, str, str, str | None, str, str, str | None, int]]:
+    ) -> list[tuple[str, str, str, str | None, str, str, str | None, int]]:
         where_clause = "WHERE ended_at IS NULL" if running_only else ""
         select_query = f"""
             SELECT
@@ -300,15 +294,15 @@ class JobManager:
                 pid
             FROM pio_job_metadata
             {where_clause}
-            ORDER BY started_at DESC
+            ORDER BY started_at DESC, rowid DESC
         """
 
         self.cursor.execute(select_query)
         return self.cursor.fetchall()
 
     def get_job_info(
-        self, job_id: int
-    ) -> tuple[int, str, str, str | None, str, str, str | None, int, str, int, int] | None:
+        self, job_id: str
+    ) -> tuple[str, str, str, str | None, str, str, str | None, int, str, int, int] | None:
         select_query = """
             SELECT job_id,
                 job_name,
@@ -327,7 +321,7 @@ class JobManager:
         self.cursor.execute(select_query, (job_id,))
         return self.cursor.fetchone()
 
-    def list_job_settings(self, job_id: int) -> list[tuple[str, Any, str, str | None]]:
+    def list_job_settings(self, job_id: str) -> list[tuple[str, Any, str, str | None]]:
         select_query = """
             SELECT setting, value, created_at, updated_at
             FROM pio_job_published_settings
@@ -337,7 +331,7 @@ class JobManager:
         self.cursor.execute(select_query, (job_id,))
         return self.cursor.fetchall()
 
-    def remove_job(self, job_id: int) -> int:
+    def remove_job(self, job_id: str) -> int:
         self.cursor.execute("DELETE FROM pio_job_published_settings WHERE job_id = ?", (job_id,))
         self.cursor.execute("DELETE FROM pio_job_metadata WHERE job_id = ?", (job_id,))
         return self.cursor.rowcount
@@ -403,7 +397,7 @@ class ClusterJobManager:
         experiment: pt.Experiment | None = None,
         job_name: str | None = None,
         job_source: str | None = None,
-        job_id: int | None = None,
+        job_id: str | None = None,
     ) -> list[tuple[bool, dict]]:
         if len(units) == 0:
             return []

@@ -1444,7 +1444,7 @@ def stop_jobs() -> DelayedResponseReturnValue:
       "job_name": "stirring",
       "experiment": "experiment-name",
       "job_source": "user",
-      "job_id": 123
+      "job_id": "e12d9312-515f-461b-8fc5-22e336b05cf8"
     }
     """
     request_payload = decode_request_body(structs.StopJobsRequest)
@@ -1477,7 +1477,7 @@ def get_jobs() -> ResponseReturnValue:
             started_at,
             ended_at
         FROM pio_job_metadata
-        ORDER BY started_at DESC
+        ORDER BY started_at DESC, rowid DESC
         """
     )
     return jsonify(jobs)
@@ -1543,7 +1543,7 @@ def get_experiment_job(experiment: str, job_name: str) -> ResponseReturnValue:
         WHERE m.job_id = (
             SELECT job_id FROM pio_job_metadata
             WHERE experiment = ? AND job_name = ?
-            ORDER BY job_id DESC LIMIT 1
+            ORDER BY started_at DESC, rowid DESC LIMIT 1
         )
         """,
         (experiment, job_name),

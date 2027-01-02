@@ -22,7 +22,7 @@ jest.mock("../utils/config", () => ({
 }));
 
 const base = {
-  job_name: "stirring", setting: "target_rpm", pioreactor_unit: "worker1", job_run_id: "id",
+  job_name: "stirring", setting: "target_rpm", pioreactor_unit: "worker1", job_id: "id",
   timestamp: "2026-12-01T12:00:00Z", unit: "RPM",
 };
 const data = {
@@ -61,12 +61,12 @@ test("shows initial and effective values, filters by historical unit, and links 
   await user.click(screen.getByRole("combobox", { name: /Pioreactor/ }));
   await user.click(screen.getByRole("option", { name: "Control (worker1)" }));
   expect(global.fetch).toHaveBeenLastCalledWith(
-    "/api/experiments/Trial%20%231/job_setting_changes?pioreactor_unit=worker1&limit=50&skip=0",
+    "/api/experiments/Trial%20%231/job_setting_changes?pioreactor_unit=worker1&limit=50",
     expect.anything(),
   );
   await user.click(screen.getByRole("button", { name: "Clear filters" }));
   expect(global.fetch).toHaveBeenLastCalledWith(
-    "/api/experiments/Trial%20%231/job_setting_changes?limit=50&skip=0", expect.anything(),
+    "/api/experiments/Trial%20%231/job_setting_changes?limit=50", expect.anything(),
   );
 });
 
@@ -87,12 +87,12 @@ test("does not carry changes into another experiment, and retries errors", async
 
 test("loads older changes under the standalone header and keeps them after live updates", async () => {
   const user = userEvent.setup();
-  const older = { ...base, job_run_id: "older", sequence: 1, change_type: "initial", value: 250 };
+  const older = { ...base, job_id: "older", sequence: 1, change_type: "initial", value: 250 };
   const newest = { ...base, sequence: 4, change_type: "initial", value: 650 };
   const response = (changes, total) => ({ ok: true, json: async () => ({ ...data, changes, total }) });
   global.fetch.mockResolvedValueOnce(response(data.changes, 4))
-    .mockResolvedValueOnce(response([older], 4))
-    .mockResolvedValueOnce(response([newest, ...data.changes], 5));
+    .mockResolvedValueOnce(response([...data.changes, older], 4))
+    .mockResolvedValueOnce(response([newest, ...data.changes, older], 5));
   render(renderHistory());
   const table = await screen.findByRole("table");
   expect(screen.getByRole("heading", { name: "Settings history" })).toBeInTheDocument();
@@ -100,12 +100,13 @@ test("loads older changes under the standalone header and keeps them after live 
   expect(screen.queryByText(/Back to experiment logs|Rows per page/i)).not.toBeInTheDocument();
   const button = screen.getByRole("button", { name: "Load older changes" });
   await user.click(button);
-  expect(global.fetch).toHaveBeenLastCalledWith(expect.stringContaining("limit=50&skip=3"), expect.anything());
+  expect(global.fetch).toHaveBeenLastCalledWith(expect.stringContaining("limit=100"), expect.anything());
   expect(table).toHaveTextContent("250 RPM");
   expect(button).toBeDisabled();
   const [, notify] = mockMQTT.subscribeToTopic.mock.calls.at(-1);
   notify();
   await screen.findByText("650 RPM");
+  expect(global.fetch).toHaveBeenLastCalledWith(expect.stringContaining("limit=100"), expect.anything());
   expect(table).toHaveTextContent("250 RPM");
   expect(within(table).getAllByRole("row")).toHaveLength(6);
 });
@@ -114,8 +115,8 @@ test("coalesces MQTT changes and reloads previous values without clearing the ta
   const { unmount } = render(renderHistory());
   const table = await screen.findByRole("table");
   expect(screen.queryByRole("button", { name: "Refresh" })).not.toBeInTheDocument();
-  const [topic, notify, key] = mockMQTT.subscribeToTopic.mock.calls.at(-1);
-  expect(topic).toBe("pioreactor/+/Trial #1/events/job_setting_changed");
+  const [topics, notify, key] = mockMQTT.subscribeToTopic.mock.calls.at(-1);
+  expect(topics).toContain("pioreactor/+/Trial #1/events/job_setting_changed");
   const update = { ...base, sequence: 4, change_type: "updated", has_previous: true, previous_value: 500, value: 600 };
   global.fetch.mockResolvedValueOnce({
     ok: true, json: async () => ({ ...data, changes: [update, ...data.changes], total: 4 }),
@@ -131,7 +132,7 @@ test("coalesces MQTT changes and reloads previous values without clearing the ta
     unmount();
     await jest.runOnlyPendingTimersAsync();
     expect(global.fetch).toHaveBeenCalledTimes(2);
-    expect(mockMQTT.unsubscribeFromTopic).toHaveBeenCalledWith(topic, key);
+    expect(mockMQTT.unsubscribeFromTopic).toHaveBeenCalledWith(topics, key);
   } finally {
     jest.useRealTimers();
   }

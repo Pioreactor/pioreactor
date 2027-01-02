@@ -538,7 +538,7 @@ CREATE INDEX IF NOT EXISTS self_test_results_test_name_ix
 ON self_test_results (test_name);
 
 CREATE TABLE IF NOT EXISTS job_runs (
-    job_run_id TEXT NOT NULL PRIMARY KEY,
+    job_id TEXT NOT NULL PRIMARY KEY,
     experiment TEXT NOT NULL REFERENCES experiments(experiment) ON DELETE CASCADE,
     pioreactor_unit TEXT NOT NULL,
     job_name TEXT NOT NULL,
@@ -557,7 +557,7 @@ CREATE TABLE IF NOT EXISTS job_setting_changes (
     pioreactor_unit TEXT NOT NULL,
     timestamp TEXT NOT NULL,
     job_name TEXT NOT NULL,
-    job_run_id TEXT NOT NULL,
+    job_id TEXT NOT NULL,
     automation_name TEXT,
     sequence INTEGER NOT NULL CHECK (sequence > 0),
     setting TEXT NOT NULL,
@@ -568,11 +568,11 @@ CREATE TABLE IF NOT EXISTS job_setting_changes (
     value TEXT,
     CHECK ((change_type = 'removed' AND value IS NULL)
         OR (change_type <> 'removed' AND value IS NOT NULL AND json_valid(value))),
-    PRIMARY KEY (job_run_id, sequence) ON CONFLICT IGNORE
+    PRIMARY KEY (job_id, sequence) ON CONFLICT IGNORE
 );
 
 CREATE INDEX IF NOT EXISTS job_setting_changes_time_ix
-ON job_setting_changes (experiment, timestamp DESC, job_run_id, sequence DESC);
+ON job_setting_changes (experiment, timestamp DESC, job_id, sequence DESC);
 
 CREATE INDEX IF NOT EXISTS job_setting_changes_series_ix
 ON job_setting_changes (experiment, job_name, setting, pioreactor_unit, timestamp);

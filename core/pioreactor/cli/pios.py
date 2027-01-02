@@ -295,7 +295,7 @@ if am_I_leader() or is_testing_env():
         return dt.replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%S")
 
     def _format_job_history_line(
-        job_id: int,
+        job_id: str,
         job_name: str,
         experiment: str,
         job_source: str | None,
@@ -329,7 +329,7 @@ if am_I_leader() or is_testing_env():
             return
 
         endpoint = "/unit_api/jobs/running" if running_only else "/unit_api/jobs"
-        all_rows: list[tuple[int, str, str, str | None, str, str, str | None]] = []
+        all_rows: list[tuple[str, str, str, str | None, str, str, str | None]] = []
 
         def _thread_function(unit: str) -> tuple[bool, str, list[dict[str, Any]]]:
             try:
@@ -353,7 +353,7 @@ if am_I_leader() or is_testing_env():
                     continue
 
                 try:
-                    job_id = int(raw_row["job_id"])
+                    job_id = str(raw_row["job_id"])
                     job_name = str(raw_row["job_name"])
                     experiment = str(raw_row["experiment"])
                     job_source_raw = raw_row.get("job_source")
@@ -379,7 +379,7 @@ if am_I_leader() or is_testing_env():
             click.echo("No jobs recorded.")
             return
 
-        rows_by_unit: dict[str, list[tuple[int, str, str, str | None, str, str, str | None]]] = defaultdict(
+        rows_by_unit: dict[str, list[tuple[str, str, str, str | None, str, str, str | None]]] = defaultdict(
             list
         )
         for job_row in all_rows:

@@ -6,6 +6,8 @@ export LC_ALL=C
 
 # Both images can lead, so every unit gets the same broker and writer start conditions.
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+sudo -u pioreactor -i /opt/pioreactor/venv/bin/python "$SCRIPT_DIR/migrate_job_ids.py"
+
 # Prepare the listener policy and root-only setup helper before dpkg restarts the broker.
 if dpkg-query -W -f='${db:Status-Status}' mosquitto 2>/dev/null | grep -qx installed; then
     broker_pid=$(systemctl show -p MainPID --value mosquitto.service)

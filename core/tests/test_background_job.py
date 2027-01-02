@@ -98,6 +98,27 @@ def test_setting_publish_errors_are_visible(monkeypatch: pytest.MonkeyPatch, rc:
                 job._publish_setting("state")
 
 
+def test_history_records_a_setting_queued_while_disconnected(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Demo(BackgroundJob):
+        job_name = "history_offline"
+        published_settings = {"speed": {"datatype": "float", "settable": True}}
+
+        def __init__(self) -> None:
+            super().__init__(get_unit_name(), "history-test")
+            self.speed = 1.0
+
+    with Demo() as job:
+        assert job._history is not None
+        with monkeypatch.context() as patch:
+            patch.setattr(job, "publish", lambda *_, **__: MagicMock(rc=MQTTErrorCode.MQTT_ERR_NO_CONN))
+            with pytest.raises(RuntimeError, match="publish failed"):
+                job.speed = 2.0
+        assert job._history.values["speed"] == b"2.0"
+        sequence = job._history.sequence
+        job._publish_defined_settings_to_broker(job.published_settings)
+        assert job._history.sequence == sequence
+
+
 def test_queued_settings_are_delivered_before_normal_shutdown() -> None:
     with BackgroundJob(unit=get_unit_name(), experiment="test_queued_settings_shutdown") as job:
         for index in range(12):
@@ -788,7 +809,7 @@ def test_simultaneous_starts_claim_a_job_once(monkeypatch: pytest.MonkeyPatch) -
     both_checked = Barrier(2)
     lookup = JobManager.get_running_job_id
 
-    def slow_lookup(manager: JobManager, job_name: str) -> int | None:
+    def slow_lookup(manager: JobManager, job_name: str) -> str | None:
         found = lookup(manager, job_name)
         if job_name == ConcurrentJob.job_name and found is None:
             try:

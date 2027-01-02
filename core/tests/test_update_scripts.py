@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Generator
 
 import pytest
+from pioreactor.config import config
+from pioreactor.utils.job_manager import JobManager
 from pioreactor.whoami import UNIVERSAL_EXPERIMENT
 
 
@@ -50,6 +52,41 @@ def test_missing_mosquitto_still_disables_local_bridge() -> None:
         text=True,
     )
     assert "unit_config.ini mqtt local_bridge false" in result.stdout
+
+
+def test_job_id_upgrade_preserves_active_processes_and_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    migrate = runpy.run_path(str(SCRIPT_DIRECTORY / "migrate_job_ids.py"))["migrate_cache"]
+    path = tmp_path / "cache.sqlite"
+    monkeypatch.setitem(config["storage"], "temporary_cache", str(path))
+    migrate(path)
+    assert not path.exists()
+    with closing(sqlite3.connect(path, isolation_level=None)) as old:
+        old.executescript(
+            """
+            CREATE TABLE pio_job_metadata (
+                job_id INTEGER PRIMARY KEY AUTOINCREMENT, unit, experiment, job_name, job_source,
+                started_at, is_running, leader, pid, is_long_running_job, ended_at
+            );
+            CREATE TABLE pio_job_published_settings (
+                setting, value, proposed_value, created_at, updated_at,
+                job_id INTEGER REFERENCES pio_job_metadata(job_id)
+            );
+            INSERT INTO pio_job_metadata VALUES (42, 'u', 'e', 'demo', 'test', 't', 1, 'leader', 123, 0, NULL);
+            INSERT INTO pio_job_published_settings VALUES ('speed', 5, NULL, 't', 't', 42);
+        """
+        )
+        migrate(path)
+        with JobManager() as jm:
+            new = jm.register_and_set_running("u", "e", "other", "test", 124, "leader", False)
+            migrate(path)
+            assert set(jm.list_jobs()) == {("demo", 123, "42"), ("other", 124, new)}
+            old.execute("UPDATE pio_job_published_settings SET value = 6 WHERE job_id = ?", (42,))
+            old.execute("UPDATE pio_job_metadata SET is_running = 0 WHERE job_id = ?", (42,))
+            assert jm.list_job_settings("42")[0][:2] == ("speed", 6)
+            assert jm.list_jobs() == [("other", 124, new)]
+            assert not old.execute("PRAGMA foreign_key_check").fetchall()
 
 
 def test_history_install_retires_snapshot_exports_and_keeps_custom_queries(tmp_path: Path) -> None:

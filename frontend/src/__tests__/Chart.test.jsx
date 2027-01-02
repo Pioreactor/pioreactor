@@ -419,7 +419,7 @@ test("sensor-partitioned series strip only the sensor suffix", () => {
   expect(resolveUnitColor("unit-2-45", colorMap, true)).toBe("#222222");
 });
 
-test("merges live setting changes while history loads and closes the step at shutdown", async () => {
+test("refetches settings after live changes and closes the step at shutdown", async () => {
   const start = Date.parse("2026-09-01T00:00:00Z");
   const time = (hour) => new Date(start + hour * 3600000).toISOString();
   const settings = [{ setting: "stirring/target_rpm", label: "Target RPM", stroke: "dashed" }];
@@ -428,34 +428,36 @@ test("merges live setting changes while history loads and closes the step at shu
     lookback: 4, client: {}, isLiveChart: true, dataSource: "stirring_rates", chartKey: "speed",
     topic: "stirring/measured_rpm", subscribeToTopic: jest.fn(), unsubscribeFromTopic: jest.fn(),
   };
-  let resolveSettings;
-  const pending = new Promise((resolve) => { resolveSettings = resolve; });
-  global.fetch = jest.fn((url) => Promise.resolve({
+  let changes = [{ pioreactor_unit: "unit1", timestamp: time(0), value: 400, ends_at: null }];
+  global.fetch = jest.fn(async (url) => ({
     ok: true,
-    json: () => url.includes("job_setting_changes") ? pending : Promise.resolve({
+    json: async () => url.includes("job_setting_changes") ? changes : {
       series: ["unit1"], data: [[{ x: time(1), y: 400 }, { x: time(4), y: 490 }]],
-    }),
+    },
   }));
+  const plotted = () => screen.getAllByTestId("series").map((node) => JSON.parse(node.dataset.points));
   const { unmount } = render(<Chart {...props} />);
-  await screen.findByTestId("series");
+  await waitFor(() => expect(plotted()).toContainEqual([{ x: 1, y: 400 }, { x: 4, y: 400 }]));
   const [topics, onEvent, key] = props.subscribeToTopic.mock.calls.find(([topics]) => Array.isArray(topics));
   expect(global.fetch).toHaveBeenCalledWith(
     "/api/experiments/exp1/job_setting_changes/stirring/target_rpm?lookback=4&pioreactor_unit=unit1", expect.anything()
   );
-  const event = { job_run_id: "run", job_name: "stirring", setting: "target_rpm", timestamp: time(2), value: 500, sequence: 2 };
-  await act(async () => {
-    onEvent(topics[0], JSON.stringify(event));
-    onEvent(topics[1], JSON.stringify({ job_run_id: "run", job_name: "stirring", started_at: time(0), ended_at: time(3) }));
-    resolveSettings([
-      { ...event, pioreactor_unit: "unit1", timestamp: time(0), sequence: 1, value: 400 },
-      { ...event, pioreactor_unit: "unit1" },
-    ]);
-  });
+  expect(topics).toEqual([
+    "pioreactor/unit1/exp1/events/job_setting_changed", "pioreactor/unit1/exp1/events/job_run",
+  ]);
+  changes = [
+    { ...changes[0], ends_at: time(2) },
+    { pioreactor_unit: "unit1", timestamp: time(2), value: 500, ends_at: time(3) },
+  ];
+  const requests = global.fetch.mock.calls.length;
+  onEvent();
+  onEvent();
+  await waitFor(() => expect(plotted()).toContainEqual([
+    { x: 1, y: 400 }, { x: 2, y: 500 }, { x: 3, y: 500 },
+  ]));
+  expect(global.fetch).toHaveBeenCalledTimes(requests + 1);
   expect(screen.getByRole("button", { name: "Estimated" })).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Target RPM" })).toBeInTheDocument();
-  expect(screen.getAllByTestId("series").map((node) => JSON.parse(node.dataset.points))).toContainEqual([
-    { x: 1, y: 400 }, { x: 2, y: 500 }, { x: 3, y: 500 },
-  ]);
   unmount();
   expect(props.unsubscribeFromTopic).toHaveBeenCalledWith(topics, key);
 });
@@ -465,7 +467,7 @@ test("unit and line filters compose across measurements, targets and a shared re
   const time = (hour) => new Date(Date.UTC(2026, 8, 1, hour)).toISOString();
   const data = [380, 680].map((y) => [{ x: time(1), y }, { x: time(2), y }]);
   const changes = series.map((unit, i) => ({
-    pioreactor_unit: unit, timestamp: time(0), sequence: 1, job_run_id: unit, value: 400 + 300 * i,
+    pioreactor_unit: unit, timestamp: time(0), value: 400 + 300 * i, ends_at: null,
   }));
   global.fetch = jest.fn(async (url) => ({
     ok: true, json: async () => url.includes("job_setting_changes") ? changes : { series, data },

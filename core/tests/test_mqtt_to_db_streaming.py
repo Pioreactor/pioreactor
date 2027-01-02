@@ -296,7 +296,7 @@ def test_automation_settings_share_job_history_and_results_stay_in_family_events
         assert (
             cursor.execute(
                 """SELECT c.job_name, c.automation_name, c.setting, c.change_type, c.value
-               FROM job_setting_changes c JOIN job_runs r USING (job_run_id, job_name, automation_name)
+               FROM job_setting_changes c JOIN job_runs r USING (job_id, job_name, automation_name)
                WHERE c.experiment = ? ORDER BY c.sequence""",
                 (experiment,),
             ).fetchall()
@@ -604,17 +604,18 @@ def test_job_history_tracks_only_distinct_effective_values(
 
         def get_runs() -> list[tuple]:
             return cursor.execute(
-                "SELECT job_run_id, job_source, automation_name FROM job_runs "
+                "SELECT job_id, job_source, automation_name FROM job_runs "
                 "WHERE experiment = ? AND ended_at IS NOT NULL",
                 (experiment,),
             ).fetchall()
 
         assert wait_for(lambda: len(get_runs()) == 1)
         run_id, source, automation = get_runs()[0]
+        assert run_id == job.job_id
         assert (source, automation) == ("experiment_profile", "test")
         changes = cursor.execute(
             "SELECT sequence, setting, change_type, value, unit, settable FROM job_setting_changes "
-            "WHERE job_run_id = ? ORDER BY sequence",
+            "WHERE job_id = ? ORDER BY sequence",
             (run_id,),
         ).fetchall()
         assert changes == [
@@ -693,6 +694,6 @@ def test_duplicate_history_and_late_start_do_not_reopen_run(
             lambda: cursor.execute("SELECT MAX(sequence) FROM job_setting_changes").fetchone() == (2,)
         )
         assert cursor.execute("SELECT COUNT(*) FROM job_setting_changes").fetchone() == (2,)
-        assert cursor.execute(
-            "SELECT ended_at IS NOT NULL FROM job_runs WHERE job_run_id = 'id'"
-        ).fetchall() == [(1,)]
+        assert cursor.execute("SELECT ended_at IS NOT NULL FROM job_runs WHERE job_id = 'id'").fetchall() == [
+            (1,)
+        ]

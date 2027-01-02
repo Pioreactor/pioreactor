@@ -66,7 +66,12 @@ class ArtifactCleaner:
         # LED actions can borrow a job's client, a failed dosing startup creates its own
         # logger, and a profile that fails its checks never closes its logger. All can
         # leave handlers bound to the previous experiment, or to a disconnected client.
-        for name in ("led_intensity", "dosing_automation", "experiment_profile/1"):
+        profiles = [
+            f"experiment_profile/{key}"
+            for key, name, *_ in self.job_manager.list_job_history()
+            if name == "experiment_profile"
+        ]
+        for name in ("led_intensity", "dosing_automation", *profiles):
             CustomLogger(logging.getLogger(name), {}).clean_up()
         clear_test_caches(self.temporary_cache, ("pwm_dc", "led_locks", "pwm_locks", "leds"))
         clear_test_caches(

@@ -794,7 +794,12 @@ def sample_body(route: RouteInfo) -> dict[str, Any] | list[dict[str, Any]] | Non
             }
         ]
     if name == "get_experiment_job":
-        return {"job_name": "stirring", "job_id": 42, "state": "disconnected", "settings": {}}
+        return {
+            "job_name": "stirring",
+            "job_id": "e12d9312-515f-461b-8fc5-22e336b05cf8",
+            "state": "disconnected",
+            "settings": {},
+        }
     if name in {"get_unit_active", "set_unit_active"}:
         return {"is_active": 1}
     if name in {"list_system_path", "get_unit_system_path"}:

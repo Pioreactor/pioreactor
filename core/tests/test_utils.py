@@ -65,7 +65,7 @@ def test_get_running_pio_job_id_single() -> None:
     with start_stirring(target_rpm=0, experiment=experiment, unit=unit):
         job_id = get_running_pio_job_id("stirring")
         assert job_id is not None
-        assert isinstance(job_id, int)
+        assert isinstance(job_id, str)
 
     assert get_running_pio_job_id("stirring") is None
 
@@ -208,7 +208,7 @@ def test_managed_lifecycle_can_ignore_inactive_state(monkeypatch) -> None:
     start, stop = [
         decode(payload) for topic, payload, _ in client.published if topic.endswith("/events/job_run")
     ]
-    assert start["job_run_id"] == stop["job_run_id"]
+    assert start["job_id"] == stop["job_id"] == lifecycle.job_id
     assert start["ended_at"] is None and stop["ended_at"] is not None
 
 

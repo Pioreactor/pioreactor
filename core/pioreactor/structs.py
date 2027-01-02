@@ -91,7 +91,7 @@ def artifact_path_component(value: str, field: str) -> str:
 
 
 class JobRun(Struct):
-    job_run_id: str
+    job_id: str
     job_name: str
     automation_name: str | None
     job_source: str
@@ -100,7 +100,7 @@ class JobRun(Struct):
 
 
 class JobSettingChange(Struct):
-    job_run_id: str
+    job_id: str
     job_name: str
     automation_name: str | None
     sequence: t.Annotated[int, Meta(ge=1)]
@@ -826,7 +826,7 @@ class StopJobsRequest(Struct, forbid_unknown_fields=True):
     job_name: str | None = None
     experiment: str | None = None
     job_source: str | None = None
-    job_id: int | None = None
+    job_id: str | None = None
 
 
 class UpdateBioreactorValuesRequest(Struct, forbid_unknown_fields=True):

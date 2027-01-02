@@ -200,7 +200,9 @@ class managed_lifecycle:
             self.publish_setting("$state", self.state)
             from pioreactor.job_history import JobHistory
 
-            history = JobHistory(self.mqtt_client, self.unit, self.experiment, self.name, self._job_source)
+            history = JobHistory(
+                self.mqtt_client, self.unit, self.experiment, self.name, self._job_source, self.job_id
+            )
             self._resources.callback(history.finish)
         return self
 
@@ -300,11 +302,7 @@ class long_running_managed_lifecycle(managed_lifecycle):
 
     @property
     def job_key(self) -> str:
-        # shitty proxy for "allow duplicate jobs", see #551
-        # eventually, we will move all of mqtt topics to this format
-        # the backslash here is deliberate and does change the mqtt topics
-        if whoami.is_testing_env():
-            return f"{self.name}/1"
+        # Concurrent instances need distinct MQTT topics.
         return f"{self.name}/{self.job_id}"
 
 
@@ -350,7 +348,7 @@ def is_pio_job_running(target_jobs: str | list[str]) -> bool | list[bool]:
     return results
 
 
-def get_running_pio_job_id(job_name: str) -> int | None:
+def get_running_pio_job_id(job_name: str) -> str | None:
     """
     Return the running job_id for `job_name`, or None if not running.
     """

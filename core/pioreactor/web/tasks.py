@@ -1536,7 +1536,7 @@ def kill_jobs_task(
     job_name: str | None = None,
     experiment: str | None = None,
     job_source: str | None = None,
-    job_id: int | None = None,
+    job_id: str | None = None,
     all_jobs: bool = False,
 ) -> bool:
     if not any((job_name, experiment, job_source, job_id, all_jobs)):
