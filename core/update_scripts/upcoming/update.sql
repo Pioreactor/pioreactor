@@ -122,3 +122,43 @@ BEGIN
     ;
 END;
 COMMIT;
+
+CREATE TABLE IF NOT EXISTS job_runs (
+    job_run_id TEXT NOT NULL PRIMARY KEY,
+    experiment TEXT NOT NULL REFERENCES experiments(experiment) ON DELETE CASCADE,
+    pioreactor_unit TEXT NOT NULL,
+    job_name TEXT NOT NULL,
+    automation_name TEXT,
+    job_source TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    ended_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS job_runs_experiment_ix
+ON job_runs (experiment, job_name, pioreactor_unit, started_at);
+
+-- Changes are self-contained because the start event can be missed during an outage.
+CREATE TABLE IF NOT EXISTS job_setting_changes (
+    experiment TEXT NOT NULL REFERENCES experiments(experiment) ON DELETE CASCADE,
+    pioreactor_unit TEXT NOT NULL,
+    timestamp TEXT NOT NULL,
+    job_name TEXT NOT NULL,
+    job_run_id TEXT NOT NULL,
+    automation_name TEXT,
+    sequence INTEGER NOT NULL CHECK (sequence > 0),
+    setting TEXT NOT NULL,
+    datatype TEXT NOT NULL,
+    settable INTEGER NOT NULL CHECK (settable IN (0, 1)),
+    unit TEXT,
+    change_type TEXT NOT NULL CHECK (change_type IN ('initial', 'updated', 'removed')),
+    value TEXT,
+    CHECK ((change_type = 'removed' AND value IS NULL)
+        OR (change_type <> 'removed' AND value IS NOT NULL AND json_valid(value))),
+    PRIMARY KEY (job_run_id, sequence) ON CONFLICT IGNORE
+);
+
+CREATE INDEX IF NOT EXISTS job_setting_changes_time_ix
+ON job_setting_changes (experiment, timestamp DESC, job_run_id, sequence DESC);
+
+CREATE INDEX IF NOT EXISTS job_setting_changes_series_ix
+ON job_setting_changes (experiment, job_name, setting, pioreactor_unit, timestamp);

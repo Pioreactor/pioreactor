@@ -50,3 +50,7 @@ done
 if [ -f /home/pioreactor/.pioreactor/config.ini ]; then
     sudo -u pioreactor -i /opt/pioreactor/venv/bin/python "$SCRIPT_DIR/migrate_pumps.py"
 fi
+
+if [ -d /home/pioreactor/.pioreactor ]; then
+    bash "$SCRIPT_DIR/install-job-history.sh" /home/pioreactor/.pioreactor
+fi

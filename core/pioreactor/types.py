@@ -76,6 +76,10 @@ class PublishableSetting(t.TypedDict, total=False):
         By default MQTT keeps the latest value and the job republishes it on reconnect.
         Set False for live updates that should skip retention and reconnect replay.
 
+    record_history (optional):
+        Save distinct values in experiment history. Defaults to settable. Disable
+        for sensitive settings and frequently changing control outputs.
+
     persist (optional):
         Set True to keep the setting when the job cleans up. Default False.
 
@@ -106,6 +110,7 @@ class PublishableSetting(t.TypedDict, total=False):
     settable: t.Required[bool]
     retain: t.NotRequired[bool]
     persist: t.NotRequired[bool]
+    record_history: t.NotRequired[bool]
 
 
 type LedChannel = t.Literal["A", "B", "C", "D"]

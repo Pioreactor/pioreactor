@@ -12,7 +12,8 @@
  - Renamed the MCP tool `get_current_job_settings_for_pioreactor_unit` to `get_experiment_job_for_pioreactor_unit`.
  - Moved LED and PWM reads to `/unit_api/leds/intensity` and `/unit_api/pwms/channel_dc`. For bioreactor variables, use `/unit_api/bioreactor/experiments/<experiment>` and read the variable from `values`.
  - Renamed the MQTT topic suffixes `dosing_events` to `events/dosing` and `led_change_events` to `events/led_change`. Update plugins and scripts that publish or subscribe to either event.
- - Moved automation settings changes from `<family>_automation/<family>_automation_settings` to `events/<family>_automation_settings_changed`. Use `dosing`, `led`, or `temperature` for `<family>`.
+ - Replaced the three automation settings exports with **Settings history**. Each row records one setting and when its value took effect. The upgrade leaves old snapshot tables in place without importing them.
+   - Update the leader and workers together. Older workers’ settings messages are no longer recorded. MQTT subscribers should use `events/job_setting_changed` and filter by `job_name` and `automation_name`. Use `events/job_run` for start and stop times.
  - Renamed the MQTT topic suffix `monitor/flicker_led_response_okay` to `monitor/commands/identify` and `monitor/flicker_led_with_error_code` to `monitor/commands/blink_error`. Update any plugins or scripts that publish blink requests. On a bridged worker, publish error codes to the worker’s local broker.
  - Extended experiment deletion on the leader to **local copies on connected workers** that participated in the experiment. Workers check the experiment name and creation time before deleting their copy. Offline workers keep their data.
    - If you left the cluster while the leader was unreachable, export any readings you want to keep before rejoining the same cluster. The leader may still consider the worker part of the original experiment.
@@ -22,6 +23,10 @@
 
 #### Enhancements
 
+ - Added **Settings history** to each experiment. Filter initial values and changes by Pioreactor, activity or setting. Export the history and job runs together to see when each activity started and stopped. Recording begins with jobs started after the update.
+ - Added [chart overlays](packaging/shared-assets/pioreactor/ui/README.md#chart-overlays). In chart YAML, use `setting` to plot a recorded setting for each Pioreactor or `value` to draw a shared reference line in displayed units. Select a line label in the legend to toggle it across all Pioreactors.
+   - Added a dotted **Initial OD** line at 1.0 on **Normalized optical density**.
+   - Added dashed target lines to **Temperature of vials** and the new **Stirring speed** chart. Select the latter in the chart settings on Overview or a Pioreactor page.
  - Added self-test history to the leader’s `self_test_results` table. Each completed test records its outcome, diagnostic measurements, and the Pioreactor’s model, hardware, firmware, and software versions. Use `run_id` to group tests from the same run.
  - Updated experiment profiles to read job state and settings directly from the worker over HTTP. Existing expressions keep their syntax. For example, `::stirring:$state == disconnected` matches a clean stop and stays unavailable until the worker has a recorded run.
  - Added `workers_at_first_assignment` to `manifest.json` in experiment exports. It lists each Pioreactor’s model, model version, and software version as known to the leader when first assigned. Missing values and versions for assignments made before this update appear as `null`.

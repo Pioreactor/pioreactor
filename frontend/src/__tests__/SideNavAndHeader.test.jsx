@@ -73,6 +73,13 @@ describe("pathnameMatchesAnySubmenu", () => {
     expect(pathnameMatchesAnySubmenu("/plugins", ["calibrations", "protocols", "estimators"])).toBe(false);
   });
 
+  test("links to settings history under experiment logs", () => {
+    render(<MemoryRouter initialEntries={["/logs/unit-2"]}><SideNavAndHeader /></MemoryRouter>);
+    const link = screen.getAllByText("Settings history")[0].closest("a");
+    expect(link).toHaveAttribute("href", "/logs/settings-history");
+    expect(link.closest("ul").closest("li")).toHaveTextContent("Experiment logs");
+  });
+
   test("shows camera navigation", () => {
     renderSideNavAndHeader();
 

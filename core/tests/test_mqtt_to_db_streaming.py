@@ -10,6 +10,7 @@ from typing import Any
 
 import pioreactor.background_jobs.leader.mqtt_to_db_streaming as m2db
 import pytest
+from msgspec.json import decode
 from msgspec.json import encode
 from pioreactor import structs
 from pioreactor.automations import temperature  # noqa: F401
@@ -263,29 +264,47 @@ def test_dosing_and_led_change_events_land_in_db(
 
 
 @pytest.mark.parametrize("family", ["dosing", "led", "temperature"])
-def test_automation_events_and_settings_changes_land_in_family_history(
+def test_automation_settings_share_job_history_and_results_stay_in_family_events(
     family: str, streaming_database: tuple[sqlite3.Cursor, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     class DemoAutomation(AutomationJob):
         job_name = f"{family}_automation"
         automation_name = "demo"
-        published_settings = {"target": {"datatype": "float", "settable": True}}
+        published_settings = {
+            "target": {"datatype": "float", "settable": True},
+            "optional": {"datatype": "string", "settable": True},
+        }
+        target = 1
 
     cursor, experiment = streaming_database
     monkeypatch.setattr(m2db, "source_to_sinks", [])
-    with (
-        m2db.start_mqtt_to_db_streaming(),
-        DemoAutomation(unit=get_unit_name(), experiment=experiment) as job,
-    ):
-        job.target = 1.5
-        job.run_once()
+    with m2db.start_mqtt_to_db_streaming() as writer:
+        wait_for_broker(writer.ingestion_client)
+        with DemoAutomation(unit=get_unit_name(), experiment=experiment) as job:
+            job.target = 1.0
+            job.target = 1.5
+            job.run_once()
         assert wait_for(
-            lambda: cursor.execute(f"SELECT event_name FROM {family}_automation_events").fetchall()
-            == [("NoEvent",)]
+            lambda: cursor.execute(
+                "SELECT COUNT(*) FROM job_runs WHERE experiment = ? AND ended_at IS NOT NULL", (experiment,)
+            ).fetchone()
+            == (1,)
         )
-        assert cursor.execute(f"SELECT automation_name FROM {family}_automation_settings").fetchall() == [
-            ("demo",)
+        assert cursor.execute(f"SELECT event_name FROM {family}_automation_events").fetchall() == [
+            ("NoEvent",)
         ]
+        assert (
+            cursor.execute(
+                """SELECT c.job_name, c.automation_name, c.setting, c.change_type, c.value
+               FROM job_setting_changes c JOIN job_runs r USING (job_run_id, job_name, automation_name)
+               WHERE c.experiment = ? ORDER BY c.sequence""",
+                (experiment,),
+            ).fetchall()
+            == [
+                (job.job_name, "demo", "target", "initial", "1.0"),
+                (job.job_name, "demo", "target", "updated", "1.5"),
+            ]
+        )
 
 
 def test_parse_dosing_events_normalizes_timestamp_for_text_comparison() -> None:
@@ -537,3 +556,143 @@ def test_named_pump_events_keep_identity_and_only_roll_up_roles(
     assert cursor.execute("SELECT DISTINCT pump_name,pump_model FROM dosing_events").fetchall() == [
         ("glucose", "peristaltic-v1.0")
     ]
+
+
+def test_job_history_tracks_only_distinct_effective_values(
+    streaming_database: tuple[sqlite3.Cursor, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Demo(AutomationJob):
+        job_name = "demo_automation"
+        automation_name = "test"
+        published_settings = {
+            "speed": {"datatype": "float", "settable": True, "unit": "RPM"},
+            "sensitive": {"datatype": "string", "settable": True, "record_history": False},
+            "reading": {"datatype": "float", "settable": False},
+            "flag": {"datatype": "boolean", "settable": False, "record_history": True},
+        }
+
+        def __init__(self, experiment: str) -> None:
+            super().__init__(get_unit_name(), experiment)
+            self.speed = 1.0
+            self.speed = 2.0
+            self.sensitive = "private"
+            self.reading = 3.0
+            self.flag = False
+
+        def set_speed(self, value: float) -> None:
+            self.speed = min(5.0, value)
+
+    cursor, experiment = streaming_database
+    monkeypatch.setattr(m2db, "source_to_sinks", [])
+    monkeypatch.setenv("JOB_SOURCE", "experiment_profile")
+    with m2db.start_mqtt_to_db_streaming() as writer:
+        wait_for_broker(writer.ingestion_client)
+        with Demo(experiment) as job:
+            wait_for_broker(job.sub_client)
+            job._publish_defined_settings_to_broker(job.published_settings)
+            job.speed = 2.0
+            job.sensitive = "changed"
+            job.set_state(job.SLEEPING)
+            job.set_state(job.READY)
+            publish(f"pioreactor/{job.unit}/{experiment}/{job.job_name}/speed/set", "7")
+            assert wait_for(lambda: job.speed == 5.0)
+            job.extra = None
+            job.add_to_published_settings("extra", {"datatype": "string", "settable": True})
+            job.extra = "hello"
+            job.remove_from_published_settings("extra")
+            job.add_to_published_settings("extra", {"datatype": "string", "settable": True})
+
+        def get_runs() -> list[tuple]:
+            return cursor.execute(
+                "SELECT job_run_id, job_source, automation_name FROM job_runs "
+                "WHERE experiment = ? AND ended_at IS NOT NULL",
+                (experiment,),
+            ).fetchall()
+
+        assert wait_for(lambda: len(get_runs()) == 1)
+        run_id, source, automation = get_runs()[0]
+        assert (source, automation) == ("experiment_profile", "test")
+        changes = cursor.execute(
+            "SELECT sequence, setting, change_type, value, unit, settable FROM job_setting_changes "
+            "WHERE job_run_id = ? ORDER BY sequence",
+            (run_id,),
+        ).fetchall()
+        assert changes == [
+            (1, "speed", "initial", "2.0", "RPM", 1),
+            (2, "flag", "initial", "false", None, 0),
+            (3, "speed", "updated", "5.0", "RPM", 1),
+            (4, "extra", "initial", "null", None, 1),
+            (5, "extra", "updated", '"hello"', None, 1),
+            (6, "extra", "removed", None, None, 1),
+            (7, "extra", "initial", '"hello"', None, 1),
+        ]
+        with Demo(experiment):
+            pass
+        assert wait_for(lambda: len(get_runs()) == 2)
+        assert len({row[0] for row in get_runs()}) == 2
+
+
+def test_integer_keyed_json_settings_ignore_key_order_in_history(
+    streaming_database: tuple[sqlite3.Cursor, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Demo(AutomationJob):
+        job_name = "led_automation"
+        automation_name = "demo"
+        published_settings = {"channels": {"datatype": "json", "settable": True}}
+
+        def __init__(self, experiment: str) -> None:
+            super().__init__(get_unit_name(), experiment)
+            self.channels = {1: "A"}
+
+    cursor, experiment = streaming_database
+    monkeypatch.setattr(m2db, "source_to_sinks", [])
+    with m2db.start_mqtt_to_db_streaming() as writer:
+        wait_for_broker(writer.ingestion_client)
+        with Demo(experiment) as job:
+            assert job.channels == {1: "A"}
+            job.channels = {2: "B", 1: "A"}
+            job.channels = {1: "A", 2: "B"}
+
+        assert wait_for(
+            lambda: cursor.execute(
+                "SELECT COUNT(*) FROM job_runs WHERE experiment = ? AND ended_at IS NOT NULL", (experiment,)
+            ).fetchone()
+            == (1,)
+        )
+        changes = cursor.execute(
+            "SELECT change_type, value FROM job_setting_changes WHERE setting = 'channels' ORDER BY sequence"
+        ).fetchall()
+        expected = [{"1": "A"}, {"1": "A", "2": "B"}]
+        assert [kind for kind, _ in changes] == ["initial", "updated"]
+        assert [decode(value) for _, value in changes] == expected
+
+
+def test_duplicate_history_and_late_start_do_not_reopen_run(
+    streaming_database: tuple[sqlite3.Cursor, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cursor, experiment = streaming_database
+    monkeypatch.setattr(m2db, "source_to_sinks", [])
+    now = current_utc_datetime()
+    run = structs.JobRun("id", "demo", None, "user", now, now)
+    change = structs.JobSettingChange("id", "demo", None, 1, now, "rate", "float", True, None, "initial", 0)
+    with m2db.start_mqtt_to_db_streaming() as writer:
+        wait_for_broker(writer.ingestion_client)
+        topic = f"pioreactor/unit/{experiment}/events"
+        with create_client() as client:
+            wait_for_broker(client)
+            client.publish(f"{topic}/job_run", encode(run), qos=2)
+            run.ended_at = None
+            client.publish(f"{topic}/job_run", encode(run), qos=2)
+            for _ in range(2):
+                client.publish(f"{topic}/job_setting_changed", encode(change), qos=2)
+            change.sequence = 2
+            change.change_type = "updated"
+            change.value = 1.0
+            client.publish(f"{topic}/job_setting_changed", encode(change), qos=2)
+        assert wait_for(
+            lambda: cursor.execute("SELECT MAX(sequence) FROM job_setting_changes").fetchone() == (2,)
+        )
+        assert cursor.execute("SELECT COUNT(*) FROM job_setting_changes").fetchone() == (2,)
+        assert cursor.execute(
+            "SELECT ended_at IS NOT NULL FROM job_runs WHERE job_run_id = 'id'"
+        ).fetchall() == [(1,)]

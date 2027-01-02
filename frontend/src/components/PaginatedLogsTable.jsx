@@ -1,5 +1,5 @@
 import { ZebraTableRow } from "./TableRows";
-import { LogTableCell as StyledTableCell, LogTimeTableCell as StyledTimeTableCell, LogSourceTableCell as StyledSourceTableCell } from "./LogTableCells";
+import { LogUnitChip, LogTableCell as StyledTableCell, LogTimeTableCell as StyledTimeTableCell, LogSourceTableCell as StyledSourceTableCell } from "./LogTableCells";
 import { uiColors } from "../theme/colors";
 import { memo, useRef, useCallback, useState, useEffect, useMemo, useEffectEvent } from 'react';
 import { useMQTT } from '../providers/MQTTContext'; // Import the useMQTT hook
@@ -19,10 +19,8 @@ import TableCell from '@mui/material/TableCell';
 import TableContainer from '@mui/material/TableContainer';
 import TableHead from '@mui/material/TableHead';
 import TableRow from '@mui/material/TableRow';
-import Chip from '@mui/material/Chip';
-import PioreactorIcon from "./PioreactorIcon"
 import { Link } from 'react-router';
-import { experimentPathSegment, logUnitPath } from "../utils/url";
+import { experimentPathSegment } from "../utils/url";
 import LogMessage, { useClusterUnits } from "./LogMessage";
 
 // Activate the UTC plugin
@@ -49,20 +47,6 @@ const getLiveLogTopics = (pioreactorUnit, experiment, logLevel) => {
     (level) => `pioreactor/${pioreactorUnit || '+'}/${experiment}/logs/+/${level.toLowerCase()}`
   );
 };
-const HIGHLIGHTABLE_CHIP_SX = {
-  maxWidth: "none",
-  userSelect: "text",
-  WebkitUserSelect: "text",
-  "& .MuiChip-icon": {
-    userSelect: "none",
-    WebkitUserSelect: "none",
-  },
-  "& .MuiChip-label": {
-    userSelect: "text",
-    WebkitUserSelect: "text",
-  },
-};
-
 const EMPTY_STATE_ILLUSTRATIONS = [
   "/static/svgs/yeast-cells.svg",
   "/static/svgs/bacteria-cells.svg",
@@ -80,16 +64,7 @@ const LogRow = memo(function LogRow({ log, unitLabel, experiment, clusterUnits }
     <ZebraTableRow>
       <StyledTimeTableCell level={log.level}>{localTime}</StyledTimeTableCell>
       <StyledTableCell level={log.level}>
-        <Chip
-          size="small"
-          icon={<PioreactorIcon/>}
-          label={unitLabel ? `${unitLabel} / ${unit}` : unit}
-          clickable
-          component={Link}
-          to={logUnitPath(unit, experiment)}
-          data-pioreactor-unit={unit}
-          sx={HIGHLIGHTABLE_CHIP_SX}
-        />
+        <LogUnitChip unit={unit} unitLabel={unitLabel} experiment={experiment} />
       </StyledTableCell>
       <StyledSourceTableCell level={log.level}>{log.task.replace(/_/g, ' ')}</StyledSourceTableCell>
       <StyledTableCell level={log.level}>

@@ -1,5 +1,5 @@
 import { EventEmitter } from "events";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import dayjs from "dayjs";
 import customParseFormat from "dayjs/plugin/customParseFormat";
 import utc from "dayjs/plugin/utc";
@@ -12,6 +12,7 @@ dayjs.extend(customParseFormat);
 jest.mock("mqtt", () => ({ __esModule: true, default: { connect: jest.fn() } }));
 
 jest.mock("victory", () => {
+  const React = jest.requireActual("react");
   const MockVictoryComponent = ({ children }) => <div>{children}</div>;
   const MockVictoryGroup = ({ children, data }) => (
     <div data-testid="series" data-points={JSON.stringify(data)}>{children}</div>
@@ -19,10 +20,16 @@ jest.mock("victory", () => {
 
   return {
     VictoryAxis: MockVictoryComponent,
-    VictoryChart: MockVictoryComponent,
+    VictoryChart: ({ children, events }) => React.Children.map(children, (child) =>
+      child?.props?.name === "legend"
+        ? React.cloneElement(child, { toggle: events[0].eventHandlers.onClick })
+        : child
+    ),
     VictoryGroup: MockVictoryGroup,
     VictoryLabel: MockVictoryComponent,
-    VictoryLegend: MockVictoryComponent,
+    VictoryLegend: ({ data, toggle }) => data.map((datum) => (
+      <button key={datum.originalName} onClick={() => toggle(null, { datum })}>{datum.name}</button>
+    )),
     VictoryLine: MockVictoryComponent,
     VictoryScatter: MockVictoryComponent,
     VictoryTooltip: MockVictoryComponent,
@@ -410,4 +417,104 @@ test("sensor-partitioned series strip only the sensor suffix", () => {
   const colorMap = { "unit-1": "#111111", "unit-2": "#222222" };
   expect(resolveUnitColor("unit-1-90", colorMap, true)).toBe("#111111");
   expect(resolveUnitColor("unit-2-45", colorMap, true)).toBe("#222222");
+});
+
+test("merges live setting changes while history loads and closes the step at shutdown", async () => {
+  const start = Date.parse("2026-09-01T00:00:00Z");
+  const time = (hour) => new Date(start + hour * 3600000).toISOString();
+  const settings = [{ setting: "stirring/target_rpm", label: "Target RPM", stroke: "dashed" }];
+  const props = {
+    seriesLabel: "Estimated", overlays: settings, unit: "unit1", experiment: "exp1", byDuration: true, experimentStartTime: time(0),
+    lookback: 4, client: {}, isLiveChart: true, dataSource: "stirring_rates", chartKey: "speed",
+    topic: "stirring/measured_rpm", subscribeToTopic: jest.fn(), unsubscribeFromTopic: jest.fn(),
+  };
+  let resolveSettings;
+  const pending = new Promise((resolve) => { resolveSettings = resolve; });
+  global.fetch = jest.fn((url) => Promise.resolve({
+    ok: true,
+    json: () => url.includes("job_setting_changes") ? pending : Promise.resolve({
+      series: ["unit1"], data: [[{ x: time(1), y: 400 }, { x: time(4), y: 490 }]],
+    }),
+  }));
+  const { unmount } = render(<Chart {...props} />);
+  await screen.findByTestId("series");
+  const [topics, onEvent, key] = props.subscribeToTopic.mock.calls.find(([topics]) => Array.isArray(topics));
+  expect(global.fetch).toHaveBeenCalledWith(
+    "/api/experiments/exp1/job_setting_changes/stirring/target_rpm?lookback=4&pioreactor_unit=unit1", expect.anything()
+  );
+  const event = { job_run_id: "run", job_name: "stirring", setting: "target_rpm", timestamp: time(2), value: 500, sequence: 2 };
+  await act(async () => {
+    onEvent(topics[0], JSON.stringify(event));
+    onEvent(topics[1], JSON.stringify({ job_run_id: "run", job_name: "stirring", started_at: time(0), ended_at: time(3) }));
+    resolveSettings([
+      { ...event, pioreactor_unit: "unit1", timestamp: time(0), sequence: 1, value: 400 },
+      { ...event, pioreactor_unit: "unit1" },
+    ]);
+  });
+  expect(screen.getByRole("button", { name: "Estimated" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Target RPM" })).toBeInTheDocument();
+  expect(screen.getAllByTestId("series").map((node) => JSON.parse(node.dataset.points))).toContainEqual([
+    { x: 1, y: 400 }, { x: 2, y: 500 }, { x: 3, y: 500 },
+  ]);
+  unmount();
+  expect(props.unsubscribeFromTopic).toHaveBeenCalledWith(topics, key);
+});
+
+test("unit and line filters compose across measurements, targets and a shared reference", async () => {
+  const series = ["demo-1", "demo-2"];
+  const time = (hour) => new Date(Date.UTC(2026, 8, 1, hour)).toISOString();
+  const data = [380, 680].map((y) => [{ x: time(1), y }, { x: time(2), y }]);
+  const changes = series.map((unit, i) => ({
+    pioreactor_unit: unit, timestamp: time(0), sequence: 1, job_run_id: unit, value: 400 + 300 * i,
+  }));
+  global.fetch = jest.fn(async (url) => ({
+    ok: true, json: async () => url.includes("job_setting_changes") ? changes : { series, data },
+  }));
+  render(<Chart experiment="Stirring demo" byDuration experimentStartTime={time(0)} lookback={4}
+    dataSource="stirring_rates" chartKey="speed"
+    overlays={[
+      { setting: "stirring/target_rpm", label: "Target", stroke: "dashed" },
+      { value: 0, label: "Zero" },
+    ]} />);
+  const visible = () => screen.getAllByTestId("series")
+    .flatMap((node) => JSON.parse(node.dataset.points).slice(0, 1).map((point) => point.y)).sort();
+  const toggle = (name) => fireEvent.click(screen.getByRole("button", { name }));
+  await waitFor(() => expect(visible()).toEqual([0, 380, 400, 680, 700]));
+  toggle("Zero");
+  expect(visible()).toEqual([380, 400, 680, 700]);
+  toggle("Target");
+  expect(visible()).toEqual([380, 680]);
+  toggle("demo-2");
+  toggle("Target");
+  expect(visible()).toEqual([380, 400]);
+  toggle("Measured");
+  expect(visible()).toEqual([400]);
+  toggle("demo-2");
+  expect(visible()).toEqual([400, 700]);
+});
+
+test("one shared reference uses displayed units and survives hiding units and measurements", async () => {
+  const time = (hour) => new Date(Date.UTC(2026, 8, 1, hour)).toISOString();
+  const { subscribeToTopic } = renderChart({
+    byDuration: true, yTransformation: "(y) => y * 24",
+    overlays: [{ value: 1, label: "Initial OD", stroke: "dotted" }],
+  }, {
+    series: ["unit1", "unit2"],
+    data: [[{ x: time(1), y: 2 }, { x: time(3), y: 3 }], [{ x: time(2), y: 4 }, { x: time(4), y: 5 }]],
+  });
+  const visible = () => screen.getAllByTestId("series")
+    .map((node) => JSON.parse(node.dataset.points)).filter((points) => points.length);
+  const baseline = [{ x: 1, y: 1 }, { x: 4, y: 1 }];
+  const toggle = (name) => fireEvent.click(screen.getByRole("button", { name }));
+  await screen.findByRole("button", { name: "Initial OD" });
+  expect(global.fetch).toHaveBeenCalledTimes(1);
+  expect(subscribeToTopic).toHaveBeenCalledTimes(1);
+  expect(visible()).toHaveLength(3);
+  expect(visible()).toContainEqual([{ x: 1, y: 48 }, { x: 3, y: 72 }]);
+  toggle("unit1");
+  expect(visible()).toContainEqual(baseline);
+  toggle("Measured");
+  expect(visible()).toEqual([baseline]);
+  toggle("Initial OD");
+  expect(visible()).toEqual([]);
 });

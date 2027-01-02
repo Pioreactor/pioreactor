@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 from unittest.mock import PropertyMock
 
 import pytest
+from msgspec.json import decode
 from pioreactor import whoami
 from pioreactor.background_jobs.stirring import start_stirring
 from pioreactor.exc import NotActiveWorkerError
@@ -199,7 +200,16 @@ def test_managed_lifecycle_can_ignore_inactive_state(monkeypatch) -> None:
         assert lifecycle.state == "ready"
 
     assert lifecycle.exit_event.is_set()
-    assert [payload for _, payload, _ in client.published] == ["init", "ready", "disconnected"]
+    assert [payload for topic, payload, _ in client.published if topic.endswith("/$state")] == [
+        "init",
+        "ready",
+        "disconnected",
+    ]
+    start, stop = [
+        decode(payload) for topic, payload, _ in client.published if topic.endswith("/events/job_run")
+    ]
+    assert start["job_run_id"] == stop["job_run_id"]
+    assert start["ended_at"] is None and stop["ended_at"] is not None
 
 
 def test_managed_lifecycle_cleans_up_signal_handlers_and_reused_client_callbacks() -> None:
@@ -238,13 +248,8 @@ def test_managed_lifecycle_cleans_up_signal_handlers_and_reused_client_callbacks
         signal.signal(signal.SIGINT, initial_sigint_handler)
 
 
-def test_managed_lifecycle_waits_for_disconnected_publish_before_shutdown() -> None:
+def test_managed_lifecycle_waits_for_state_publications() -> None:
     client = FakeMQTTClient()
-    init_publish_info = MagicMock()
-    ready_publish_info = MagicMock()
-    disconnected_publish_info = MagicMock()
-    client.publish = MagicMock(side_effect=[init_publish_info, ready_publish_info, disconnected_publish_info])
-    client.shutdown = MagicMock()
 
     with managed_lifecycle(
         "test_unit",
@@ -255,9 +260,11 @@ def test_managed_lifecycle_waits_for_disconnected_publish_before_shutdown() -> N
     ):
         pass
 
-    init_publish_info.wait_for_publish.assert_called_once_with(timeout=5)
-    ready_publish_info.wait_for_publish.assert_called_once_with(timeout=5)
-    disconnected_publish_info.wait_for_publish.assert_called_once_with(timeout=5)
+    assert [
+        (state, info.wait_calls)
+        for (topic, state, _), info in zip(client.published, client.message_infos, strict=True)
+        if topic.endswith("/$state")
+    ] == [("init", [5]), ("ready", [5]), ("disconnected", [5])]
 
 
 def test_argextrema_with_empty_lists() -> None:

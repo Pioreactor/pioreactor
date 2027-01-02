@@ -1185,3 +1185,81 @@ def test_export_first_worker_assignments(tmp_path: Path, partition_by_unit: bool
                 "software_version": None,
             },
         }
+
+
+def test_history_upgrade_and_export(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = Path(__file__).resolve().parents[2]
+    assets = root / "packaging/shared-assets"
+    database = tmp_path / "history.sqlite"
+    output = tmp_path / "history.zip"
+    monkeypatch.setitem(export_experiment_data_module.config["storage"], "database", str(database))
+    monkeypatch.setattr(
+        export_experiment_data_module, "get_dot_pioreactor_path", lambda: assets / "pioreactor"
+    )
+    upgrade = (root / "core/update_scripts/upcoming/update.sql").read_text()
+    with closing(sqlite3.connect(database, isolation_level=None)) as db:
+        db.executescript((assets / "sql/create_tables.sql").read_text())
+        assert not db.execute(
+            "SELECT name FROM sqlite_schema WHERE name GLOB '*_automation_settings'"
+        ).fetchall()
+        db.executescript("DROP TABLE job_runs; DROP TABLE job_setting_changes;")
+        db.executescript(upgrade)
+        db.executescript(
+            """
+            INSERT INTO experiments (experiment, created_at, started_at)
+            VALUES ('test', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+            INSERT INTO job_runs (job_run_id, experiment, pioreactor_unit, job_name, job_source, started_at)
+            VALUES ('run', 'test', 'unit', 'demo', 'user', '2026-12-01T01:00:00Z');
+            INSERT INTO job_setting_changes (experiment, pioreactor_unit, timestamp, job_name, job_run_id,
+               sequence, setting, datatype, settable, change_type, value)
+            VALUES ('test', 'unit', '2026-12-01T01:00:00.000Z', 'demo', 'run', 1, 'flag', 'boolean', 1, 'initial', 'false'),
+                   ('test', 'unit', '2026-12-01T01:15:00.000Z', 'demo', 'run', 2, 'other', 'integer', 0, 'initial', '1'),
+                   ('test', 'unit', '2026-12-01T02:00:00.000Z', 'demo', 'run', 3, 'flag', 'boolean', 1, 'updated', 'true');
+        """
+        )
+        db.executescript(upgrade)
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute("UPDATE job_setting_changes SET value = NULL")
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute("UPDATE job_setting_changes SET change_type = 'removed'")
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute("UPDATE job_setting_changes SET settable = 2")
+    export_experiment_data(
+        "test", ["job_runs", "job_setting_changes"], str(output), end_time="2026-12-01T01:30:00Z"
+    )
+    with zipfile.ZipFile(output) as archive:
+        rows = {
+            name.split("/")[0]: next(csv.DictReader(archive.read(name).decode().splitlines()))
+            for name in archive.namelist()
+            if name.endswith(".csv")
+        }
+    assert rows["job_runs"]["job_run_id"] == rows["job_setting_changes"]["job_run_id"] == "run"
+    assert rows["job_runs"]["ended_at"] == ""
+    change = rows["job_setting_changes"]
+    assert change["value"] == "false"
+    assert change["settable"] == "1"
+    # The next change to this setting is outside the selected export window.
+    assert change["effective_until"] == "2026-12-01T02:00:00.000Z"
+    assert change["job_source"] == "user"
+    assert change["run_started_at"] == rows["job_runs"]["started_at"]
+    assert change["run_started_at_localtime"] == rows["job_runs"]["started_at_localtime"]
+    assert change["run_ended_at"] == change["run_ended_at_localtime"] == ""
+    assert float(change["hours_since_experiment_started"]) == 1
+
+    # A change in the selected window keeps the metadata of a run that began before it.
+    filtered = tmp_path / "filtered.zip"
+    export_experiment_data(
+        "test",
+        ["job_setting_changes"],
+        str(filtered),
+        start_time="2026-12-01T01:30:00Z",
+        partition_by_unit=True,
+    )
+    with zipfile.ZipFile(filtered) as archive:
+        (path,) = [name for name in archive.namelist() if name.endswith(".csv")]
+        (update,) = csv.DictReader(archive.read(path).decode().splitlines())
+    assert update["value"] == "true"
+    assert update["effective_until"] == ""
+    assert update["timestamp_localtime"] == change["effective_until_localtime"]
+    assert update["run_started_at"] == change["run_started_at"]
+    assert float(update["hours_since_experiment_started"]) == 2

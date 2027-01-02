@@ -198,6 +198,10 @@ class managed_lifecycle:
         self.state = st.READY
         with self._release_on_error():
             self.publish_setting("$state", self.state)
+            from pioreactor.job_history import JobHistory
+
+            history = JobHistory(self.mqtt_client, self.unit, self.experiment, self.name, self._job_source)
+            self._resources.callback(history.finish)
         return self
 
     def __exit__(self, *args: object) -> None:

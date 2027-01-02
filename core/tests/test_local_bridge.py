@@ -21,6 +21,8 @@ from pioreactor.utils.sqlite_worker import Sqlite3Worker
     [
         ("worker/run/od_reading/od1", ["out"]),
         ("worker/$experiment/events/self_test", ["out"]),
+        ("worker/run/events/job_run", ["out"]),
+        ("worker/run/events/job_setting_changed", ["out"]),
         ("worker/run/events/dosing", ["out"]),
         ("worker/run/events/led_change", ["out"]),
         ("worker/run/dosing_events", []),

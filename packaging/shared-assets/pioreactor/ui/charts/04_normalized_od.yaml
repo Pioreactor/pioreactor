@@ -11,3 +11,7 @@ y_axis_domain: [0.98, 1.02]
 lookback: parseFloat(config['ui.overview.settings']['filtered_od_lookback_hours'])
 fixed_decimals: 2
 down_sample: true
+overlays:
+  - value: 1.0
+    label: Initial OD
+    stroke: dotted

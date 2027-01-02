@@ -1,5 +1,6 @@
 import { downloadBlob } from "../utils/download";
 import { cloneChartSvg } from "../utils/chartExport";
+import useChartOverlays from "../hooks/useChartOverlays";
 import useChartTheme from "../theme/useChartTheme";
 import { uiColors } from "../theme/colors";
 import {
@@ -19,6 +20,7 @@ import MenuItem from "@mui/material/MenuItem";
 import DownloadIcon from "@mui/icons-material/Download";
 import EmptyState from "./EmptyState";
 import {
+  Point,
   VictoryChart,
   VictoryLabel,
   VictoryAxis,
@@ -79,6 +81,7 @@ const PLOT_LEFT = 70;
 const PLOT_RIGHT = 50;
 const AXIS_LABEL_SPACE = 40;
 const LEGEND_Y = PLOT_TOP + PLOT_HEIGHT + AXIS_LABEL_SPACE;
+const PRIMARY_SERIES_KEY = "/primary";
 const LEGEND_FONT_SIZE = 13;
 const LEGEND_SYMBOL_SPACER = 6;
 const LEGEND_ROW_GUTTER = 5;
@@ -144,6 +147,25 @@ export const thinSeriesData = (data, maxPoints) => {
 export const resolveUnitColor = (name, colorMap, isPartitionedBySensor) =>
   colorMap?.[isPartitionedBySensor ? splitPartitionedName(name).base : name];
 
+// Cover the entire plot, including domain padding and zoomed ranges.
+function ReferenceLine({ scale, data, style }) {
+  if (!data.length) return null;
+  const [x1, x2] = scale.x.range();
+  const y = scale.y(data[0].y);
+  return <line x1={x1} x2={x2} y1={y} y2={y} style={style} />;
+}
+
+function LegendSymbol(props) {
+  if (!props.datum.line) return <Point {...props} />;
+  const { x, y, events, style, datum } = props;
+  return (
+    <g {...events} style={{ cursor: "pointer", opacity: style.opacity }}>
+      <rect x={x - 12} y={y - 9} width={24} height={18} fill="transparent" />
+      <line x1={x - 12} x2={x + 12} y1={y} y2={y} stroke={style.stroke} strokeWidth={2} strokeDasharray={datum.dash} />
+    </g>
+  );
+}
+
 function Chart(props) {
   const chartTheme = useChartTheme();
   const {
@@ -165,6 +187,7 @@ function Chart(props) {
     payloadKey,
     relabelMap,
     scheduleHistory,
+    seriesLabel = "Measured",
     showEmptyTimeRangeMessage,
     subscribeToTopic,
     title,
@@ -174,13 +197,13 @@ function Chart(props) {
     unsubscribeFromTopic,
     yAxisDomain,
     yAxisLabel,
-    yTransformation: yTransformationProp,
+    yTransformation,
   } = props;
 
   const topics = useMemo(() => toArray(topic), [topic]);
   const chartContainerRef = useRef(null);
   const [chartWidth, setChartWidth] = useState(600);
-  const [seriesMap, setSeriesMap] = useState(EMPTY_SERIES);
+  const [measurements, setMeasurements] = useState(EMPTY_SERIES);
   const [hiddenSeries, setHiddenSeries] = useState(() => new Set());
   const [hoveredSeries, setHoveredSeries] = useState(null);
   const [historyResult, setHistoryResult] = useState(null);
@@ -204,7 +227,7 @@ function Chart(props) {
   const rangeHistoryResult = historyResult?.request === historyRequest ? historyResult : null;
   const waitingForHistory = lookback !== 0 && !rangeHistoryResult;
   const emptyTimeRange = showEmptyTimeRangeMessage && rangeHistoryResult?.succeeded
-    && !Object.values(seriesMap).some(({ data }) => data.length > 0);
+    && !Object.values(measurements).some(({ data }) => data.length > 0);
 
   const ChartContainer = useMemo(
     () => (allowZoom ? createContainer("zoom", "voronoi") : VictoryVoronoiContainer),
@@ -219,15 +242,32 @@ function Chart(props) {
     return Object.fromEntries(entries);
   }, [config]);
 
-  const yTransformation = useMemo(
-    () => yTransformationProp || ((y) => y),
-    [yTransformationProp]
-  );
+  // Chart descriptors provide legacy JavaScript functions for y-axis transformations.
+  const transform = useMemo(() => (
+    yTransformation && yTransformation !== "(y) => y" ? eval(yTransformation) : null
+  ), [yTransformation]);
 
   const experimentStartMs = useMemo(
     () => dayjs.utc(experimentStartTime).valueOf(),
     [experimentStartTime]
   );
+
+  const overlays = useChartOverlays(props, measurements, experimentStartMs);
+  const seriesMap = useMemo(() => {
+    const series = { ...measurements, ...overlays };
+    // Victory computes domains from the input data before applying accessors.
+    // Supply displayed values for the domain, plotted points and tooltips alike.
+    if (transform) {
+      const convert = (points) => points.map(({ x, y }) => ({ x, y: transform(y) }));
+      for (const [name, line] of Object.entries(series)) {
+        if (line.constant) continue;
+        series[name] = line.segments
+          ? { ...line, segments: line.segments.map(convert) }
+          : { ...line, data: convert(line.data) };
+      }
+    }
+    return series;
+  }, [measurements, overlays, transform]);
 
   // An effect event, so a new color map identity doesn't refetch history or resubscribe.
   const getUnitColor = useEffectEvent((name) => resolveUnitColor(name, unitsColorMap, isPartitionedBySensor));
@@ -243,6 +283,10 @@ function Chart(props) {
   const seriesLabelParts = useCallback(
     (name) => {
       const relabel = (unitName) => relabelMap?.[unitName] || unitName;
+      if (overlays[name]?.constant) return { head: overlays[name].label, tail: "" };
+      if (overlays[name]) {
+        return { head: relabel(overlays[name].unitName), tail: ` · ${overlays[name].label}` };
+      }
       const { base, suffix } = isPartitionedBySensor
         ? splitPartitionedName(name)
         : { base: name, suffix: null };
@@ -250,10 +294,10 @@ function Chart(props) {
       const tail = display.slice(-2) + (suffix ? `-${suffix}°` : "");
       return { head: display.slice(0, -2), tail };
     },
-    [isPartitionedBySensor, relabelMap]
+    [isPartitionedBySensor, overlays, relabelMap]
   );
 
-  const seriesLabel = useCallback(
+  const seriesDisplayName = useCallback(
     (name) => {
       const { head, tail } = seriesLabelParts(name);
       return head + tail;
@@ -263,8 +307,8 @@ function Chart(props) {
 
   // Legend and draw order follow the display label, not server or live-arrival order.
   const names = useMemo(
-    () => Object.keys(seriesMap).sort((a, b) => compareNatural(seriesLabel(a), seriesLabel(b))),
-    [seriesMap, seriesLabel]
+    () => Object.keys(seriesMap).sort((a, b) => compareNatural(seriesDisplayName(a), seriesDisplayName(b))),
+    [seriesMap, seriesDisplayName]
   );
 
   // Measured the way VictoryLegend measures its labels, so the layout matches what it draws.
@@ -280,7 +324,7 @@ function Chart(props) {
   const createToolTip = useCallback(
     (d) => {
       let xValue;
-      const label = d.datum.childName ? seriesLabel(d.datum.childName) : "unknown";
+      const label = d.datum.childName ? seriesDisplayName(d.datum.childName) : "unknown";
       try {
         if (byDuration) {
           xValue = `${d.datum.x.toFixed(2)} hours elapsed`;
@@ -291,11 +335,10 @@ function Chart(props) {
         xValue = d.datum.x;
       }
 
-      const rounded =
-        Math.round(yTransformation(d.datum.y) * 10 ** fixedDecimals) / 10 ** fixedDecimals;
+      const rounded = Math.round(d.datum.y * 10 ** fixedDecimals) / 10 ** fixedDecimals;
       return `${xValue}\n${label}: ${rounded}`;
     },
-    [byDuration, fixedDecimals, seriesLabel, yTransformation]
+    [byDuration, fixedDecimals, seriesDisplayName]
   );
 
   const mapPartitionedSeriesName = useCallback(
@@ -355,29 +398,49 @@ function Chart(props) {
     [legendAvailableWidth, measureLegendLabel, seriesLabelParts]
   );
 
-  const selectLegendData = useCallback(
-    (name) => {
-      const item = {
-        name: fitLegendLabel(name),
-        originalName: name,
-        symbol: { fill: chartTheme.seriesColor(seriesMap[name].color) },
-      };
-      if (hiddenSeries.has(name)) {
-        // A hidden series keeps an outlined swatch and a dimmed label.
-        return { ...item, symbol: { fill: chartTheme.surface }, labels: { opacity: 0.45 } };
+  // A unit controls all its lines. A line style controls that measurement or setting across units.
+  const grouped = !isPartitionedBySensor && Object.keys(overlays).length > 0;
+  const legendItems = useMemo(() => {
+    const items = new Map();
+    const lines = new Map();
+    if (grouped) lines.set(PRIMARY_SERIES_KEY, { name: seriesLabel });
+    for (const name of names) {
+      const series = seriesMap[name];
+      if (series.constant) {
+        lines.set(name, { name: series.label, dash: series.dash });
+        continue;
       }
-      return item;
-    },
-    [chartTheme, fitLegendLabel, hiddenSeries, seriesMap]
-  );
-
-  const legendItems = useMemo(() => names.map(selectLegendData), [names, selectLegendData]);
+      const key = grouped ? series.unitName ?? name : name;
+      if (!items.has(key)) {
+        items.set(key, {
+          name: fitLegendLabel(key),
+          symbol: { fill: chartTheme.seriesColor(series.color), type: !grouped && series.segments ? "diamond" : "circle" },
+        });
+      }
+      if (grouped && series.path) {
+        lines.set(series.path, { name: series.label, dash: series.dash });
+      }
+    }
+    for (const [path, line] of lines) {
+      items.set(path, {
+        ...line, line: true,
+        symbol: { stroke: chartTheme.legendSwatchStroke, size: 14 },
+      });
+    }
+    return Array.from(items, ([originalName, item]) => {
+      if (!hiddenSeries.has(originalName)) return { ...item, originalName };
+      return {
+        ...item, originalName, labels: { opacity: 0.45 },
+        symbol: { ...item.symbol, fill: chartTheme.surface, opacity: item.line ? 0.4 : 1 },
+      };
+    });
+  }, [chartTheme, fitLegendLabel, grouped, hiddenSeries, names, seriesLabel, seriesMap]);
 
   const legendLayout = useMemo(() => {
     if (!legendItems.length) {
       return { itemsPerRow: 1, rows: 0 };
     }
-    const itemWidths = legendItems.map((item) => measureLegendLabel(item.name) + LEGEND_ITEM_OVERHEAD);
+    const itemWidths = legendItems.map((item) => measureLegendLabel(item.name) + LEGEND_ITEM_OVERHEAD + (item.line ? 10 : 0));
     // Item i sits in column i % itemsPerRow, and each column is as wide as its widest item.
     const fits = (itemsPerRow) => {
       const columnWidths = new Array(itemsPerRow).fill(0);
@@ -429,12 +492,14 @@ function Chart(props) {
         return null;
       }
 
-      const seriesColor = chartTheme.seriesColor(series?.color);
+      const seriesColor = series.constant ? chartTheme.legendSwatchStroke : chartTheme.seriesColor(series.color);
       // Hovering a legend entry fades the other series so one line stands out among many.
       const highlighted = hiddenSeries.has(hoveredSeries) ? null : hoveredSeries;
-      const opacity = highlighted && highlighted !== name ? 0.2 : 1;
+      const unitKey = grouped ? series.unitName ?? name : name;
+      const lineKey = grouped && !series.constant ? series.path ?? PRIMARY_SERIES_KEY : null;
+      const opacity = highlighted && highlighted !== unitKey && highlighted !== lineKey ? 0.2 : 1;
       let marker = null;
-      if (interpolation === "none" || series.data?.length === 1) {
+      if (!overlays[name] && (interpolation === "none" || series.data.length === 1)) {
         marker = (
           <VictoryScatter
             size={4}
@@ -452,7 +517,8 @@ function Chart(props) {
       } else {
         marker = (
           <VictoryLine
-            interpolation={interpolation}
+            {...(series.constant && { dataComponent: <ReferenceLine /> })}
+            interpolation={series.unitName ? "stepAfter" : interpolation}
             key={`line-${name}${chartKey}`}
             name={name}
             style={{
@@ -460,7 +526,7 @@ function Chart(props) {
               data: {
                 stroke: seriesColor,
                 strokeWidth: highlighted === name ? 3 : 2,
-                strokeDasharray: getSensorStyle(name).dash,
+                strokeDasharray: overlays[name] ? series.dash : getSensorStyle(name).dash,
                 opacity,
               },
               parent: { border: `1px solid ${uiColors.border}` },
@@ -469,29 +535,27 @@ function Chart(props) {
         );
       }
 
-      const isHidden = hiddenSeries.has(name);
-      const chartData = isHidden ? [] : series.data;
-
-      return (
+      const isHidden = hiddenSeries.has(unitKey) || hiddenSeries.has(lineKey);
+      const segments = series.segments ?? [series.data];
+      return segments.map((data, index) => (
         <VictoryGroup
-          key={`${chartKey}-${name}`}
-          data={chartData}
-          x={(datum) => datum.x}
-          y={(datum) => yTransformation(datum.y)}
+          key={`${chartKey}-${name}-${index}`}
+          data={isHidden ? [] : data}
         >
           {marker}
         </VictoryGroup>
-      );
+      ));
     },
     [
       chartTheme,
       getSensorStyle,
+      grouped,
       chartKey,
       hiddenSeries,
       hoveredSeries,
       interpolation,
+      overlays,
       seriesMap,
-      yTransformation,
     ]
   );
 
@@ -676,7 +740,7 @@ function Chart(props) {
       Array.from(pending.keys(), (name) => [name, getUnitColor(name)])
     );
 
-    setSeriesMap((prevMap) => {
+    setMeasurements((prevMap) => {
       const nextMap = { ...prevMap };
       for (const [name, points] of pending) {
         const existingSeries = prevMap[name];
@@ -792,7 +856,7 @@ function Chart(props) {
     if (lookback === 0) {
       // Start a fresh live series if the experiment's time zero or chart settings change.
       pendingPointsRef.current.clear();
-      setSeriesMap(EMPTY_SERIES);
+      setMeasurements(EMPTY_SERIES);
       return undefined;
     }
     const controller = new AbortController();
@@ -837,7 +901,7 @@ function Chart(props) {
           }
         }
         pendingPointsRef.current = new Map();
-        setSeriesMap(initialSeriesMap);
+        setMeasurements(initialSeriesMap);
         setHistoryResult({ request: historyRequest, succeeded: true });
       } catch (error) {
         if (controller.signal.aborted) {
@@ -992,6 +1056,7 @@ function Chart(props) {
           symbolSpacer={LEGEND_SYMBOL_SPACER}
           itemsPerRow={legendLayout.itemsPerRow}
           name="legend"
+          dataComponent={<LegendSymbol />}
           orientation="horizontal"
           gutter={LEGEND_GUTTER}
           rowGutter={LEGEND_ROW_GUTTER}
@@ -1002,7 +1067,7 @@ function Chart(props) {
           data={legendItems}
           width={chartWidth}
         />
-        {names.map(selectVictoryLines)}
+        {names.flatMap(selectVictoryLines)}
       </VictoryChart>
       {experiment && waitingForHistory && (
         // Queued charts can wait behind visible ones, so show that their history is still coming.

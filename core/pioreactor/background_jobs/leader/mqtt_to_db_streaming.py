@@ -183,6 +183,13 @@ class MqttToDBStreamer(LongRunningBackgroundJob):
                 cols_placeholder = ", ".join(new_row.keys())
                 values_placeholder = ", ".join(":" + c for c in new_row.keys())
                 SQL = f"""INSERT INTO {table} ({cols_placeholder}) VALUES ({values_placeholder})"""
+                if table == "job_runs":
+                    # Both events describe the run. A late start cannot reopen a stopped run.
+                    SQL += """ ON CONFLICT(job_run_id) DO UPDATE SET ended_at = excluded.ended_at
+                               WHERE job_runs.ended_at IS NULL AND excluded.ended_at IS NOT NULL
+                                 AND job_runs.experiment = excluded.experiment
+                                 AND job_runs.pioreactor_unit = excluded.pioreactor_unit
+                                 AND job_runs.job_name = excluded.job_name"""
                 try:
                     self.sqliteworker.execute(SQL, cast(object, new_row))  # type: ignore[arg-type]
                 except Exception as e:
@@ -421,8 +428,21 @@ def parse_logs(topic: str, payload: pt.MQTTMessagePayload) -> ParsedSqliteRow:
     }
 
 
-def parse_automation_settings(topic: str, payload: pt.MQTTMessagePayload) -> ParsedSqliteRow:
-    return cast(ParsedSqliteRow, msgspec_loads(payload))
+def parse_job_run(topic: str, payload: pt.MQTTMessagePayload) -> ParsedSqliteRow:
+    metadata = produce_metadata(topic)
+    run = msgspec_loads(payload, type=structs.JobRun)
+    return {"experiment": metadata.experiment, "pioreactor_unit": metadata.pioreactor_unit, **asdict(run)}
+
+
+def parse_job_setting_change(topic: str, payload: pt.MQTTMessagePayload) -> ParsedSqliteRow:
+    metadata = produce_metadata(topic)
+    change = msgspec_loads(payload, type=structs.JobSettingChange)
+    return {
+        "experiment": metadata.experiment,
+        "pioreactor_unit": metadata.pioreactor_unit,
+        **asdict(change),
+        "value": None if change.change_type == "removed" else dumps(change.value, allow_nan=False),
+    }
 
 
 def parse_stirring_rates(topic: str, payload: pt.MQTTMessagePayload) -> ParsedSqliteRow:
@@ -459,6 +479,10 @@ source_to_sinks: list[TopicToParserToTable] = []
 def add_default_source_to_sinks() -> list[TopicToParserToTable]:
     register_source_to_sink(
         [
+            TopicToParserToTable("pioreactor/+/+/events/job_run", parse_job_run, "job_runs"),
+            TopicToParserToTable(
+                "pioreactor/+/+/events/job_setting_changed", parse_job_setting_change, "job_setting_changes"
+            ),
             TopicToParserToTable(
                 "pioreactor/+/+/growth_rate_calculating/od_filtered",
                 parse_od_filtered,
@@ -516,21 +540,6 @@ def add_default_source_to_sinks() -> list[TopicToParserToTable]:
                 "liquid_volumes",
             ),
             TopicToParserToTable("pioreactor/+/+/logs/#", parse_logs, "logs"),
-            TopicToParserToTable(
-                "pioreactor/+/+/events/dosing_automation_settings_changed",
-                parse_automation_settings,
-                "dosing_automation_settings",
-            ),
-            TopicToParserToTable(
-                "pioreactor/+/+/events/led_automation_settings_changed",
-                parse_automation_settings,
-                "led_automation_settings",
-            ),
-            TopicToParserToTable(
-                "pioreactor/+/+/events/temperature_automation_settings_changed",
-                parse_automation_settings,
-                "temperature_automation_settings",
-            ),
             # TopicToParserToTable(
             #     "pioreactor/+/+/growth_rate_calculating/kalman_filter_outputs",
             #     parse_kalman_filter_outputs,

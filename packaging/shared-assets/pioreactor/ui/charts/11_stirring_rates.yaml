@@ -1,0 +1,14 @@
+---
+chart_key: stirring_rates
+data_source: stirring_rates
+data_source_column: measured_rpm
+title: Stirring speed
+mqtt_topic: stirring/measured_rpm
+source: app
+payload_key: measured_rpm
+y_axis_label: Speed, RPM
+interpolation: linear
+fixed_decimals: 0
+overlays:
+  - setting: stirring/target_rpm
+    label: Target

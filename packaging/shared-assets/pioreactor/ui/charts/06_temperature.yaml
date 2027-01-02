@@ -11,3 +11,6 @@ y_axis_domain: [22.5, 37.5]
 lookback: 100000
 fixed_decimals: 1
 down_sample: false
+overlays:
+  - setting: temperature_automation/target_temperature
+    label: Target

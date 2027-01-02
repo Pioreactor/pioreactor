@@ -1,0 +1,23 @@
+dataset_name: job_runs
+display_name: Job runs
+description: One row per job run, including activities with no recorded settings. Time filters apply to the start of the run. An empty end time means no stop was recorded.
+source: app
+table: job_runs
+default_order_by: started_at
+timestamp_columns: [started_at, ended_at]
+has_experiment: true
+has_unit: true
+column_descriptions:
+  experiment: Experiment name.
+  pioreactor_unit: Pioreactor unit name.
+  job_run_id: Unique identifier shared with the settings history.
+  job_name: Name of the activity.
+  automation_name: Automation running within the activity, if applicable.
+  job_source: How the job was started.
+  started_at: UTC time the job finished starting.
+  ended_at: UTC time the job stopped, if observed.
+  started_at_localtime: Local start time.
+  ended_at_localtime: Local end time.
+  hours_since_experiment_started: Hours from experiment start to job start.
+column_units:
+  hours_since_experiment_started: h

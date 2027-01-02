@@ -33,7 +33,7 @@ import ConfigurationIcon from './ConfigurationIcon';
 import ExperimentProfileIcon from './ExperimentProfileIcon';
 import ChatOutlinedIcon from '@mui/icons-material/ChatOutlined';
 import CameraAltOutlinedIcon from '@mui/icons-material/CameraAltOutlined';
-import { Link, useLocation } from 'react-router';
+import { Link, useLocation, useMatch } from 'react-router';
 import { Sidebar, Menu, MenuItem, SubMenu} from "react-pro-sidebar";
 import { useExperiment } from '../providers/ExperimentContext';
 import AddIcon from '@mui/icons-material/Add';
@@ -246,6 +246,7 @@ const SelectableMenuItem = ({experiment, availableExperiments, selectExperiment}
 export default function SideNavAndHeader({leaderHostname}) {
   const leaderPath = leaderHostname ? inventoryPath(leaderHostname) : "/leader";
   const location = useLocation()
+  const historyActive = useMatch("/logs/settings-history");
 
   const [mobileOpen, setMobileOpen] = React.useState(false);
   const [helpDialogOpen, setHelpDialogOpen] = React.useState(false);
@@ -442,13 +443,21 @@ export default function SideNavAndHeader({leaderHostname}) {
               </MenuItem>
 
 
-              <MenuItem
+              <SubMenu
+                label="Experiment logs"
+                open={isSelected("/logs")}
                 component={<Link to="/logs" className="link" />}
-                active={isSelected("/logs")}
-                icon={<ListAltOutlinedIcon  sx={{fontSize: "23px"}}/>}
+                active={isSelected("/logs") && !historyActive}
+                icon={<ListAltOutlinedIcon sx={{fontSize: "23px"}} />}
+              >
+                <MenuItem
+                  component={<Link to="/logs/settings-history" className="link" />}
+                  active={!!historyActive}
+                  icon={<SubdirectoryArrowRightIcon sx={{fontSize: "23px"}} />}
                 >
-                Experiment logs
-              </MenuItem>
+                  Settings history
+                </MenuItem>
+              </SubMenu>
 
               <MenuItem
                 icon={

@@ -6,7 +6,6 @@ from threading import Event
 from threading import Lock
 from threading import RLock
 from threading import Thread
-from typing import Any
 from typing import Callable
 
 from msgspec.json import decode
@@ -34,7 +33,6 @@ FIRST_READING_TIMEOUT_SECONDS = 10.0
 class AutomationJob(BackgroundJob):
     automation_name = "automation_job"
     latest_event: structs.AutomationEvent | None = None
-    _latest_settings_ended_at = None
 
     previous_normalized_od: None | float = None
     previous_growth_rate: None | float = None
@@ -69,9 +67,7 @@ class AutomationJob(BackgroundJob):
             },
         )
         self.add_to_published_settings("latest_event", {"datatype": "AutomationEvent", "settable": False})
-        self._publish_setting("automation_name")
 
-        self._latest_settings_started_at = current_utc_datetime()
         self._latest_run_at: datetime | None = None
         self.latest_normalized_od_at = current_utc_datetime()
         self.latest_growth_rate_at = current_utc_datetime()
@@ -440,36 +436,3 @@ class AutomationJob(BackgroundJob):
     @property
     def most_stale_time(self) -> datetime:
         return min(self.latest_normalized_od_at, self.latest_growth_rate_at, self.latest_od_at)
-
-    def _send_details_to_mqtt(self) -> None:
-        self.publish(
-            f"pioreactor/{self.unit}/{self.experiment}/events/{self.job_name}_settings_changed",
-            encode(
-                structs.AutomationSettings(
-                    pioreactor_unit=self.unit,
-                    experiment=self.experiment,
-                    started_at=self._latest_settings_started_at,
-                    ended_at=self._latest_settings_ended_at,
-                    automation_name=self.automation_name,
-                    settings=encode(
-                        {
-                            attr: getattr(self, attr, None)
-                            for attr, metadata in self.published_settings.items()
-                            if metadata["settable"]
-                        }
-                    ),
-                )
-            ),
-            qos=QOS.EXACTLY_ONCE,
-            retain=False,
-        )
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        super().__setattr__(name, value)
-        if name in self.published_settings and name != "state" and self.published_settings[name]["settable"]:
-            self._latest_settings_ended_at = current_utc_datetime()
-            self._send_details_to_mqtt()
-            self._latest_settings_started_at, self._latest_settings_ended_at = (
-                current_utc_datetime(),
-                None,
-            )

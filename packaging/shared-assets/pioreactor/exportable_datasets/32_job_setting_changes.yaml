@@ -1,0 +1,47 @@
+dataset_name: job_setting_changes
+display_name: Settings history
+description: One row per initial value, update or removal across activities and automations. Includes when each value took effect and when it ended, if known. Time filters apply to the change.
+source: app
+query: |
+  SELECT c.*, r.job_source, r.started_at AS run_started_at, r.ended_at AS run_ended_at,
+    CASE WHEN c.change_type <> 'removed' THEN COALESCE(
+      (SELECT n.timestamp FROM job_setting_changes AS n
+       WHERE n.job_run_id = c.job_run_id AND n.setting = c.setting AND n.sequence > c.sequence
+         AND n.experiment = c.experiment AND n.pioreactor_unit = c.pioreactor_unit AND n.job_name = c.job_name
+       ORDER BY n.sequence LIMIT 1),
+      r.ended_at
+    ) END AS effective_until
+  FROM job_setting_changes AS c
+  LEFT JOIN job_runs AS r ON r.job_run_id = c.job_run_id
+    AND r.experiment = c.experiment
+    AND r.pioreactor_unit = c.pioreactor_unit
+    AND r.job_name = c.job_name
+default_order_by: timestamp
+timestamp_columns: [timestamp, effective_until, run_started_at, run_ended_at]
+has_experiment: true
+has_unit: true
+column_descriptions:
+  experiment: Experiment name.
+  pioreactor_unit: Pioreactor unit name.
+  timestamp: UTC time of the change.
+  timestamp_localtime: Local time of the change.
+  effective_until: UTC time of the next change to this setting in the run or the recorded job stop. Empty for removals and unknown ends.
+  effective_until_localtime: Local end of the value's interval.
+  hours_since_experiment_started: Hours from experiment start to the change.
+  job_run_id: Unique identifier shared with job runs.
+  job_name: Name of the activity.
+  automation_name: Automation running within the activity, if applicable.
+  sequence: Order of changes within the job run, starting at one.
+  setting: Published setting name.
+  datatype: Datatype declared by the activity.
+  settable: Whether the setting could be changed over MQTT (1 for settable, 0 for read-only).
+  unit: Unit of measurement, if applicable.
+  change_type: Initial, updated, or removed.
+  value: Effective value encoded as JSON. A removed setting has an empty field.
+  job_source: How the job was started. Individual changes may have other sources.
+  run_started_at: UTC start of the job run, if recorded.
+  run_ended_at: UTC stop of the job run, if recorded. An empty field means the end is unknown.
+  run_started_at_localtime: Local start time of the job run.
+  run_ended_at_localtime: Local stop time of the job run.
+column_units:
+  hours_since_experiment_started: h

@@ -68,12 +68,6 @@ function evaluateChartLookback(timeWindow, lookbackExpression) {
   return eval(lookbackExpression);
 }
 
-function evaluateChartTransformation(transformation) {
-  // Chart descriptors provide legacy JavaScript functions for y-axis transformations.
-  return eval(transformation || "(y) => y");
-}
-
-
 function Charts(props) {
   const scheduleHistory = useMemo(createChartHistoryQueue, []);
   const config = props.config
@@ -138,8 +132,10 @@ function Charts(props) {
                   lookback={evaluateChartLookback(props.timeWindow, chart.lookback)}
                   fixedDecimals={chart.fixed_decimals}
                   relabelMap={props.relabelMap}
-                  yTransformation={evaluateChartTransformation(chart.y_transformation)}
+                  yTransformation={chart.y_transformation}
                   dataSourceColumn={chart.data_source_column}
+                  seriesLabel={chart.series_label}
+                  overlays={chart.overlays}
                   isPartitionedBySensor={["raw_optical_density", 'optical_density'].includes(chart_key)}
                   isLiveChart={true}
                   byDuration={props.timeScale === "hours"}

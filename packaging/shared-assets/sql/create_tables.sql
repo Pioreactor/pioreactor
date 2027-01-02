@@ -241,58 +241,6 @@ CREATE TABLE IF NOT EXISTS experiment_unit_colors (
 );
 
 
-CREATE TABLE IF NOT EXISTS dosing_automation_settings (
-    experiment TEXT NOT NULL,
-    pioreactor_unit TEXT NOT NULL,
-    started_at TEXT NOT NULL,
-    ended_at TEXT,
-    automation_name TEXT NOT NULL,
-    settings BLOB NOT NULL,
-    FOREIGN KEY (experiment) REFERENCES experiments (
-        experiment
-    ) ON DELETE CASCADE
-);
-
-
-
-CREATE TABLE IF NOT EXISTS led_automation_settings (
-    experiment TEXT NOT NULL,
-    pioreactor_unit TEXT NOT NULL,
-    started_at TEXT NOT NULL,
-    ended_at TEXT,
-    automation_name TEXT NOT NULL,
-    settings BLOB NOT NULL,
-    FOREIGN KEY (experiment) REFERENCES experiments (
-        experiment
-    ) ON DELETE CASCADE
-);
-
-
-
-CREATE TABLE IF NOT EXISTS temperature_automation_settings (
-    experiment TEXT NOT NULL,
-    pioreactor_unit TEXT NOT NULL,
-    started_at TEXT NOT NULL,
-    ended_at TEXT,
-    automation_name TEXT NOT NULL,
-    settings BLOB NOT NULL,
-    FOREIGN KEY (experiment) REFERENCES experiments (
-        experiment
-    ) ON DELETE CASCADE
-);
-
-
-CREATE INDEX IF NOT EXISTS temperature_automation_settings_ix
-ON temperature_automation_settings (experiment, pioreactor_unit);
-
-CREATE INDEX IF NOT EXISTS dosing_automation_settings_ix
-ON dosing_automation_settings (experiment, pioreactor_unit);
-
-CREATE INDEX IF NOT EXISTS led_automation_settings_ix
-ON led_automation_settings (experiment, pioreactor_unit);
-
-
-
 CREATE TABLE IF NOT EXISTS temperature_readings (
     experiment TEXT NOT NULL,
     pioreactor_unit TEXT NOT NULL,
@@ -588,3 +536,43 @@ ON self_test_results (pioreactor_unit, started_at DESC);
 
 CREATE INDEX IF NOT EXISTS self_test_results_test_name_ix
 ON self_test_results (test_name);
+
+CREATE TABLE IF NOT EXISTS job_runs (
+    job_run_id TEXT NOT NULL PRIMARY KEY,
+    experiment TEXT NOT NULL REFERENCES experiments(experiment) ON DELETE CASCADE,
+    pioreactor_unit TEXT NOT NULL,
+    job_name TEXT NOT NULL,
+    automation_name TEXT,
+    job_source TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    ended_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS job_runs_experiment_ix
+ON job_runs (experiment, job_name, pioreactor_unit, started_at);
+
+-- Changes are self-contained because the start event can be missed during an outage.
+CREATE TABLE IF NOT EXISTS job_setting_changes (
+    experiment TEXT NOT NULL REFERENCES experiments(experiment) ON DELETE CASCADE,
+    pioreactor_unit TEXT NOT NULL,
+    timestamp TEXT NOT NULL,
+    job_name TEXT NOT NULL,
+    job_run_id TEXT NOT NULL,
+    automation_name TEXT,
+    sequence INTEGER NOT NULL CHECK (sequence > 0),
+    setting TEXT NOT NULL,
+    datatype TEXT NOT NULL,
+    settable INTEGER NOT NULL CHECK (settable IN (0, 1)),
+    unit TEXT,
+    change_type TEXT NOT NULL CHECK (change_type IN ('initial', 'updated', 'removed')),
+    value TEXT,
+    CHECK ((change_type = 'removed' AND value IS NULL)
+        OR (change_type <> 'removed' AND value IS NOT NULL AND json_valid(value))),
+    PRIMARY KEY (job_run_id, sequence) ON CONFLICT IGNORE
+);
+
+CREATE INDEX IF NOT EXISTS job_setting_changes_time_ix
+ON job_setting_changes (experiment, timestamp DESC, job_run_id, sequence DESC);
+
+CREATE INDEX IF NOT EXISTS job_setting_changes_series_ix
+ON job_setting_changes (experiment, job_name, setting, pioreactor_unit, timestamp);

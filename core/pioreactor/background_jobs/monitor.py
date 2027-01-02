@@ -119,7 +119,7 @@ class Monitor(LongRunningBackgroundJob):
     published_settings = {
         "computer_statistics": {"datatype": "json", "settable": False},
         "button_down": {"datatype": "boolean", "settable": False},
-        "versions": {"datatype": "json", "settable": True},
+        "versions": {"datatype": "json", "settable": True, "record_history": False},
         "voltage_on_pwm_rail": {"datatype": "Voltage", "settable": False},
         "ipv4": {"datatype": "string", "settable": False},
         "wlan_mac_address": {"datatype": "string", "settable": False},

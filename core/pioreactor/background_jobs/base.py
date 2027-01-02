@@ -23,6 +23,8 @@ from pioreactor.config import leader_hostname
 from pioreactor.exc import DodgingTimingError
 from pioreactor.exc import JobPresentError
 from pioreactor.exc import NotActiveWorkerError
+from pioreactor.job_history import JobHistory
+from pioreactor.job_history import tracks_setting
 from pioreactor.logging import create_logger
 from pioreactor.logging import CustomLogger
 from pioreactor.pubsub import Client
@@ -123,6 +125,7 @@ class PostInitCaller(type):
         obj = type.__call__(cls, *args, **kwargs)
         try:
             obj.__post__init__()
+            obj._start_history()
         except Exception:
             if hasattr(obj, "_is_cleaned_up"):
                 try:
@@ -276,6 +279,7 @@ class _BackgroundJob(metaclass=PostInitCaller):
     # published_settings is typically overwritten in the subclasses. Attributes here will
     # be published to MQTT and available settable attributes will be editable. See pt.PublishableSetting.
     published_settings: dict[str, pt.PublishableSetting] = dict()
+    _history: JobHistory | None = None
 
     def __init_subclass__(cls, **kwargs: t.Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -395,6 +399,28 @@ class _BackgroundJob(metaclass=PostInitCaller):
         # setting READY should happen after we write to the job manager, since a job might do a long-running
         # task in on_ready, which delays writing to the db, which means `pio kill` might not see it.
         self.set_state(JobState.READY)
+
+    def _start_history(self) -> None:
+        # Wait until even the subclass post-init has succeeded. Reconnect replay
+        # goes through _publish_setting and never passes through this path.
+        if self._shutdown_started:
+            return
+        history = JobHistory(
+            self.pub_client,
+            self.unit,
+            self.experiment,
+            self.job_name,
+            self._job_source,
+            getattr(self, "automation_name", None),
+        )
+        with history.lock:
+            self._history = history
+            if self._shutdown_started:
+                history.finish()
+                return
+            for name, props in self.published_settings.copy().items():
+                if tracks_setting(name, props) and hasattr(self, name):
+                    history.record(name, props, getattr(self, name), timestamp=history.run.started_at)
 
     @property
     def job_key(self) -> str:
@@ -560,6 +586,10 @@ class _BackgroundJob(metaclass=PostInitCaller):
         # state-control messages from reviving a job while its resources are closing.
         if new_state_enum == JobState.DISCONNECTED:
             self._shutdown_started = True
+            history = self._history
+            if history is not None:
+                history.finish()
+                self._history = None
         elif self._shutdown_started:
             return
 
@@ -658,11 +688,20 @@ class _BackgroundJob(metaclass=PostInitCaller):
         # we need create a new dict (versus just a key update), since published_settings is a class level prop, and editing this would have effects for other BackgroundJob classes.
         self.published_settings = self.published_settings | new_setting_pair
         if hasattr(self, setting):
-            self._publish_setting(setting)
+            history = self._history
+            if history is not None and tracks_setting(setting, props):
+                with history.lock:
+                    history.record(setting, props, self._publish_setting(setting))
+            else:
+                self._publish_setting(setting)
 
     def remove_from_published_settings(self, setting: str) -> None:
         props = self.published_settings.pop(setting, None)
         if props is not None:
+            history = self._history
+            if history is not None and tracks_setting(setting, props):
+                with history.lock:
+                    history.record(setting, props, None, removed=True)
             with JobManager() as jm:
                 jm.upsert_setting(self.job_id, setting, None)
             if props.get("retain", True):
@@ -673,7 +712,7 @@ class _BackgroundJob(metaclass=PostInitCaller):
     @staticmethod
     def _check_published_settings(published_settings: dict[str, pt.PublishableSetting]) -> None:
         necessary_properties = {"datatype", "settable"}
-        optional_properties = {"unit", "persist", "retain"}
+        optional_properties = {"unit", "persist", "retain", "record_history"}
         all_properties = optional_properties.union(necessary_properties)
         for setting, properties in published_settings.items():
             # look for extra properties
@@ -685,6 +724,9 @@ class _BackgroundJob(metaclass=PostInitCaller):
                 raise ValueError(
                     f"Missing necessary property in setting `{setting}`. All settings require at least {necessary_properties}"
                 )
+
+            if "record_history" in properties and not isinstance(properties["record_history"], bool):
+                raise ValueError(f"record_history must be a bool for setting `{setting}`.")
 
             if properties["settable"] and properties["datatype"] not in SETTABLE_PUBLISHED_SETTING_DATATYPES:
                 raise ValueError(
@@ -781,9 +823,10 @@ class _BackgroundJob(metaclass=PostInitCaller):
             self.logger.debug(f"Disconnected from MQTT with {reason_code=}: {error_string(reason_code)}")
         return
 
-    def _publish_setting(self, setting: str) -> None:
+    def _publish_setting(self, setting: str) -> t.Any:
         """
         Queue the current setting at QoS 2 and persist it locally without waiting for broker acknowledgement.
+        Return the published value so history records the same reading of a property.
         """
         if setting == "state":
             setting_name = "$state"
@@ -802,6 +845,7 @@ class _BackgroundJob(metaclass=PostInitCaller):
 
         if msg.rc != MQTTErrorCode.MQTT_ERR_SUCCESS:
             raise RuntimeError(f"Message publish failed: {error_string(msg.rc)}")
+        return value
 
     def _set_up_exit_protocol(self) -> None:
         # here, we set up how jobs should disconnect and exit.
@@ -1110,8 +1154,17 @@ class _BackgroundJob(metaclass=PostInitCaller):
             raise JobPresentError(f"{self.job_name} is already running (job_id={maybe_job_id}). Skipping.")
 
     def __setattr__(self, name: str, value: t.Any) -> None:
-        super(_BackgroundJob, self).__setattr__(name, value)
-        if name in self.published_settings:
+        props = self.published_settings.get(name)
+        history = self._history
+        if props is not None and history is not None and tracks_setting(name, props):
+            # Serialize concurrent assignments with publication of the effective value.
+            with history.lock:
+                super().__setattr__(name, value)
+                history.record(name, props, self._publish_setting(name))
+            return
+
+        super().__setattr__(name, value)
+        if props is not None:
             self._publish_setting(name)
 
     def __enter__(self: Self) -> Self:

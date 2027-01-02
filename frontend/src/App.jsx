@@ -43,6 +43,7 @@ const Plugins = React.lazy(() => import("./Plugins"));
 const Profiles = React.lazy(() => import("./Profiles").then((module) => ({ default: module.Profiles })));
 const Inventory = React.lazy(() => import("./Inventory"));
 const InventoryUnit = React.lazy(() => import("./InventoryUnit"));
+const SettingsHistory = React.lazy(() => import("./SettingsHistory"));
 const Logs = React.lazy(() => import("./Logs"));
 const SystemLogs = React.lazy(() => import("./SystemLogs"));
 const Experiments = React.lazy(() => import("./Experiments"));
@@ -147,6 +148,7 @@ function MainSite() {
                     <Route path="/updates" element={<Updates title="Pioreactor ~ Updates"/>}/>
                     <Route path="/inventory/:pioreactorUnit" element={<InventoryUnit config={config}/>}/>
                     <Route path="/inventory" element={<Inventory title="Pioreactor ~ Inventory"/>}/>
+                    <Route path="/logs/settings-history" element={<SettingsHistory title="Pioreactor ~ Settings history"/>}/>
                     <Route path="/logs" element={<Logs title="Pioreactor ~ Experiment logs"/>}/>
                     <Route path="/logs/:pioreactorUnit" element={<Logs title="Pioreactor ~ Experiment logs"/>}/>
                     <Route path="/system-logs" element={<SystemLogs title="Pioreactor ~ System Logs"/>}/>

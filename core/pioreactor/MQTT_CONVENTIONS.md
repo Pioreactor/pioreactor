@@ -16,12 +16,27 @@ commands without retention. For example, a late subscriber can read the
 current LED intensities without replaying the last LED change or identify blink.
 `events` is a reserved job name.
 
-Automation runs publish their results to `events/<family>_automation` and
-setting changes to `events/<family>_automation_settings_changed`, where
-`<family>` is `dosing`, `led`, or `temperature`. A subscriber joining later
-can read the current result from the retained `<family>_automation/latest_event`
-setting. The database records event history from `events/<family>_automation`
-so refreshing the snapshot on reconnect adds no history entry.
+Jobs publish non-retained `events/job_run` messages at startup and shutdown.
+Both carry the same UUID, start time, job name, source and optional automation.
+An absent end time means the end is unknown. `events/job_setting_changed`
+carries the initial value and subsequent effective changes, ordered by a
+per-run sequence. A removal has an explicit `removed` change type. Replaying
+retained settings on reconnect does not generate events. History defaults to
+`settable` for published settings except `state`. Use `record_history: False`
+for sensitive values or frequent control outputs, or `True` to include a
+read-only setting. These events follow the same delivery guarantees as other
+experiment telemetry.
+
+Automations use the same job history topics. Filter `events/job_setting_changed`
+by `job_name` (for example, `temperature_automation`) and `automation_name`.
+Each message includes `settable`, which indicates whether the setting accepts
+MQTT changes. A declared setting with no value yet has no history entry.
+An explicit JSON `null` is a value and has a different change type from a removal.
+
+Automation results use `events/<family>_automation`, where `<family>` is `dosing`,
+`led`, or `temperature`. A subscriber joining later can read the current result
+from the retained `<family>_automation/latest_event` setting. The database records
+results from the event stream so reconnecting adds no history entry.
 
 ## Choosing a bridge route
 

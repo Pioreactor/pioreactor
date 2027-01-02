@@ -250,7 +250,7 @@ class Stirrer(BackgroundJobWithDodging):
     published_settings = {
         "target_rpm": {"datatype": "float", "settable": True, "unit": "RPM"},
         "measured_rpm": {"datatype": "MeasuredRPM", "settable": False, "unit": "RPM"},
-        "duty_cycle": {"datatype": "float", "settable": True, "unit": "%"},
+        "duty_cycle": {"datatype": "float", "settable": True, "record_history": False, "unit": "%"},
     }
     # None while dodging: the RPM is only polled after each OD reading.
     rpm_check_repeated_timer: RepeatedTimer | None = None

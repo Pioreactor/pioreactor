@@ -5,6 +5,7 @@ These define structs for internal data structures including MQTT messages, and a
 """
 import typing as t
 from datetime import datetime
+from math import isfinite
 from pathlib import Path
 
 from msgspec import field
@@ -89,17 +90,27 @@ def artifact_path_component(value: str, field: str) -> str:
     return value
 
 
-class AutomationSettings(JSONPrintedStruct):
-    """
-    Metadata produced when settings in an automation job change
-    """
-
-    pioreactor_unit: pt.Unit
-    experiment: pt.Experiment
+class JobRun(Struct):
+    job_run_id: str
+    job_name: str
+    automation_name: str | None
+    job_source: str
     started_at: t.Annotated[datetime, Meta(tz=True)]
     ended_at: t.Annotated[datetime, Meta(tz=True)] | None
-    automation_name: str
-    settings: bytes
+
+
+class JobSettingChange(Struct):
+    job_run_id: str
+    job_name: str
+    automation_name: str | None
+    sequence: t.Annotated[int, Meta(ge=1)]
+    timestamp: t.Annotated[datetime, Meta(tz=True)]
+    setting: str
+    datatype: str
+    settable: bool
+    unit: str | None
+    change_type: t.Literal["initial", "updated", "removed"]
+    value: t.Any
 
 
 class AutomationEvent(JSONPrintedStruct, tag=True, tag_field="event_name"):
@@ -675,6 +686,19 @@ class AutomationDescriptor(Struct, forbid_unknown_fields=True):
 #### Charts
 
 
+class ChartOverlay(Struct, forbid_unknown_fields=True):
+    label: str
+    setting: t.Annotated[str, Meta(pattern=r"^[a-zA-Z0-9_-]+/[a-zA-Z0-9_]+$")] | UnsetType = UNSET
+    value: float | UnsetType = UNSET
+    stroke: t.Literal["dashed", "solid", "dotted"] = "dashed"
+
+    def __post_init__(self) -> None:
+        if (self.setting is UNSET) == (self.value is UNSET):
+            raise ValueError("A chart overlay requires exactly one of setting or value")
+        if self.value is not UNSET and not isfinite(self.value):
+            raise ValueError("A chart overlay value must be finite")
+
+
 class ChartDescriptor(Struct, forbid_unknown_fields=True):
     chart_key: str
     data_source: str  # SQL table
@@ -703,6 +727,8 @@ class ChartDescriptor(Struct, forbid_unknown_fields=True):
         "stepAfter",
         "stepBefore",
     ] = "stepAfter"
+    overlays: list[ChartOverlay] = []
+    series_label: str = "Measured"
 
 
 class ArgsOptionsEnvs(Struct, forbid_unknown_fields=True):

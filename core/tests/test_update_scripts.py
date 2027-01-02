@@ -52,6 +52,48 @@ def test_missing_mosquitto_still_disables_local_bridge() -> None:
     assert "unit_config.ini mqtt local_bridge false" in result.stdout
 
 
+def test_history_install_retires_snapshot_exports_and_keeps_custom_queries(tmp_path: Path) -> None:
+    datasets = tmp_path / "exportable_datasets"
+    datasets.mkdir()
+    old = datasets / "10_dosing_automation_settings.yaml"
+    old.write_text(
+        "query: SELECT *, BASE64(settings) as json_settings FROM dosing_automation_settings\n",
+        encoding="utf-8",
+    )
+    custom = datasets / "11_led_automation_settings.yaml"
+    custom.write_text("query: SELECT * FROM custom_history\n", encoding="utf-8")
+    chart = tmp_path / "ui/charts/06_temperature.yaml"
+    chart.parent.mkdir(parents=True)
+    chart.write_text("chart_key: temperature\n", encoding="utf-8")
+    normalized = chart.parent / "04_normalized_od.yaml"
+    normalized.write_text("chart_key: normalized_optical_density\n", encoding="utf-8")
+
+    for _ in range(2):
+        subprocess.run(
+            [
+                "bash",
+                "-c",
+                # Skip the production owner/group on development machines.
+                'install() { shift 4; command install "$@"; }; source "$0" "$1"',
+                str(SCRIPT_DIRECTORY / "install-job-history.sh"),
+                str(tmp_path),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    assert not old.exists()
+    assert old.with_suffix(".yaml.disabled").is_file()
+    assert custom.read_text(encoding="utf-8") == "query: SELECT * FROM custom_history\n"
+    for filename in ("31_job_runs.yaml", "32_job_setting_changes.yaml"):
+        assert (datasets / filename).read_bytes() == (SCRIPT_DIRECTORY / filename).read_bytes()
+    assert chart.read_text(encoding="utf-8").count("temperature_automation/target_temperature") == 1
+    assert normalized.read_text(encoding="utf-8").count("overlays:\n  - value: 1.0") == 1
+    for path in (chart, chart.parent / "11_stirring_rates.yaml"):
+        assert "    label: Target" in path.read_text(encoding="utf-8").splitlines()
+
+
 @pytest.mark.parametrize("creator", ["create_release", "create_rc", "create_hotfix_release"])
 def test_release_version_check_ignores_login_banner(creator: str) -> None:
     script = Path(__file__).resolve().parents[2] / "scripts" / f"{creator}.py"
